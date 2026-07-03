@@ -2115,6 +2115,9 @@ class ApiGateway {
               (r: any) => r.getRootResultObject()[0].usedPreAggregations || {}
             )
           ),
+          // Raw per-constituent facts (main + correlated subqueries), forwarded
+          // as-is for the monitoring pipeline to derive pre-agg coverage.
+          subqueries: sqlQueries.reduce((acc: any[], q: any) => acc.concat(q?.subqueries || []), []),
           // Whether the result was served from external storage (Cube Store) —
           // used to label the cache type in the Query History view.
           external: results.some(
@@ -2302,6 +2305,10 @@ class ApiGateway {
           ).length,
           usedPreAggregations: Object.assign({}, ...preAggInfos.map((p) => p.used || {})),
           external: preAggInfos.some((p) => p.external),
+          // Raw per-constituent facts (main + correlated subqueries), forwarded
+          // as-is for the monitoring pipeline to derive pre-agg coverage. Just
+          // source data — no analytics computed here.
+          subqueries: sqlQueries.reduce((acc: any[], q: any) => acc.concat(q?.subqueries || []), []),
           // Inbound SQL the client (e.g. Metabase) sent — same value the Rust
           // 'Load Request Success' carries, linked here to the Cube query and
           // requestId (the shared span id) in one record.

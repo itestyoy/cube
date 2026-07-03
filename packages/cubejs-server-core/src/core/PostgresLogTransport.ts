@@ -107,6 +107,7 @@ type QueryLogRow = {
   generatedSql: any;
   queryHash: string | null;
   queryShape: any;
+  subqueries: any;
 };
 
 type BuildLogRow = {
@@ -129,6 +130,17 @@ const MAX_BATCH = 250;
 // Beyond this the oldest rows are dropped so telemetry never grows unbounded
 // or back-pressures the query path.
 const MAX_BUFFER = 10000;
+
+// SQL boolean over the raw `subqueries` JSONB facts: the query decomposed into
+// >1 constituent subquery and only SOME of them used a pre-aggregation — i.e.
+// partial acceleration (main body or a correlated subquery scanned the raw
+// source). All coverage analytics is derived here in the pipeline; the core
+// only emits the raw per-constituent facts.
+const PARTIAL_ACCEL_SQL = `(
+  jsonb_typeof(subqueries) = 'array' AND jsonb_array_length(subqueries) > 1
+  AND (SELECT count(*) FROM jsonb_array_elements(subqueries) e WHERE nullif(e->>'preAgg','') IS NOT NULL)
+      BETWEEN 1 AND jsonb_array_length(subqueries) - 1
+)`;
 
 export class PostgresLogTransport {
   private pool: PgPool | null = null;
@@ -204,7 +216,8 @@ export class PostgresLogTransport {
             sql                           TEXT,
             generated_sql                 JSONB,
             query_hash                    TEXT,
-            query_shape                   JSONB
+            query_shape                   JSONB,
+            subqueries                    JSONB
           )
         `);
         await client.query(`
@@ -241,7 +254,8 @@ export class PostgresLogTransport {
             ADD COLUMN IF NOT EXISTS sql                           TEXT,
             ADD COLUMN IF NOT EXISTS generated_sql                 JSONB,
             ADD COLUMN IF NOT EXISTS query_hash                    TEXT,
-            ADD COLUMN IF NOT EXISTS query_shape                   JSONB
+            ADD COLUMN IF NOT EXISTS query_shape                   JSONB,
+            ADD COLUMN IF NOT EXISTS subqueries                    JSONB
         `);
         await client.query(`
           ALTER TABLE ${this.schema}.preagg_build_log
@@ -360,6 +374,7 @@ export class PostgresLogTransport {
       securityContext: params.securityContext ?? null,
       sql: typeof params.sql === 'string' ? params.sql : null,
       generatedSql: params.generatedSql ?? null,
+      subqueries: params.subqueries ?? null,
       ...this.shapeOf(params.query),
     });
     this.cap(this.queryBuffer);
@@ -397,6 +412,7 @@ export class PostgresLogTransport {
       securityContext: params.securityContext ?? null,
       sql: typeof params.sql === 'string' ? params.sql : null,
       generatedSql: null,
+      subqueries: null,
       ...this.shapeOf(params.query),
     });
     this.cap(this.queryBuffer);
@@ -551,7 +567,7 @@ export class PostgresLogTransport {
   }
 
   private async insertQueries(rows: QueryLogRow[]): Promise<void> {
-    const cols = 18;
+    const cols = 19;
     const values: any[] = [];
     const tuples = rows.map((r, i) => {
       const base = i * cols;
@@ -574,12 +590,13 @@ export class PostgresLogTransport {
         r.generatedSql === null ? null : JSON.stringify(r.generatedSql),
         r.queryHash,
         r.queryShape === null ? null : JSON.stringify(r.queryShape),
+        r.subqueries === null ? null : JSON.stringify(r.subqueries),
       );
       return `(${Array.from({ length: cols }, (_, k) => `$${base + k + 1}`).join(',')})`;
     });
     await this.pool!.query(
       `INSERT INTO ${this.schema}.query_log
-        (ts, request_id, api_type, duration_ms, queries, queries_with_pre_aggregations, used_pre_aggregations, db_type, is_playground, query, status, error, external, security_context, sql, generated_sql, query_hash, query_shape)
+        (ts, request_id, api_type, duration_ms, queries, queries_with_pre_aggregations, used_pre_aggregations, db_type, is_playground, query, status, error, external, security_context, sql, generated_sql, query_hash, query_shape, subqueries)
        VALUES ${tuples.join(',')}`,
       values,
     );
@@ -631,6 +648,10 @@ export class PostgresLogTransport {
       `SELECT
          count(*)::int                                            AS total_queries,
          coalesce(sum(queries_with_pre_aggregations),0)::int      AS accelerated_queries,
+         -- fully accelerated (excludes partially-covered decomposed queries) and
+         -- the partial count, so the hit-rate card can reflect true coverage.
+         sum(CASE WHEN coalesce(queries_with_pre_aggregations,0) > 0 AND NOT ${PARTIAL_ACCEL_SQL} THEN 1 ELSE 0 END)::int AS fully_accelerated_queries,
+         sum(CASE WHEN ${PARTIAL_ACCEL_SQL} THEN 1 ELSE 0 END)::int AS partial_queries,
          coalesce(percentile_disc(0.5) within group (order by duration_ms),0)::int  AS p50_ms,
          coalesce(percentile_disc(0.95) within group (order by duration_ms),0)::int AS p95_ms
        FROM ${this.schema}.query_log
@@ -657,7 +678,9 @@ export class PostgresLogTransport {
       `SELECT to_timestamp(floor(extract(epoch from ts) / ($3 * 60)) * ($3 * 60)) AS bucket,
               count(*)::int                                                          AS total,
               sum(CASE WHEN status='error' THEN 1 ELSE 0 END)::int                   AS errors,
-              sum(CASE WHEN coalesce(queries_with_pre_aggregations,0) > 0 THEN 1 ELSE 0 END)::int AS accelerated,
+              -- accelerated = FULLY (excludes partially-covered decomposed queries)
+              sum(CASE WHEN coalesce(queries_with_pre_aggregations,0) > 0 AND NOT ${PARTIAL_ACCEL_SQL} THEN 1 ELSE 0 END)::int AS accelerated,
+              sum(CASE WHEN ${PARTIAL_ACCEL_SQL} THEN 1 ELSE 0 END)::int              AS partial,
               sum(CASE WHEN coalesce(queries_with_pre_aggregations,0) = 0 THEN 1 ELSE 0 END)::int AS not_accelerated,
               coalesce(round(avg(duration_ms)),0)::int                               AS avg_ms,
               coalesce(round(avg(duration_ms) FILTER (WHERE coalesce(queries_with_pre_aggregations,0) > 0)),0)::int AS avg_ms_accelerated,
@@ -721,7 +744,7 @@ export class PostgresLogTransport {
     const { rows } = await this.pool.query(
       `SELECT id, ts, request_id, api_type, duration_ms, queries, queries_with_pre_aggregations,
               used_pre_aggregations, db_type, is_playground, status, error, external, security_context,
-              query, sql, generated_sql
+              query, sql, generated_sql, subqueries
        FROM ${this.schema}.query_log
        WHERE ${where}
        ORDER BY ${orderBy}
@@ -880,7 +903,7 @@ export class PostgresLogTransport {
     const { rows } = await this.pool.query(
       `SELECT id, ts, request_id, api_type, duration_ms, queries, queries_with_pre_aggregations,
               used_pre_aggregations, db_type, is_playground, status, error, external, security_context,
-              query, sql, generated_sql
+              query, sql, generated_sql, subqueries
        FROM ${this.schema}.query_log
        WHERE id = $1`,
       [id],
@@ -1006,7 +1029,10 @@ export class PostgresLogTransport {
               coalesce(round(avg(duration_ms)),0)::int                                   AS avg_ms,
               coalesce(percentile_disc($4) within group (order by duration_ms),0)::int   AS p_ms,
               coalesce(sum(duration_ms),0)::bigint                                        AS total_ms,
-              round(100.0 * sum(CASE WHEN coalesce(queries_with_pre_aggregations,0) > 0 THEN 1 ELSE 0 END) / count(*))::int AS hit_rate,
+              -- hit_rate = FULLY accelerated: used a pre-agg and not a partially
+              -- covered decomposed query.
+              round(100.0 * sum(CASE WHEN coalesce(queries_with_pre_aggregations,0) > 0 AND NOT ${PARTIAL_ACCEL_SQL} THEN 1 ELSE 0 END) / count(*))::int AS hit_rate,
+              sum(CASE WHEN ${PARTIAL_ACCEL_SQL} THEN 1 ELSE 0 END)::int                  AS partial,
               sum(CASE WHEN status='error' THEN 1 ELSE 0 END)::int                        AS errors,
               max(ts)                                                                     AS last_seen,
               (array_agg(query_shape ORDER BY ts DESC))[1]                                AS shape,

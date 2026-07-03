@@ -207,6 +207,7 @@ export function QueryHistoryPage() {
                     <Legend />
                     {/* covered (accelerated) vs not covered, stacked = total */}
                     <Bar dataKey="accelerated" name="Pre-agg" fill="#52c41a" stackId="a" />
+                    <Bar dataKey="partial" name="Partial" fill="#faad14" stackId="a" />
                     <Bar dataKey="not_accelerated" name="Raw DB" fill="#7A77FF" stackId="a" />
                     <Line type="monotone" dataKey="errors" name="Errors" stroke="#e0245e" dot={false} />
                   </ComposedChart>

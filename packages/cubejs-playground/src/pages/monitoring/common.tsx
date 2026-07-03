@@ -1,5 +1,5 @@
 import { CSSProperties, useState } from 'react';
-import { Radio, Tag } from 'antd';
+import { Radio, Tag, Tooltip } from 'antd';
 import styled from 'styled-components';
 import { ThunderboltFilled } from '@ant-design/icons';
 // Prism core must load before the grammar components register on it.
@@ -196,8 +196,25 @@ export function CodeBlock({
 }
 
 /**
+ * Pre-agg coverage derived from the raw `subqueries` facts a query decomposed
+ * into (main + correlated subqueries), each `{ member, preAgg }`. This is the
+ * analytics side — the core only emits the raw list. Returns null when there's
+ * no per-constituent data (non-decomposed queries / older rows).
+ */
+export function coverageOf(row: any): { constituents: number; accelerated: number; partial: boolean } | null {
+  const subs = row && row.subqueries;
+  if (!Array.isArray(subs) || subs.length === 0) {
+    return null;
+  }
+  const constituents = subs.length;
+  const accelerated = subs.filter((s: any) => s && s.preAgg).length;
+  return { constituents, accelerated, partial: constituents > 1 && accelerated > 0 && accelerated < constituents };
+}
+
+/**
  * Cache/acceleration badge for a query row, mirroring the Cube Cloud
- * "Cache Status" bolt indicator.
+ * "Cache Status" bolt indicator. A decomposed query where only some constituent
+ * subqueries used a pre-agg shows an amber "pre-agg K/N" (partial).
  */
 export function cacheTag(row: any) {
   if (!row) {
@@ -206,6 +223,20 @@ export function cacheTag(row: any) {
   if (row.status === 'error') {
     return <Tag color="red">error</Tag>;
   }
+  const cov = coverageOf(row);
+  const anyPreAgg = row.queries_with_pre_aggregations > 0 || Boolean(row.external) || (cov ? cov.accelerated > 0 : false);
+  if (!anyPreAgg) {
+    return <Tag>raw db</Tag>;
+  }
+  if (cov && cov.partial) {
+    return (
+      <Tooltip title={`${cov.accelerated} of ${cov.constituents} constituent subqueries used a pre-aggregation; the rest scanned the raw source.`}>
+        <Tag color="orange" icon={<ThunderboltFilled />}>
+          pre-agg {cov.accelerated}/{cov.constituents}
+        </Tag>
+      </Tooltip>
+    );
+  }
   if (row.external) {
     return (
       <Tag color="gold" icon={<ThunderboltFilled />}>
@@ -213,14 +244,11 @@ export function cacheTag(row: any) {
       </Tag>
     );
   }
-  if (row.queries_with_pre_aggregations > 0) {
-    return (
-      <Tag color="green" icon={<ThunderboltFilled />}>
-        pre-agg
-      </Tag>
-    );
-  }
-  return <Tag>raw db</Tag>;
+  return (
+    <Tag color="green" icon={<ThunderboltFilled />}>
+      pre-agg
+    </Tag>
+  );
 }
 
 /**

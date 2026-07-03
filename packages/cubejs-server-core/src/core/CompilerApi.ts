@@ -69,6 +69,9 @@ export interface SqlResult {
   order?: any;
   cacheKeyQueries: any;
   preAggregations: any;
+  // Raw per-constituent facts (main + correlated subqueries) for the monitoring
+  // pipeline: [{ member, preAgg: <tableName>|null }]. Source data only.
+  subqueries?: { member: string; preAgg: string | null }[];
   dataSource: string;
   aliasNameToMember: any;
   rollupMatchResults?: any;
@@ -359,6 +362,7 @@ export class CompilerApi {
       order: sqlGenerator.order,
       cacheKeyQueries: sqlGenerator.cacheKeyQueries(),
       preAggregations: sqlGenerator.preAggregations.preAggregationsDescription(),
+      subqueries: sqlGenerator.subqueriesList(),
       dataSource: sqlGenerator.dataSource,
       aliasNameToMember: sqlGenerator.aliasNameToMember,
       rollupMatchResults: includeDebugInfo ?

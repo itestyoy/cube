@@ -613,6 +613,10 @@ export class BaseQuery {
     this.options = options || {};
     // Collects extra pre-aggregations registered from manually built subqueries
     this.extraPreAggregations = [];
+    // Raw list of the constituent subqueries this query decomposes into
+    // (correlated subqueries), each as { member, preAgg: <tableName>|null }.
+    // Source data for the monitoring pipeline — NO analytics computed here.
+    this.subqueries = [];
 
     this.orderHashToString = this.orderHashToString.bind(this);
     this.defaultOrder = this.defaultOrder.bind(this);
@@ -5161,6 +5165,30 @@ export class BaseQuery {
     }
   }
 
+  /**
+   * Raw list of the constituent subqueries this query decomposes into: the main
+   * body plus each correlated subquery, each as { member, preAgg: <tableName>|null }.
+   * Source data only — coverage / partial / hit-rate are computed downstream in
+   * the monitoring pipeline, not here. Deduplicated by member so it's idempotent
+   * if SQL generation runs more than once.
+   */
+  subqueriesList() {
+    let mainPreAgg = null;
+    try {
+      const localDesc = this.preAggregations.preAggregationsDescriptionLocal();
+      mainPreAgg = localDesc[0]?.tableName ?? null;
+    } catch (e) {
+      // best-effort: leave main as unknown/raw
+    }
+    const parts = [{ member: '__main__', preAgg: mainPreAgg }, ...this.subqueries];
+    const seen = new Set();
+    return parts.filter(p => {
+      if (seen.has(p.member)) return false;
+      seen.add(p.member);
+      return true;
+    });
+  }
+
   compileSubQueryWithPreAggregations(options, exportAnnotatedSql) {
     const subQuery = this.newSubQuery(options);
     this.registerSubQueryPreAggregations(subQuery);
@@ -6305,6 +6333,15 @@ export class BaseQuery {
 
     const subQuery = this.newSubQuery(subQueryOptions);
     this.registerSubQueryPreAggregations(subQuery);
+
+    // Raw fact: which pre-agg (if any) this correlated constituent resolved to.
+    // The monitoring pipeline uses it to compute coverage; nothing analytical here.
+    try {
+      const subDesc = subQuery.preAggregations.preAggregationsDescription();
+      this.subqueries.push({ member: memberName, preAgg: subDesc[0]?.tableName ?? null });
+    } catch (e) {
+      // never let telemetry bookkeeping break SQL generation
+    }
 
     const subQuerySql = `/*\n${JSON.stringify([subQueryOptions], null, 2)}\n*/` + subQuery.buildParamAnnotatedSql();
 

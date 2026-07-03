@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useHistory, useParams } from 'react-router-dom';
 import { Descriptions, Empty, PageHeader, Spin, Tabs, Tag } from 'antd';
 
-import { CodeBlock, cacheTag, fmtMs, fmtTs, getJson } from '../monitoring/common';
+import { CodeBlock, cacheTag, coverageOf, fmtMs, fmtTs, getJson, MemberTag } from '../monitoring/common';
 
 const { TabPane } = Tabs;
 
@@ -26,6 +26,8 @@ export function QueryDetailPage() {
   }, [id]);
 
   const usedKeys = row && row.used_pre_aggregations ? Object.keys(row.used_pre_aggregations) : [];
+  const cov = coverageOf(row);
+  const subqueries: any[] = row && Array.isArray(row.subqueries) ? row.subqueries : [];
 
   return (
     <div style={{ padding: '16px 24px' }}>
@@ -49,6 +51,9 @@ export function QueryDetailPage() {
               <Descriptions.Item label="Type">Query</Descriptions.Item>
               <Descriptions.Item label="Client">{(row.api_type || '—').toUpperCase()}</Descriptions.Item>
               <Descriptions.Item label="Cache">{cacheTag(row)}</Descriptions.Item>
+              <Descriptions.Item label="Pre-agg coverage">
+                {cov ? `${cov.accelerated}/${cov.constituents} subqueries${cov.partial ? ' (partial)' : ''}` : '—'}
+              </Descriptions.Item>
               <Descriptions.Item label="Time">{fmtTs(row.ts)}</Descriptions.Item>
               <Descriptions.Item label="Status">{row.status}</Descriptions.Item>
               <Descriptions.Item label="DB type" span={2}>
@@ -80,9 +85,28 @@ export function QueryDetailPage() {
               </TabPane>
 
               <TabPane tab="Pre-Aggregation" key="preaggs">
+                {cov && cov.partial && (
+                  <p style={{ color: '#d46b08' }}>
+                    <b>Partially accelerated:</b> {cov.accelerated} of {cov.constituents} constituent subqueries used a
+                    pre-aggregation; the rest scanned the raw source.
+                  </p>
+                )}
+                {subqueries.length > 0 && (
+                  <div style={{ marginBottom: 16 }}>
+                    <p style={{ marginBottom: 8 }}><b>Constituent subqueries</b> (main + correlated):</p>
+                    {subqueries.map((s: any, i: number) => (
+                      <div key={i} style={{ marginBottom: 4 }}>
+                        <MemberTag member={s.member === '__main__' ? 'main query' : s.member} color={s.preAgg ? 'green' : 'red'} />
+                        {s.preAgg
+                          ? <Link to={`/pre-agg-monitor/${encodeURIComponent(s.preAgg)}`}>{s.preAgg}</Link>
+                          : <span style={{ color: '#c0392b' }}>raw source</span>}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {usedKeys.length ? (
                   <div>
-                    <p>This request was accelerated by:</p>
+                    <p>Pre-aggregations used by this request:</p>
                     {usedKeys.map((k) => (
                       <div key={k} style={{ marginBottom: 8 }}>
                         <Link to={`/pre-agg-monitor/${encodeURIComponent(k)}`}>{k}</Link>
