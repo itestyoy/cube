@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useHistory, useParams } from 'react-router-dom';
-import { Button, Card, Col, Descriptions, Empty, PageHeader, Popconfirm, Row, Spin, Statistic, Table, Tabs, Tag, message } from 'antd';
+import { Button, Card, Col, Descriptions, Empty, Modal, PageHeader, Row, Space, Spin, Statistic, Table, Tabs, Tag, message } from 'antd';
 import { ThunderboltOutlined } from '@ant-design/icons';
 
 import { CodeBlock, PercentilePicker, QueryChips, fmtMs, fmtTs, getJson, pctLabel, postJson, preAggStatusTag, rangeParams, useSharedRange } from '../monitoring/common';
@@ -79,6 +79,19 @@ export function PreAggDetailPage() {
       .finally(() => setBuilding(false));
   };
 
+  const confirmBuild = (partition?: string) => {
+    Modal.confirm({
+      title: partition ? 'Build this partition?' : 'Build all partitions?',
+      icon: <ThunderboltOutlined style={{ color: '#7A77FF' }} />,
+      content: partition
+        ? <span style={{ wordBreak: 'break-all' }}>{partition}</span>
+        : `${data?.preAgg?.name || 'This pre-aggregation'} — this rebuilds every partition and may be heavy.`,
+      okText: 'Build',
+      cancelText: 'Cancel',
+      onOk: () => triggerBuild(partition),
+    });
+  };
+
   const loadUsedBy = (page: number) => {
     const key = data && data.preAgg && data.preAgg.usageKey;
     if (!key) {
@@ -123,16 +136,15 @@ export function PreAggDetailPage() {
       width: 90,
       render: (_: any, r: any) =>
         r.tableName ? (
-          <Popconfirm
-            title="Build this partition now?"
-            okText="Build"
-            cancelText="Cancel"
-            onConfirm={() => triggerBuild(r.tableName)}
+          <Button
+            type="link"
+            size="small"
+            icon={<ThunderboltOutlined />}
+            disabled={r.status === 'building'}
+            onClick={() => confirmBuild(r.tableName)}
           >
-            <Button type="link" size="small" icon={<ThunderboltOutlined />} disabled={r.status === 'building'}>
-              {r.status === 'building' ? 'building' : 'build'}
-            </Button>
-          </Popconfirm>
+            {r.status === 'building' ? 'building' : 'build'}
+          </Button>
         ) : null,
     },
   ];
@@ -174,19 +186,13 @@ export function PreAggDetailPage() {
         title={p ? p.cube : 'Pre-Aggregation'}
         subTitle={p ? p.name : id}
         tags={p ? (preAggStatusTag(p) ?? undefined) : undefined}
-        extra={[
-          <Popconfirm
-            key="build"
-            title="Build all partitions of this pre-aggregation now?"
-            okText="Build"
-            cancelText="Cancel"
-            onConfirm={() => triggerBuild()}
-          >
-            <Button type="primary" icon={<ThunderboltOutlined />} loading={building}>Build</Button>
-          </Popconfirm>,
-          <PercentilePicker key="pct" value={latencyPct} onChange={setLatencyPct} />,
-          <TimeWindow key="tw" value={range} onChange={setRange} />,
-        ]}
+        extra={
+          <Space>
+            <Button type="primary" icon={<ThunderboltOutlined />} loading={building} onClick={() => confirmBuild()}>Build</Button>
+            <PercentilePicker value={latencyPct} onChange={setLatencyPct} />
+            <TimeWindow value={range} onChange={setRange} />
+          </Space>
+        }
       />
 
       {loading ? (
