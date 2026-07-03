@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { useHistory, useParams } from 'react-router-dom';
-import { Card, Col, Descriptions, Empty, PageHeader, Row, Spin, Statistic, Table, Tabs, Tag } from 'antd';
+import { Button, Card, Col, Descriptions, Empty, PageHeader, Popconfirm, Row, Spin, Statistic, Table, Tabs, Tag, message } from 'antd';
+import { ThunderboltOutlined } from '@ant-design/icons';
 
-import { CodeBlock, PercentilePicker, QueryChips, fmtMs, fmtTs, getJson, pctLabel, preAggStatusTag, rangeParams, useSharedRange } from '../monitoring/common';
+import { CodeBlock, PercentilePicker, QueryChips, fmtMs, fmtTs, getJson, pctLabel, postJson, preAggStatusTag, rangeParams, useSharedRange } from '../monitoring/common';
 import { TimeWindow } from '../monitoring/TimeWindow';
 
 const { TabPane } = Tabs;
@@ -49,12 +50,33 @@ export function PreAggDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, data]);
 
-  const loadPartitions = () => {
-    if (parts || partsLoading) return;
+  const loadPartitions = (force = false) => {
+    if ((parts || partsLoading) && !force) return;
     setPartsLoading(true);
     getJson(`playground/pre-agg-monitor/preagg-partitions?id=${encodeURIComponent(id)}`)
       .then((r) => setParts(r || { partitions: [] }))
       .finally(() => setPartsLoading(false));
+  };
+
+  // Trigger a build. No `partition` → build all partitions of the pre-agg; a
+  // `partition` (table name) rebuilds just that one. Uses the resolved pre-agg
+  // id from the loaded detail (p.id), not the possibly-fuzzy URL param.
+  const [building, setBuilding] = useState(false);
+  const triggerBuild = (partition?: string) => {
+    const preAggId = data?.preAgg?.id || id;
+    const qs = `?id=${encodeURIComponent(preAggId)}${partition ? `&partition=${encodeURIComponent(partition)}` : ''}`;
+    setBuilding(true);
+    postJson(`playground/pre-agg-monitor/build${qs}`)
+      .then((r) => {
+        if (r && r.error) {
+          message.error(r.error);
+        } else {
+          message.success(partition ? 'Partition build triggered' : 'Build triggered for all partitions');
+          if (partition) loadPartitions(true);
+        }
+      })
+      .catch(() => message.error('Failed to trigger build'))
+      .finally(() => setBuilding(false));
   };
 
   const loadUsedBy = (page: number) => {
@@ -95,6 +117,24 @@ export function PreAggDetailPage() {
     { title: 'Last built', dataIndex: 'lastBuilt', key: 'lastBuilt', width: 180, render: fmtTs },
     { title: 'Versions', dataIndex: 'versionCount', key: 'versionCount', width: 90, render: (v: number) => v || '—' },
     { title: 'TZ', dataIndex: 'timezone', key: 'timezone', width: 80 },
+    {
+      title: '',
+      key: 'build',
+      width: 90,
+      render: (_: any, r: any) =>
+        r.tableName ? (
+          <Popconfirm
+            title="Build this partition now?"
+            okText="Build"
+            cancelText="Cancel"
+            onConfirm={() => triggerBuild(r.tableName)}
+          >
+            <Button type="link" size="small" icon={<ThunderboltOutlined />} disabled={r.status === 'building'}>
+              {r.status === 'building' ? 'building' : 'build'}
+            </Button>
+          </Popconfirm>
+        ) : null,
+    },
   ];
 
   const p = data ? data.preAgg : null;
@@ -135,6 +175,15 @@ export function PreAggDetailPage() {
         subTitle={p ? p.name : id}
         tags={p ? (preAggStatusTag(p) ?? undefined) : undefined}
         extra={[
+          <Popconfirm
+            key="build"
+            title="Build all partitions of this pre-aggregation now?"
+            okText="Build"
+            cancelText="Cancel"
+            onConfirm={() => triggerBuild()}
+          >
+            <Button type="primary" icon={<ThunderboltOutlined />} loading={building}>Build</Button>
+          </Popconfirm>,
           <PercentilePicker key="pct" value={latencyPct} onChange={setLatencyPct} />,
           <TimeWindow key="tw" value={range} onChange={setRange} />,
         ]}

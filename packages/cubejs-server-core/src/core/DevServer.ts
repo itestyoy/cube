@@ -692,6 +692,36 @@ export class DevServer {
       }
     }));
 
+    // Trigger a pre-aggregation build. Without `partition` builds all
+    // partitions of the pre-agg; with `partition` (a table name) builds just
+    // that one. Kicks the build off in the background and returns immediately.
+    app.post('/playground/pre-agg-monitor/build', catchErrors(async (req, res) => {
+      const id = String((req.body && req.body.id) || req.query.id || '');
+      const partition = String((req.body && req.body.partition) || req.query.partition || '');
+      if (!id) {
+        res.status(400).json({ error: 'id required' });
+        return;
+      }
+      const ctx = { authInfo: null, securityContext: {}, requestId: getRequestIdFromRequest(req) } as any;
+      try {
+        // eslint-disable-next-line global-require
+        const { RefreshScheduler } = require('./RefreshScheduler');
+        const scheduler = new RefreshScheduler(this.cubejsServer);
+        await scheduler.buildPreAggregations(ctx, {
+          metadata: {},
+          timezones: ['UTC'],
+          // `partitions` filters preAggregationPartitions by table name, so a
+          // single partition can be rebuilt in isolation.
+          preAggregations: [{ id, partitions: partition ? [partition] : undefined }],
+          forceBuildPreAggregations: true,
+          throwErrors: false,
+        });
+        res.json({ ok: true, id, partition: partition || null });
+      } catch (e: any) {
+        res.status(500).json({ error: e?.message || String(e) });
+      }
+    }));
+
     // ----- Insights (query analytics) -------------------------------------
     app.get('/playground/insights/top-queries', catchErrors(async (req, res) => {
       const t = telemetry();
