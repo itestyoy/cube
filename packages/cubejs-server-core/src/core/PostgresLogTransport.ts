@@ -107,9 +107,6 @@ type QueryLogRow = {
   generatedSql: any;
   queryHash: string | null;
   queryShape: any;
-  constituents: number | null;
-  constituentsAccelerated: number | null;
-  decomposed: boolean | null;
 };
 
 type BuildLogRow = {
@@ -207,10 +204,7 @@ export class PostgresLogTransport {
             sql                           TEXT,
             generated_sql                 JSONB,
             query_hash                    TEXT,
-            query_shape                   JSONB,
-            constituents                  INTEGER,
-            constituents_accelerated      INTEGER,
-            decomposed                    BOOLEAN
+            query_shape                   JSONB
           )
         `);
         await client.query(`
@@ -247,10 +241,7 @@ export class PostgresLogTransport {
             ADD COLUMN IF NOT EXISTS sql                           TEXT,
             ADD COLUMN IF NOT EXISTS generated_sql                 JSONB,
             ADD COLUMN IF NOT EXISTS query_hash                    TEXT,
-            ADD COLUMN IF NOT EXISTS query_shape                   JSONB,
-            ADD COLUMN IF NOT EXISTS constituents                  INTEGER,
-            ADD COLUMN IF NOT EXISTS constituents_accelerated      INTEGER,
-            ADD COLUMN IF NOT EXISTS decomposed                    BOOLEAN
+            ADD COLUMN IF NOT EXISTS query_shape                   JSONB
         `);
         await client.query(`
           ALTER TABLE ${this.schema}.preagg_build_log
@@ -369,10 +360,6 @@ export class PostgresLogTransport {
       securityContext: params.securityContext ?? null,
       sql: typeof params.sql === 'string' ? params.sql : null,
       generatedSql: params.generatedSql ?? null,
-      constituents: typeof params.constituents === 'number' ? params.constituents : null,
-      constituentsAccelerated:
-        typeof params.constituentsAccelerated === 'number' ? params.constituentsAccelerated : null,
-      decomposed: typeof params.decomposed === 'boolean' ? params.decomposed : null,
       ...this.shapeOf(params.query),
     });
     this.cap(this.queryBuffer);
@@ -564,7 +551,7 @@ export class PostgresLogTransport {
   }
 
   private async insertQueries(rows: QueryLogRow[]): Promise<void> {
-    const cols = 21;
+    const cols = 18;
     const values: any[] = [];
     const tuples = rows.map((r, i) => {
       const base = i * cols;
@@ -587,15 +574,12 @@ export class PostgresLogTransport {
         r.generatedSql === null ? null : JSON.stringify(r.generatedSql),
         r.queryHash,
         r.queryShape === null ? null : JSON.stringify(r.queryShape),
-        r.constituents,
-        r.constituentsAccelerated,
-        r.decomposed,
       );
       return `(${Array.from({ length: cols }, (_, k) => `$${base + k + 1}`).join(',')})`;
     });
     await this.pool!.query(
       `INSERT INTO ${this.schema}.query_log
-        (ts, request_id, api_type, duration_ms, queries, queries_with_pre_aggregations, used_pre_aggregations, db_type, is_playground, query, status, error, external, security_context, sql, generated_sql, query_hash, query_shape, constituents, constituents_accelerated, decomposed)
+        (ts, request_id, api_type, duration_ms, queries, queries_with_pre_aggregations, used_pre_aggregations, db_type, is_playground, query, status, error, external, security_context, sql, generated_sql, query_hash, query_shape)
        VALUES ${tuples.join(',')}`,
       values,
     );
@@ -737,7 +721,7 @@ export class PostgresLogTransport {
     const { rows } = await this.pool.query(
       `SELECT id, ts, request_id, api_type, duration_ms, queries, queries_with_pre_aggregations,
               used_pre_aggregations, db_type, is_playground, status, error, external, security_context,
-              query, sql, generated_sql, constituents, constituents_accelerated, decomposed
+              query, sql, generated_sql
        FROM ${this.schema}.query_log
        WHERE ${where}
        ORDER BY ${orderBy}
@@ -896,7 +880,7 @@ export class PostgresLogTransport {
     const { rows } = await this.pool.query(
       `SELECT id, ts, request_id, api_type, duration_ms, queries, queries_with_pre_aggregations,
               used_pre_aggregations, db_type, is_playground, status, error, external, security_context,
-              query, sql, generated_sql, constituents, constituents_accelerated, decomposed
+              query, sql, generated_sql
        FROM ${this.schema}.query_log
        WHERE id = $1`,
       [id],
@@ -1022,14 +1006,7 @@ export class PostgresLogTransport {
               coalesce(round(avg(duration_ms)),0)::int                                   AS avg_ms,
               coalesce(percentile_disc($4) within group (order by duration_ms),0)::int   AS p_ms,
               coalesce(sum(duration_ms),0)::bigint                                        AS total_ms,
-              -- hit_rate = fully pre-agg-served executions: any pre-agg used AND
-              -- not a decomposed query where some constituents scanned raw.
-              round(100.0 * sum(CASE WHEN coalesce(queries_with_pre_aggregations,0) > 0
-                    AND NOT (coalesce(decomposed,false) AND coalesce(constituents_accelerated,0) < coalesce(constituents,0))
-                    THEN 1 ELSE 0 END) / count(*))::int AS hit_rate,
-              -- partial: decomposed queries only some of whose parts were accelerated
-              sum(CASE WHEN coalesce(decomposed,false) AND coalesce(constituents_accelerated,0) < coalesce(constituents,0)
-                    AND coalesce(constituents_accelerated,0) > 0 THEN 1 ELSE 0 END)::int AS partial,
+              round(100.0 * sum(CASE WHEN coalesce(queries_with_pre_aggregations,0) > 0 THEN 1 ELSE 0 END) / count(*))::int AS hit_rate,
               sum(CASE WHEN status='error' THEN 1 ELSE 0 END)::int                        AS errors,
               max(ts)                                                                     AS last_seen,
               (array_agg(query_shape ORDER BY ts DESC))[1]                                AS shape,

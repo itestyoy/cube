@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useHistory } from 'react-router-dom';
-import { Alert, Button, Col, Radio, Row, Switch, Table, Tabs, Tag, Tooltip } from 'antd';
+import { Alert, Button, Col, Radio, Row, Switch, Table, Tabs, Tag } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 
 import { ChipList, CodeBlock, MemberTag, PercentilePicker, QueryChips, ShapeChips, cacheTag, fmtMs, fmtTs, getJson, pctLabel, rangeParams, useSharedRange } from '../monitoring/common';
@@ -206,21 +206,7 @@ export function InsightsPage() {
     { title: 'Avg', dataIndex: 'avg_ms', key: 'avg_ms', width: 90, render: fmtMs },
     { title: pctLabel(latencyPct), dataIndex: 'p_ms', key: 'p_ms', width: 90, render: fmtMs },
     { title: 'Total time', dataIndex: 'total_ms', key: 'total_ms', width: 110, render: (v: number) => fmtTotal(Number(v)), sorter: (a: any, b: any) => Number(a.total_ms) - Number(b.total_ms) },
-    {
-      title: 'Hit-rate',
-      key: 'hit_rate',
-      width: 130,
-      render: (_: any, r: any) => (
-        <span>
-          <Tag color={r.hit_rate >= 80 ? 'green' : r.hit_rate > 0 ? 'orange' : 'red'}>{r.hit_rate}%</Tag>
-          {r.partial ? (
-            <Tooltip title="Executions that only partially used pre-aggs (a subquery / correlated / multi-stage part scanned raw).">
-              <Tag color="orange">{r.partial} partial</Tag>
-            </Tooltip>
-          ) : null}
-        </span>
-      ),
-    },
+    { title: 'Hit-rate', dataIndex: 'hit_rate', key: 'hit_rate', width: 100, render: (v: number) => <Tag color={v >= 80 ? 'green' : v > 0 ? 'orange' : 'red'}>{v}%</Tag> },
     { title: 'Errors', dataIndex: 'errors', key: 'errors', width: 80, render: (v: number) => (v ? <Tag color="red">{v}</Tag> : '—') },
     { title: 'Last seen', dataIndex: 'last_seen', key: 'last_seen', width: 170, render: fmtTs },
   ];

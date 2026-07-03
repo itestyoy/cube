@@ -134,30 +134,10 @@ export class PreAggregations {
   public preAggregationsDescription(): FullPreAggregationDescription[] {
     const disableExternalPreAggregations = this.query.options?.disableExternalPreAggregations;
     const extraPreAggregations: FullPreAggregationDescription[] = (this.query as any).extraPreAggregations || [];
-    const mainDescription = this.preAggregationsDescriptionLocal();
-    const subQueryDescriptions = this.query.subQueryDimensions
-      .map(d => this.query.subQueryDescription(d).subQuery)
-      .map(q => q.preAggregations.preAggregationsDescription());
-    const preAggregations = [mainDescription]
-      .concat(subQueryDescriptions)
-      .concat([extraPreAggregations]);
-
-    // Per-constituent pre-aggregation coverage (see preAggregationsCoverage).
-    // Computed here since the pre-flatten array already distinguishes the main
-    // query from each subQuery-dimension constituent. Correlated / multi-stage
-    // subqueries fold into the flat extraPreAggregations (no per-constituent
-    // identity) and are built with disableExternalPreAggregations, so they're
-    // accounted conservatively as "decomposed, not independently accelerated".
-    const correlatedCount = ((this.query as any).correlatedSubQueryJoins || []).length;
-    (this as any)._preAggregationsCoverage = {
-      constituents: 1 + subQueryDescriptions.length + correlatedCount,
-      accelerated: (mainDescription.length ? 1 : 0) + subQueryDescriptions.filter(d => d.length).length,
-      decomposed:
-        subQueryDescriptions.length > 0 ||
-        correlatedCount > 0 ||
-        Boolean((this.query as any).multiStageQuery) ||
-        extraPreAggregations.length > 0,
-    };
+    const preAggregations = [this.preAggregationsDescriptionLocal()].concat(
+      this.query.subQueryDimensions.map(d => this.query.subQueryDescription(d).subQuery)
+        .map(q => q.preAggregations.preAggregationsDescription())
+    ).concat([extraPreAggregations]);
 
     return R.pipe(
       R.unnest as (list: any[][]) => any[],
@@ -166,23 +146,6 @@ export class PreAggregations {
       R.filter((agg: FullPreAggregationDescription) => !(disableExternalPreAggregations && agg.external)),
       R.uniqBy(desc => desc.tableName)
     )(preAggregations);
-  }
-
-  /**
-   * Pre-aggregation coverage for one logical query. `constituents` is the
-   * number of independently-matched query parts (main + subQuery dimensions +
-   * correlated joins); `accelerated` is how many of the cleanly-enumerable
-   * parts (main + subQuery dims) matched a pre-aggregation; `decomposed` is true
-   * when the query has any subquery / correlated / multi-stage part. Lets the
-   * monitoring layer tell a fully-pre-agg query from one where only some parts
-   * were served. Falls back to a single-constituent estimate if
-   * preAggregationsDescription hasn't run yet.
-   */
-  public preAggregationsCoverage(): { constituents: number; accelerated: number; decomposed: boolean } {
-    if (!(this as any)._preAggregationsCoverage) {
-      this.preAggregationsDescription();
-    }
-    return (this as any)._preAggregationsCoverage;
   }
 
   private preAggregationsDescriptionLocal(): FullPreAggregationDescription[] {

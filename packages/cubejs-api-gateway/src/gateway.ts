@@ -2115,13 +2115,6 @@ class ApiGateway {
               (r: any) => r.getRootResultObject()[0].usedPreAggregations || {}
             )
           ),
-          // Per-constituent pre-aggregation coverage (main + subquery dims +
-          // correlated joins) summed across the request's queries; a decomposed
-          // query where constituentsAccelerated < constituents was only
-          // partially served by pre-aggs.
-          constituents: sqlQueries.reduce((n: number, q: any) => n + (q?.preAggregationsCoverage?.constituents ?? 1), 0),
-          constituentsAccelerated: sqlQueries.reduce((n: number, q: any) => n + (q?.preAggregationsCoverage?.accelerated ?? 0), 0),
-          decomposed: sqlQueries.some((q: any) => q?.preAggregationsCoverage?.decomposed),
           // Whether the result was served from external storage (Cube Store) —
           // used to label the cache type in the Query History view.
           external: results.some(
@@ -2188,7 +2181,7 @@ class ApiGateway {
       // Pre-aggregation usage per executed query, collected so we can emit a
       // rich telemetry event for the SQL API (the Rust-side 'Load Request
       // Success' carries only the raw SQL and no pre-agg info).
-      const preAggInfos: Array<{ used: any; external: boolean; coverage?: { constituents: number; accelerated: number; decomposed: boolean } }> = [];
+      const preAggInfos: Array<{ used: any; external: boolean }> = [];
 
       const streamResponse = async (sqlQuery) => {
         const q: QueryBody = {
@@ -2227,7 +2220,7 @@ class ApiGateway {
           const adapterApi = await this.getAdapterApi(context);
           const response = await adapterApi.executeQuery(finalQuery);
 
-          preAggInfos.push({ used: (response as any).usedPreAggregations || {}, external: Boolean((response as any).external), coverage: (sqlQueries[0] as any)?.preAggregationsCoverage });
+          preAggInfos.push({ used: (response as any).usedPreAggregations || {}, external: Boolean((response as any).external) });
 
           const annotation = prepareAnnotation(
             metaConfigResult, normalizedQueries[0]
@@ -2270,7 +2263,7 @@ class ApiGateway {
               sqlQueries[index],
             );
 
-            preAggInfos.push({ used: (response as any).usedPreAggregations || {}, external: Boolean((response as any).external), coverage: (sqlQueries[index] as any)?.preAggregationsCoverage });
+            preAggInfos.push({ used: (response as any).usedPreAggregations || {}, external: Boolean((response as any).external) });
 
             return this.prepareResultTransformData(
               context,
@@ -2309,14 +2302,6 @@ class ApiGateway {
           ).length,
           usedPreAggregations: Object.assign({}, ...preAggInfos.map((p) => p.used || {})),
           external: preAggInfos.some((p) => p.external),
-          // Per-constituent pre-aggregation coverage summed across the executed
-          // queries: `constituents` = independently-matched query parts (main +
-          // subquery dims + correlated joins), `constituentsAccelerated` = how
-          // many were pre-agg-served. A decomposed query where these differ was
-          // only partially accelerated (some parts scanned the raw source).
-          constituents: preAggInfos.reduce((n, p) => n + (p.coverage?.constituents ?? 1), 0),
-          constituentsAccelerated: preAggInfos.reduce((n, p) => n + (p.coverage?.accelerated ?? (p.used && Object.keys(p.used).length ? 1 : 0)), 0),
-          decomposed: preAggInfos.some((p) => p.coverage?.decomposed),
           // Inbound SQL the client (e.g. Metabase) sent — same value the Rust
           // 'Load Request Success' carries, linked here to the Cube query and
           // requestId (the shared span id) in one record.
