@@ -275,7 +275,7 @@ export function PreAggDetailPage() {
             </TabPane>
 
             <TabPane tab="Partitions" key="partitions">
-              {partsLoading ? (
+              {!parts && partsLoading ? (
                 <div style={{ textAlign: 'center', padding: 32 }}><Spin /></div>
               ) : !parts || !parts.found ? (
                 <Empty description="Partition info unavailable." />
@@ -296,6 +296,7 @@ export function PreAggDetailPage() {
                     dataSource={parts.partitions || []}
                     columns={partitionColumns}
                     size="small"
+                    loading={partsLoading}
                     pagination={{ defaultPageSize: 25, showSizeChanger: true, pageSizeOptions: ["10","25","50","100"] }}
                     expandable={{
                       expandedRowRender: (r: any) => (
