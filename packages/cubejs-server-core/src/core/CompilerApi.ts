@@ -69,6 +69,7 @@ export interface SqlResult {
   order?: any;
   cacheKeyQueries: any;
   preAggregations: any;
+  preAggregationsCoverage?: { constituents: number; accelerated: number; decomposed: boolean };
   dataSource: string;
   aliasNameToMember: any;
   rollupMatchResults?: any;
@@ -359,6 +360,7 @@ export class CompilerApi {
       order: sqlGenerator.order,
       cacheKeyQueries: sqlGenerator.cacheKeyQueries(),
       preAggregations: sqlGenerator.preAggregations.preAggregationsDescription(),
+      preAggregationsCoverage: sqlGenerator.preAggregations.preAggregationsCoverage(),
       dataSource: sqlGenerator.dataSource,
       aliasNameToMember: sqlGenerator.aliasNameToMember,
       rollupMatchResults: includeDebugInfo ?

@@ -1,5 +1,5 @@
 import { CSSProperties, useState } from 'react';
-import { Radio, Tag } from 'antd';
+import { Radio, Tag, Tooltip } from 'antd';
 import styled from 'styled-components';
 import { ThunderboltFilled } from '@ant-design/icons';
 // Prism core must load before the grammar components register on it.
@@ -206,6 +206,24 @@ export function cacheTag(row: any) {
   if (row.status === 'error') {
     return <Tag color="red">error</Tag>;
   }
+  const tot = row.constituents;
+  const acc = row.constituents_accelerated;
+  const hasCoverage = typeof tot === 'number' && typeof acc === 'number' && tot > 0;
+  const anyPreAgg = row.queries_with_pre_aggregations > 0 || (hasCoverage && acc > 0) || Boolean(row.external);
+  if (!anyPreAgg) {
+    return <Tag>raw db</Tag>;
+  }
+  // A decomposed query (subquery / correlated / multi-stage) where not every
+  // constituent was pre-agg-served — some parts scanned the raw source.
+  if (hasCoverage && acc < tot) {
+    return (
+      <Tooltip title={`${acc} of ${tot} query parts served by a pre-aggregation; the rest scanned the raw source (decomposed query).`}>
+        <Tag color="orange" icon={<ThunderboltFilled />}>
+          pre-agg {acc}/{tot}
+        </Tag>
+      </Tooltip>
+    );
+  }
   if (row.external) {
     return (
       <Tag color="gold" icon={<ThunderboltFilled />}>
@@ -213,14 +231,11 @@ export function cacheTag(row: any) {
       </Tag>
     );
   }
-  if (row.queries_with_pre_aggregations > 0) {
-    return (
-      <Tag color="green" icon={<ThunderboltFilled />}>
-        pre-agg
-      </Tag>
-    );
-  }
-  return <Tag>raw db</Tag>;
+  return (
+    <Tag color="green" icon={<ThunderboltFilled />}>
+      pre-agg
+    </Tag>
+  );
 }
 
 /**

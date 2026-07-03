@@ -26,6 +26,10 @@ export function QueryDetailPage() {
   }, [id]);
 
   const usedKeys = row && row.used_pre_aggregations ? Object.keys(row.used_pre_aggregations) : [];
+  const tot = row && row.constituents;
+  const acc = row && row.constituents_accelerated;
+  const hasCoverage = typeof tot === 'number' && typeof acc === 'number' && tot > 0;
+  const partial = hasCoverage && acc < tot;
 
   return (
     <div style={{ padding: '16px 24px' }}>
@@ -49,6 +53,13 @@ export function QueryDetailPage() {
               <Descriptions.Item label="Type">Query</Descriptions.Item>
               <Descriptions.Item label="Client">{(row.api_type || '—').toUpperCase()}</Descriptions.Item>
               <Descriptions.Item label="Cache">{cacheTag(row)}</Descriptions.Item>
+              <Descriptions.Item label="Pre-agg coverage">
+                {hasCoverage
+                  ? (row.decomposed
+                    ? `${acc}/${tot} query parts${partial ? ' (partial)' : ' (full)'}`
+                    : (acc > 0 ? 'full' : '—'))
+                  : '—'}
+              </Descriptions.Item>
               <Descriptions.Item label="Time">{fmtTs(row.ts)}</Descriptions.Item>
               <Descriptions.Item label="Status">{row.status}</Descriptions.Item>
               <Descriptions.Item label="DB type" span={2}>
@@ -80,6 +91,13 @@ export function QueryDetailPage() {
               </TabPane>
 
               <TabPane tab="Pre-Aggregation" key="preaggs">
+                {partial && (
+                  <p style={{ color: '#d46b08' }}>
+                    <b>Partially accelerated:</b> {acc} of {tot} query parts used a pre-aggregation; the rest (a
+                    subquery / correlated / multi-stage part) scanned the raw source. Correlated & multi-stage
+                    parts run with external pre-aggregations disabled.
+                  </p>
+                )}
                 {usedKeys.length ? (
                   <div>
                     <p>This request was accelerated by:</p>
