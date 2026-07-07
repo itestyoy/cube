@@ -1,6 +1,6 @@
 {
   "name": "@cubejs-backend/testing",
-  "version": "1.6.64",
+  "version": "1.7.0",
   "description": "Cube.js e2e tests",
   "author": "Cube Dev, Inc.",
   "repository": {
@@ -12,7 +12,7 @@
   "main": "dist/src/index.js",
   "typings": "dist/src/index.d.ts",
   "engines": {
-    "node": "^14.0.0 || ^16.0.0 || >=17.0.0"
+    "node": ">=20.0.0"
   },
   "scripts": {
     "cypress:open": "kill-port 4000 && TEST_PLAYGROUND_PORT=3080 yarn cypress:birdbox",
@@ -71,8 +71,6 @@
     "smoke:lambda:snapshot": "jest --updateSnapshot --verbose -i dist/test/smoke-lambda.test.js",
     "smoke:materialize": "jest --verbose -i dist/test/smoke-materialize.test.js",
     "smoke:materialize:snapshot": "jest --verbose --updateSnapshot -i dist/test/smoke-materialize.test.js",
-    "smoke:oracle": "jest --verbose -i dist/test/smoke-oracle.test.js",
-    "smoke:oracle:snapshot": "jest --verbose --updateSnapshot -i dist/test/smoke-oracle.test.js",
     "smoke:questdb": "jest --verbose -i dist/test/smoke-questdb.test.js",
     "smoke:questdb:snapshot": "jest --verbose --updateSnapshot -i dist/test/smoke-questdb.test.js",
     "smoke:multidb": "jest --verbose -i dist/test/smoke-multidb.test.js",
@@ -102,15 +100,15 @@
     "birdbox-fixtures"
   ],
   "dependencies": {
-    "@cubejs-backend/cubestore-driver": "1.6.64",
+    "@cubejs-backend/cubestore-driver": "1.7.0",
     "@cubejs-backend/dotenv": "^9.0.2",
-    "@cubejs-backend/ksql-driver": "1.6.64",
-    "@cubejs-backend/postgres-driver": "1.6.64",
-    "@cubejs-backend/query-orchestrator": "1.6.64",
-    "@cubejs-backend/schema-compiler": "1.6.64",
-    "@cubejs-backend/shared": "1.6.64",
-    "@cubejs-backend/testing-shared": "1.6.64",
-    "@cubejs-client/ws-transport": "1.6.64",
+    "@cubejs-backend/ksql-driver": "1.7.0",
+    "@cubejs-backend/postgres-driver": "1.7.0",
+    "@cubejs-backend/query-orchestrator": "1.7.0",
+    "@cubejs-backend/schema-compiler": "1.7.0",
+    "@cubejs-backend/shared": "1.7.0",
+    "@cubejs-backend/testing-shared": "1.7.0",
+    "@cubejs-client/ws-transport": "1.7.0",
     "dedent": "^0.7.0",
     "fs-extra": "^8.1.0",
     "http-proxy": "^1.18.1",
@@ -121,13 +119,13 @@
   },
   "devDependencies": {
     "@4tw/cypress-drag-drop": "^1.6.0",
-    "@cubejs-backend/linter": "1.6.64",
-    "@cubejs-client/core": "1.6.64",
+    "@cubejs-backend/linter": "1.7.0",
+    "@cubejs-client/core": "1.7.0",
     "@jest/globals": "^29",
     "@types/dedent": "^0.7.0",
     "@types/http-proxy": "^1.17.5",
     "@types/jest": "^29",
-    "@types/node": "^20",
+    "@types/node": "^22",
     "cypress": "14.0.0",
     "cypress-image-snapshot": "^4.0.1",
     "cypress-localstorage-commands": "^1.4.5",

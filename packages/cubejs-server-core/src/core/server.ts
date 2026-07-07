@@ -571,7 +571,6 @@ export class CubejsServerCore {
           ),
           externalDialectClass: this.options.externalDialectFactory && this.options.externalDialectFactory(context),
           schemaVersion: currentSchemaVersion,
-          contextToRoles: this.options.contextToRoles,
           contextToGroups: this.options.contextToGroups,
           preAggregationsSchema: await this.preAggregationsSchema(context),
           context,
@@ -762,7 +761,6 @@ export class CubejsServerCore {
   protected createCompilerApiOptions(options: Record<string, any> = {}): CompilerApiOptions {
     return {
       schemaVersion: options.schemaVersion || this.options.schemaVersion,
-      contextToRoles: this.options.contextToRoles,
       contextToGroups: this.options.contextToGroups,
       devServer: this.options.devServer,
       logger: this.logger,
