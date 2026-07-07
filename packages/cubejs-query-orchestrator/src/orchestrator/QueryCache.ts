@@ -937,6 +937,30 @@ export class QueryCache {
               cacheKey,
             });
             return res;
+          })
+          // A cache write failure (e.g. the result exceeds Cube Store's
+          // transport message limits and the connection is reset) must not
+          // fail the query: the result is already computed. Throwing here
+          // makes such queries impossible to ever complete — every poll
+          // recomputes the result and dies on the same write, looping
+          // forever. Serve the result uncached instead.
+          .catch(e => {
+            this.logger('Cache set failed, serving uncached result', {
+              cacheKey,
+              error: e.stack || e,
+              requestId: options.requestId,
+              spanId,
+              primaryQuery,
+              renewCycle
+            });
+            this.cacheDriver.remove(redisKey)
+              .catch(err => this.logger('Error removing key', {
+                cacheKey,
+                spanId,
+                error: err.stack || err,
+                requestId: options.requestId
+              }));
+            return res;
           });
       }).catch(e => {
         if (!(e instanceof ContinueWaitError)) {
