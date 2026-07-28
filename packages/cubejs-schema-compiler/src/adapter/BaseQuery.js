@@ -6293,7 +6293,15 @@ export class BaseQuery {
         if (!rightDimension) return;
 
         const normalizedRightDimension = normalizeDimensionPath(rightDimension);
-        if (config.excludeFilters.has(normalizedRightDimension)) return;
+
+        // filtersRequiresDimension wins over excludeFilters. The two lists answer different
+        // questions and routinely hold the same dimension (e.g. retention_by_day): the filter
+        // must NOT be pushed into the subquery (excludeFilters), yet its presence still
+        // REQUIRES the dimension in the main query so the correlated comparison is built.
+        // Bailing out on excludeFilters first made this check unreachable for exactly those
+        // dimensions it was written for, letting the subquery aggregate uncorrelated.
+        const requiresDimension = config.filtersRequireDimension.has(normalizedRightDimension);
+        if (!requiresDimension && config.excludeFilters.has(normalizedRightDimension)) return;
 
         if (hasAllowedDimensions) {
           const leftDimension = dimensionMapping.get(normalizedRightDimension);
@@ -6304,8 +6312,7 @@ export class BaseQuery {
           item => item?.allDependencies?.includes(normalizedRightDimension)
         );
 
-        if (config.filtersRequireDimension.has(normalizedRightDimension) &&
-            !selected) {
+        if (requiresDimension && !selected) {
           throw new UserError(
             `Filter on '${normalizedRightDimension}' requires dimension selection in main query.`
           );
