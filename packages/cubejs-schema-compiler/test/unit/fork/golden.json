@@ -359,6 +359,516 @@
     ],
     "preAggregations": []
   },
+  "production shape: three <= dimensions, all selected and filtered": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\",\n      \"ga.unit_sequence_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2, 3, 4, 5) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__retention_by_day` <= `query`.retention_by_day AND `base`.`query__session_number` <= `query`.session_number AND `base`.`query__unit_sequence_number` <= `query`.unit_sequence_number\n            )) `query__cumulative_ad_revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) AND (`query`.retention_by_day <= CAST(? AS INT64)) AND (`query`.session_number IN (CAST(? AS INT64), CAST(? AS INT64), CAST(? AS INT64))) AND (`query`.unit_sequence_number > CAST(? AS INT64)) GROUP BY 1, 2, 3, 4, 5 ORDER BY 5 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "7",
+      "1",
+      "2",
+      "3",
+      "0"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "cumulative_ad_revenue",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: three <= dimensions, one selected": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), WEEK(MONDAY))) `query__cohort_date_week`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"week\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), WEEK(MONDAY))) `query__cohort_date_week`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2, 3) as base\n              where `base`.`query__cohort_date_week` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), WEEK(MONDAY))) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__retention_by_day` <= `query`.retention_by_day\n            )) `query__cumulative_ad_revenue`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) AND (`query`.retention_by_day IN (CAST(? AS INT64), CAST(? AS INT64), CAST(? AS INT64), CAST(? AS INT64))) GROUP BY 1, 2, 3 ORDER BY 3 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "0",
+      "1",
+      "3",
+      "7"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "cumulative_ad_revenue",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: three <= dimensions, none selected or filtered": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), MONTH)) `query__cohort_date_month`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.country\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"month\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"filters\": [],\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), MONTH)) `query__cohort_date_month`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3) as base\n              where `base`.`query__cohort_date_month` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), MONTH)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__country` = `query`.country\n            )) `query__cumulative_ad_revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3 ORDER BY 3 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "cumulative_ad_revenue",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: filter on one of the required dimensions without selecting it is refused": {
+    "error": "Filter on 'ga.session_number' requires dimension selection in main query."
+  },
+  "production shape: includeFilters with excluded and required dimensions": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.ad_format\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"banner\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.ad_format = ?) GROUP BY 1, 2, 3, 4) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__retention_by_day` <= `query`.retention_by_day AND `base`.`query__session_number` <= `query`.session_number\n            )) `query__banner_ad_revenue`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__retention_by_day` <= `query`.retention_by_day AND `base`.`query__session_number` <= `query`.session_number\n            )) `query__cumulative_ad_revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.retention_by_day <= CAST(? AS INT64)) AND (`query`.session_number <= CAST(? AS INT64)) GROUP BY 1, 2, 3, 4 ORDER BY 4 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "banner",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "28",
+      "5"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "banner_ad_revenue",
+        "preAgg": null
+      },
+      {
+        "member": "cumulative_ad_revenue",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: includeFilters, a query filter on the same member stays on the outer query": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.ad_format\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"banner\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"timeDimensions\": [],\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.ad_format = ?) GROUP BY 1) as base\n              where `base`.`query__app_name` = `query`.app_name\n            )) `query__banner_ad_revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.ad_format = ?) GROUP BY 1 ORDER BY 2 DESC",
+    "params": [
+      "banner",
+      "rewarded"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "banner_ad_revenue",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: explicit = entries, selected": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, \n            any_value((\n              select sum(query__count)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.language_family\",\n      \"ga.language_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.language_family\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"Slavic\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.language_family = ?) GROUP BY 1, 2, 3, 4) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__language_family` = `query`.language_family AND `base`.`query__language_name` = `query`.language_name\n            )) `query__language_users`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.language_family = ?) GROUP BY 1, 2, 3, 4 ORDER BY 4 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "Slavic",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "Slavic"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "language_users",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: explicit = entries, filtered but not selected": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, \n            any_value((\n              select sum(query__count)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.language_name\",\n        \"operator\": \"notEquals\",\n        \"values\": [\n          \"en\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"timeDimensions\": [],\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.language_name <> ? OR `query`.language_name IS NULL) GROUP BY 1) as base\n              where `base`.`query__app_name` = `query`.app_name\n            )) `query__language_users`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.language_name <> ? OR `query`.language_name IS NULL) GROUP BY 1 ORDER BY 2 DESC",
+    "params": [
+      "en",
+      "en"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "language_users",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: includeFilters only": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, \n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.country\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      },\n      {\n        \"member\": \"ga.ad_format\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"interstitial\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.spend) `query__spend`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) AND (`query`.ad_format = ?) GROUP BY 1, 2, 3) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__country` = `query`.country\n            )) `query__interstitial_spend`, \n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.country\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.spend) `query__spend`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2, 3) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__country` = `query`.country\n            )) `query__cohort_spend`, sum(`query`.spend) `query__spend`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2, 3 ORDER BY 3 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "interstitial",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "interstitial_spend",
+        "preAgg": null
+      },
+      {
+        "member": "cohort_spend",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: asJoin with the joined template, <= dimensions selected": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, \n            sum(base_players_with_units.value) `query__players_with_units`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`\nLEFT JOIN (\n          SELECT\n              `base_players_with_units`.`query__cohort_date_day`, `base_players_with_units`.`query__app_name`, `base_players_with_units`.`query__retention_by_day`, `base_players_with_units`.`query__session_number`,\n              sum(query__count) as value\n            FROM (\n                  SELECT `base_players_with_units`.`query__cohort_date_day`, `base_players_with_units`.`query__app_name`, `base_players_with_units`.`query__retention_by_day`, `base_players_with_units`.`query__session_number`\n                    FROM (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4) as base_players_with_units\n                  GROUP BY ALL\n              ) as base_players_with_units\n               JOIN (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4) as `query`\n                  on `query`.`query__cohort_date_day` = `base_players_with_units`.`query__cohort_date_day` AND `query`.`query__app_name` = `base_players_with_units`.`query__app_name` AND `query`.`query__retention_by_day` <= `base_players_with_units`.`query__retention_by_day` AND `query`.`query__session_number` <= `base_players_with_units`.`query__session_number`\n          GROUP BY all) AS base_players_with_units ON `base_players_with_units`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base_players_with_units`.`query__app_name` = `query`.app_name AND `base_players_with_units`.`query__retention_by_day` = `query`.retention_by_day AND `base_players_with_units`.`query__session_number` = `query`.session_number  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) AND (`query`.retention_by_day <= CAST(? AS INT64)) GROUP BY 1, 2, 3, 4 ORDER BY 4 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "7"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "players_with_units",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: asJoin with the joined template, only equality dimensions": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), MONTH)) `query__cohort_date_month`, \n            sum(base_players_with_units.value) `query__players_with_units`\n    FROM\n      proj.ds.ga AS `query`\nLEFT JOIN (\n          SELECT\n              `base_players_with_units`.`query__cohort_date_month`, `base_players_with_units`.`query__app_name`,\n              sum(query__count) as value\n            FROM (\n                  SELECT `base_players_with_units`.`query__cohort_date_month`, `base_players_with_units`.`query__app_name`\n                    FROM (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"month\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"filters\": [],\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), MONTH)) `query__cohort_date_month`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2) as base_players_with_units\n                  GROUP BY ALL\n              ) as base_players_with_units\n               JOIN (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"month\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"filters\": [],\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), MONTH)) `query__cohort_date_month`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2) as `query`\n                  on `query`.`query__cohort_date_month` = `base_players_with_units`.`query__cohort_date_month` AND `query`.`query__app_name` = `base_players_with_units`.`query__app_name`\n          GROUP BY all) AS base_players_with_units ON `base_players_with_units`.`query__cohort_date_month` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), MONTH)) AND `base_players_with_units`.`query__app_name` = `query`.app_name  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2 ORDER BY 2 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "players_with_units",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: every kind of correlated measure in one query, through the view": {
+    "sql": "SELECT\n      `query`.app_name `ga_view__app_name`, `query`.retention_by_day `ga_view__retention_by_day`, `query`.session_number `ga_view__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `ga_view__cohort_date_day`, \n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"order\": {},\n    \"rowLimit\": null,\n    \"skipCorrelatedMeasures\": true,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.spend) `query__spend`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name\n            )) `ga_view__cohort_spend`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"order\": {},\n    \"rowLimit\": null,\n    \"skipCorrelatedMeasures\": true,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2, 3, 4) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__retention_by_day` <= `query`.retention_by_day AND `base`.`query__session_number` <= `query`.session_number\n            )) `ga_view__cumulative_ad_revenue`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.ad_format\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"banner\"\n        ]\n      }\n    ],\n    \"order\": {},\n    \"rowLimit\": null,\n    \"skipCorrelatedMeasures\": true,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.revenue) `query__revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.ad_format = ?) GROUP BY 1, 2, 3, 4) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name AND `base`.`query__retention_by_day` <= `query`.retention_by_day AND `base`.`query__session_number` <= `query`.session_number\n            )) `ga_view__banner_ad_revenue`, \n            any_value((\n              select sum(query__count)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [],\n    \"order\": {},\n    \"rowLimit\": null,\n    \"skipCorrelatedMeasures\": true,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name\n            )) `ga_view__language_users`, \n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      },\n      {\n        \"member\": \"ga.ad_format\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"interstitial\"\n        ]\n      }\n    ],\n    \"order\": {},\n    \"rowLimit\": null,\n    \"skipCorrelatedMeasures\": true,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.spend) `query__spend`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) AND (`query`.ad_format = ?) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name\n            )) `ga_view__interstitial_spend`, \n            sum(base_players_with_units.value) `ga_view__players_with_units`, \n            ANY_VALUE((\n              SELECT sum(p__predicted_revenue)\n                FROM (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"predicts.predicted_revenue\"\n    ],\n    \"dimensions\": [\n      \"predicts.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"predicts.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"predicts.retention_by_day\",\n        \"operator\": \"equals\",\n        \"values\": [\n          7\n        ]\n      }\n    ],\n    \"order\": {},\n    \"rowLimit\": null,\n    \"skipCorrelatedMeasures\": true,\n    \"offset\": null,\n    \"joinHints\": [],\n    \"segments\": []\n  }\n]\n*/SELECT\n      `p`.app_name `p__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`p`.cohort_date, 'UTC')), DAY)) `p__cohort_date_day`, sum(`p`.predicted_revenue) `p__predicted_revenue`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`p`.cohort_date >= TIMESTAMP(?) AND `p`.cohort_date <= TIMESTAMP(?)) AND (`p`.retention_by_day = CAST(? AS INT64)) GROUP BY 1, 2) as base\n              WHERE `base`.`p__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`p__app_name` = `query`.app_name\n            )) `ga_view__predicted_revenue_d7`, sum(`query`.revenue) `ga_view__revenue`\n    FROM\n      proj.ds.ga AS `query`\nLEFT JOIN (\n          SELECT\n              `base_players_with_units`.`query__cohort_date_day`, `base_players_with_units`.`query__app_name`, `base_players_with_units`.`query__retention_by_day`, `base_players_with_units`.`query__session_number`,\n              sum(query__count) as value\n            FROM (\n                  SELECT `base_players_with_units`.`query__cohort_date_day`, `base_players_with_units`.`query__app_name`, `base_players_with_units`.`query__retention_by_day`, `base_players_with_units`.`query__session_number`\n                    FROM (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [],\n    \"order\": {},\n    \"rowLimit\": null,\n    \"skipCorrelatedMeasures\": true,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4) as base_players_with_units\n                  GROUP BY ALL\n              ) as base_players_with_units\n               JOIN (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [],\n    \"order\": {},\n    \"rowLimit\": null,\n    \"skipCorrelatedMeasures\": true,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4) as `query`\n                  on `query`.`query__cohort_date_day` = `base_players_with_units`.`query__cohort_date_day` AND `query`.`query__app_name` = `base_players_with_units`.`query__app_name` AND `query`.`query__retention_by_day` <= `base_players_with_units`.`query__retention_by_day` AND `query`.`query__session_number` <= `base_players_with_units`.`query__session_number`\n          GROUP BY all) AS base_players_with_units ON `base_players_with_units`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base_players_with_units`.`query__app_name` = `query`.app_name AND `base_players_with_units`.`query__retention_by_day` = `query`.retention_by_day AND `base_players_with_units`.`query__session_number` = `query`.session_number  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) AND (`query`.retention_by_day <= CAST(? AS INT64)) GROUP BY 1, 2, 3, 4 ORDER BY 4 ASC LIMIT 50000",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "banner",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "interstitial",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      7,
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "7"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "cohort_spend",
+        "preAgg": null
+      },
+      {
+        "member": "cumulative_ad_revenue",
+        "preAgg": null
+      },
+      {
+        "member": "banner_ad_revenue",
+        "preAgg": null
+      },
+      {
+        "member": "language_users",
+        "preAgg": null
+      },
+      {
+        "member": "interstitial_spend",
+        "preAgg": null
+      },
+      {
+        "member": "players_with_units",
+        "preAgg": null
+      },
+      {
+        "member": "predicted_revenue_d7",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "production shape: measure filter and order by a correlated measure (SQL API push-down)": {
+    "sql": "SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, \n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"order\": {},\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.spend) `query__spend`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name\n            )) `query__cohort_spend`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2 HAVING (\n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"order\": {},\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT\n      `query`.app_name `query__app_name`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, sum(`query`.spend) `query__spend`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) AND (`query`.country = ?) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_day` = TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) AND `base`.`query__app_name` = `query`.app_name\n            )) >= CAST(? AS INT64)) ORDER BY 3 ASC, 2 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "2026-01-01T00:00:00.000000Z",
+      "2026-01-31T23:59:59.999999Z",
+      "US",
+      "1"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": null
+      },
+      {
+        "member": "cohort_spend",
+        "preAgg": null
+      }
+    ],
+    "preAggregations": []
+  },
+  "rollup: production shape, three <= dimensions over the rollup": {
+    "sql": "SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__retention_by_day` `query__retention_by_day`, `query__main`.`query__session_number` `query__session_number`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\",\n      \"ga.session_number\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__retention_by_day` `query__retention_by_day`, `query__main`.`query__session_number` `query__session_number`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, sum(`query__revenue`) `query__revenue` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__country` = ?) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4) as base\n              where `base`.`query__cohort_date_day` = `query__main`.`query__cohort_date_day` AND `base`.`query__app_name` = `query__main`.`query__app_name` AND `base`.`query__retention_by_day` <= `query__main`.`query__retention_by_day` AND `base`.`query__session_number` <= `query__main`.`query__session_number`\n            )) `query__cumulative_ad_revenue`, sum(`query__revenue`) `query__revenue` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__country` = ?) AND (`query__main`.`query__retention_by_day` <= CAST(? AS INT64)) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4 ORDER BY 4 ASC",
+    "params": [
+      "US",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "US",
+      "7",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": "stb_pre_aggregations.query_main"
+      },
+      {
+        "member": "cumulative_ad_revenue",
+        "preAgg": "stb_pre_aggregations.query_main"
+      }
+    ],
+    "preAggregations": [
+      {
+        "preAggregationId": "ga.main",
+        "tableName": "stb_pre_aggregations.query_main",
+        "external": false,
+        "clusteredBy": [
+          "query__app_name",
+          "query__cohort_date_day"
+        ],
+        "partitionedBy": "query__cohort_date_day",
+        "loadSql": [
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
+          [
+            "__FROM_PARTITION_RANGE",
+            "__TO_PARTITION_RANGE"
+          ]
+        ]
+      }
+    ]
+  },
+  "rollup: production shape, asJoin with the joined template over the rollup": {
+    "sql": "SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__retention_by_day` `query__retention_by_day`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, \n            sum(base_players_with_units.value) `query__players_with_units`, sum(`query__count`) `query__count` FROM stb_pre_aggregations.query_main AS `query__main`\nLEFT JOIN (\n          SELECT\n              `base_players_with_units`.`query__cohort_date_day`, `base_players_with_units`.`query__app_name`, `base_players_with_units`.`query__retention_by_day`,\n              sum(query__count) as value\n            FROM (\n                  SELECT `base_players_with_units`.`query__cohort_date_day`, `base_players_with_units`.`query__app_name`, `base_players_with_units`.`query__retention_by_day`\n                    FROM (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"filters\": [],\n    \"segments\": []\n  }\n]\n*/SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__retention_by_day` `query__retention_by_day`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, sum(`query__count`) `query__count` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2, 3) as base_players_with_units\n                  GROUP BY ALL\n              ) as base_players_with_units\n               JOIN (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.retention_by_day\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"filters\": [],\n    \"segments\": []\n  }\n]\n*/SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__retention_by_day` `query__retention_by_day`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, sum(`query__count`) `query__count` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2, 3) as `query__main`\n                  on `query__main`.`query__cohort_date_day` = `base_players_with_units`.`query__cohort_date_day` AND `query__main`.`query__app_name` = `base_players_with_units`.`query__app_name` AND `query__main`.`query__retention_by_day` <= `base_players_with_units`.`query__retention_by_day`\n          GROUP BY all) AS base_players_with_units ON `base_players_with_units`.`query__cohort_date_day` = `query__main`.`query__cohort_date_day` AND `base_players_with_units`.`query__app_name` = `query__main`.`query__app_name` AND `base_players_with_units`.`query__retention_by_day` = `query__main`.`query__retention_by_day`  WHERE (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2, 3 ORDER BY 3 ASC",
+    "params": [
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": "stb_pre_aggregations.query_main"
+      },
+      {
+        "member": "players_with_units",
+        "preAgg": "stb_pre_aggregations.query_main"
+      }
+    ],
+    "preAggregations": [
+      {
+        "preAggregationId": "ga.main",
+        "tableName": "stb_pre_aggregations.query_main",
+        "external": false,
+        "clusteredBy": [
+          "query__app_name",
+          "query__cohort_date_day"
+        ],
+        "partitionedBy": "query__cohort_date_day",
+        "loadSql": [
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
+          [
+            "__FROM_PARTITION_RANGE",
+            "__TO_PARTITION_RANGE"
+          ]
+        ]
+      }
+    ]
+  },
+  "rollup: production shape, includeFilters and explicit = over the rollup": {
+    "sql": "SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__language_family` `query__language_family`, TIMESTAMP(DATETIME_TRUNC(`query__main`.`query__cohort_date_day`, WEEK(MONDAY))) `query__cohort_date_week`, \n            any_value((\n              select sum(query__revenue)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.revenue\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"week\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.ad_format\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"banner\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT `query__main`.`query__app_name` `query__app_name`, TIMESTAMP(DATETIME_TRUNC(`query__main`.`query__cohort_date_day`, WEEK(MONDAY))) `query__cohort_date_week`, sum(`query__revenue`) `query__revenue` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__ad_format` = ?) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_week` = TIMESTAMP(DATETIME_TRUNC(`query__main`.`query__cohort_date_day`, WEEK(MONDAY))) AND `base`.`query__app_name` = `query__main`.`query__app_name`\n            )) `query__banner_ad_revenue`, \n            any_value((\n              select sum(query__count)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.count\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\",\n      \"ga.language_family\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"week\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__language_family` `query__language_family`, TIMESTAMP(DATETIME_TRUNC(`query__main`.`query__cohort_date_day`, WEEK(MONDAY))) `query__cohort_date_week`, sum(`query__count`) `query__count` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2, 3) as base\n              where `base`.`query__cohort_date_week` = TIMESTAMP(DATETIME_TRUNC(`query__main`.`query__cohort_date_day`, WEEK(MONDAY))) AND `base`.`query__app_name` = `query__main`.`query__app_name` AND `base`.`query__language_family` = `query__main`.`query__language_family`\n            )) `query__language_users`, \n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"week\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      },\n      {\n        \"member\": \"ga.ad_format\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"interstitial\"\n        ]\n      }\n    ],\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"order\": {},\n    \"segments\": []\n  }\n]\n*/SELECT `query__main`.`query__app_name` `query__app_name`, TIMESTAMP(DATETIME_TRUNC(`query__main`.`query__cohort_date_day`, WEEK(MONDAY))) `query__cohort_date_week`, sum(`query__spend`) `query__spend` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__country` = ?) AND (`query__main`.`query__ad_format` = ?) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_week` = TIMESTAMP(DATETIME_TRUNC(`query__main`.`query__cohort_date_day`, WEEK(MONDAY))) AND `base`.`query__app_name` = `query__main`.`query__app_name`\n            )) `query__interstitial_spend` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__country` = ?) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2, 3 ORDER BY 3 ASC",
+    "params": [
+      "banner",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "US",
+      "interstitial",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "US",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": "stb_pre_aggregations.query_main"
+      },
+      {
+        "member": "banner_ad_revenue",
+        "preAgg": "stb_pre_aggregations.query_main"
+      },
+      {
+        "member": "language_users",
+        "preAgg": "stb_pre_aggregations.query_main"
+      },
+      {
+        "member": "interstitial_spend",
+        "preAgg": "stb_pre_aggregations.query_main"
+      }
+    ],
+    "preAggregations": [
+      {
+        "preAggregationId": "ga.main",
+        "tableName": "stb_pre_aggregations.query_main",
+        "external": false,
+        "clusteredBy": [
+          "query__app_name",
+          "query__cohort_date_day"
+        ],
+        "partitionedBy": "query__cohort_date_day",
+        "loadSql": [
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
+          [
+            "__FROM_PARTITION_RANGE",
+            "__TO_PARTITION_RANGE"
+          ]
+        ]
+      }
+    ]
+  },
+  "rollup: measure filter and order by a correlated measure over the rollup": {
+    "sql": "SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, \n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"order\": {},\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, sum(`query__spend`) `query__spend` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__country` = ?) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_day` = `query__main`.`query__cohort_date_day` AND `base`.`query__app_name` = `query__main`.`query__app_name`\n            )) `query__cohort_spend` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__country` = ?) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2 HAVING (\n            any_value((\n              select sum(query__spend)\n                from (/*\n[\n  {\n    \"timezone\": \"UTC\",\n    \"useNativeSqlPlanner\": false,\n    \"measures\": [\n      \"ga.spend\"\n    ],\n    \"dimensions\": [\n      \"ga.app_name\"\n    ],\n    \"timeDimensions\": [\n      {\n        \"dimension\": \"ga.cohort_date\",\n        \"granularity\": \"day\",\n        \"dateRange\": [\n          \"2026-01-01\",\n          \"2026-01-31\"\n        ]\n      }\n    ],\n    \"filters\": [\n      {\n        \"member\": \"ga.country\",\n        \"operator\": \"equals\",\n        \"values\": [\n          \"US\"\n        ]\n      }\n    ],\n    \"order\": {},\n    \"skipCorrelatedMeasures\": true,\n    \"rowLimit\": null,\n    \"offset\": null,\n    \"segments\": []\n  }\n]\n*/SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, sum(`query__spend`) `query__spend` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__country` = ?) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2) as base\n              where `base`.`query__cohort_date_day` = `query__main`.`query__cohort_date_day` AND `base`.`query__app_name` = `query__main`.`query__app_name`\n            )) >= CAST(? AS INT64)) ORDER BY 3 DESC",
+    "params": [
+      "US",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "US",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "US",
+      "2026-01-01T00:00:00.000000",
+      "2026-01-31T23:59:59.999999",
+      "1"
+    ],
+    "subqueries": [
+      {
+        "member": "__main__",
+        "preAgg": "stb_pre_aggregations.query_main"
+      },
+      {
+        "member": "cohort_spend",
+        "preAgg": "stb_pre_aggregations.query_main"
+      }
+    ],
+    "preAggregations": [
+      {
+        "preAggregationId": "ga.main",
+        "tableName": "stb_pre_aggregations.query_main",
+        "external": false,
+        "clusteredBy": [
+          "query__app_name",
+          "query__cohort_date_day"
+        ],
+        "partitionedBy": "query__cohort_date_day",
+        "loadSql": [
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
+          [
+            "__FROM_PARTITION_RANGE",
+            "__TO_PARTITION_RANGE"
+          ]
+        ]
+      }
+    ]
+  },
   "rollup: plain query reads the rollup with alias-qualified columns": {
     "sql": "SELECT `query__main`.`query__app_name` `query__app_name`, `query__main`.`query__cohort_date_day` `query__cohort_date_day`, sum(`query__spend`) `query__spend`, sum(`query__revenue`) `query__revenue` FROM stb_pre_aggregations.query_main AS `query__main`  WHERE (`query__main`.`query__country` = ?) AND (`query__main`.`query__cohort_date_day` >= TIMESTAMP(?) AND `query__main`.`query__cohort_date_day` <= TIMESTAMP(?)) GROUP BY 1, 2 ORDER BY 2 ASC",
     "params": [
@@ -383,7 +893,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"
@@ -423,7 +933,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"
@@ -461,7 +971,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"
@@ -500,7 +1010,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"
@@ -538,7 +1048,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"
@@ -584,7 +1094,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"
@@ -617,7 +1127,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"
@@ -655,7 +1165,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"
@@ -867,7 +1377,7 @@
         ],
         "partitionedBy": "query__cohort_date_day",
         "loadSql": [
-          "SELECT\n      `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.retention_by_day `query__retention_by_day`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4",
+          "SELECT\n      `query`.ad_format `query__ad_format`, `query`.app_name `query__app_name`, `query`.country `query__country`, `query`.language_family `query__language_family`, `query`.language_name `query__language_name`, `query`.retention_by_day `query__retention_by_day`, `query`.session_number `query__session_number`, `query`.unit_sequence_number `query__unit_sequence_number`, TIMESTAMP(DATETIME_TRUNC(TIMESTAMP(DATETIME(`query`.cohort_date, 'UTC')), DAY)) `query__cohort_date_day`, count(`query`.event_id) `query__count`, sum(`query`.revenue) `query__revenue`, sum(`query`.spend) `query__spend`, max(1) `query__technical_metric`\n    FROM\n      proj.ds.ga AS `query`  WHERE (`query`.cohort_date >= TIMESTAMP(?) AND `query`.cohort_date <= TIMESTAMP(?)) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
           [
             "__FROM_PARTITION_RANGE",
             "__TO_PARTITION_RANGE"

@@ -19,8 +19,10 @@ import { normalizeResult, runAll } from './fork/runner';
  *
  * The golden is the output of fork/generate-golden.js. At the merge of upstream 1.8.36 it was
  * checked against the same cases run on the production build of the fork taken before the
- * merge: 47 of 51 cases were identical, the other 4 differed only where upstream now casts
+ * merge: 56 of 68 cases were identical, the other 12 differed only where upstream now casts
  * whole-number BigQuery filter values to INT64 instead of FLOAT64 (cube-js/cube#12600).
+ * The "production shape" cases repeat the correlatedQuery definitions of the production
+ * model__general_analysis: each combination of keys and operators it uses has a case.
  * To re-check against another build, run generate-golden.js on it and diff the two files.
  */
 describe('fork features', () => {

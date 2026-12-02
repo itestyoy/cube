@@ -44,6 +44,11 @@ cube(`ga`, {
     country: { sql: `country`, type: `string` },
     media_source: { sql: `media_source`, type: `string` },
     retention_by_day: { sql: `retention_by_day`, type: `number` },
+    session_number: { sql: `session_number`, type: `number` },
+    unit_sequence_number: { sql: `unit_sequence_number`, type: `number` },
+    ad_format: { sql: `ad_format`, type: `string` },
+    language_family: { sql: `language_family`, type: `string` },
+    language_name: { sql: `language_name`, type: `string` },
     bucket_label: { sql: `bucket_label`, type: `string` },
     bucket_start: { sql: `bucket_start`, type: `number` },
     calendar: { sql: `'true'`, type: `string` },
@@ -206,6 +211,170 @@ cube(`ga`, {
         calculateMeasures: [`ga.spend`],
         optionOverrides: sub(),
         subQueryAlias: `js`
+      }
+    },
+
+    // --- the shapes the production model__general_analysis uses, one measure per shape ---
+
+    // several `<=` dimensions, each excluded from the sub-query filters and required when filtered
+    cumulative_ad_revenue: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            any_value((
+              select sum(query__revenue)
+                from {{subQuery}} as {{subQueryAlias}}
+              where {{correlatedWhereClause}}
+            ))`,
+      correlatedQuery: {
+        allowedDimensions: [
+          `ga.app_name`,
+          `ga.country`,
+          `ga.cohort_date`,
+          [
+            `ga.retention_by_day`,
+            `<=`
+          ],
+          [
+            `ga.session_number`,
+            `<=`
+          ],
+          [
+            `ga.unit_sequence_number`,
+            `<=`
+          ]
+        ],
+        calculateMeasures: [
+          `ga.revenue`
+        ],
+        optionOverrides: sub(),
+        filtersRequiresDimension: [
+          `ga.retention_by_day`,
+          `ga.session_number`,
+          `ga.unit_sequence_number`
+        ],
+        excludeFilters: [
+          `ga.retention_by_day`,
+          `ga.session_number`,
+          `ga.unit_sequence_number`
+        ],
+        subQueryAlias: `base`
+      }
+    },
+
+    // the same with an extra filter inside the sub-query
+    banner_ad_revenue: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            any_value((
+              select sum(query__revenue)
+                from {{subQuery}} as {{subQueryAlias}}
+              where {{correlatedWhereClause}}
+            ))`,
+      correlatedQuery: {
+        allowedDimensions: [
+          `ga.app_name`,
+          `ga.cohort_date`,
+          [`ga.retention_by_day`, `<=`],
+          [`ga.session_number`, `<=`]
+        ],
+        calculateMeasures: [`ga.revenue`],
+        optionOverrides: sub(),
+        includeFilters: [{
+          member: `ga.ad_format`,
+          operator: `equals`,
+          values: [`banner`]
+        }],
+        filtersRequiresDimension: [`ga.retention_by_day`, `ga.session_number`],
+        excludeFilters: [`ga.retention_by_day`, `ga.session_number`],
+        subQueryAlias: `base`
+      }
+    },
+
+    // explicit `=` entries next to plain ones
+    language_users: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            any_value((
+              select sum(query__count)
+                from {{subQuery}} as {{subQueryAlias}}
+              where {{correlatedWhereClause}}
+            ))`,
+      correlatedQuery: {
+        allowedDimensions: [
+          `ga.app_name`,
+          `ga.cohort_date`,
+          [`ga.language_family`, `=`],
+          [`ga.language_name`, `=`]
+        ],
+        calculateMeasures: [`ga.count`],
+        optionOverrides: sub(),
+        subQueryAlias: `base`
+      }
+    },
+
+    // includeFilters only, on the same cube
+    interstitial_spend: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            any_value((
+              select sum(query__spend)
+                from {{subQuery}} as {{subQueryAlias}}
+              where {{correlatedWhereClause}}
+            ))`,
+      correlatedQuery: {
+        allowedDimensions: [`ga.app_name`, `ga.country`, `ga.cohort_date`],
+        calculateMeasures: [`ga.spend`],
+        optionOverrides: sub(),
+        includeFilters: [{
+          member: `ga.ad_format`,
+          operator: `equals`,
+          values: [`interstitial`]
+        }],
+        subQueryAlias: `base`
+      }
+    },
+
+    // asJoin as the production "N plus completed units" measures: joined template with
+    // usedDimensions / mainAlias / correlatedJoinClause, `<=` dimensions, excluded filters
+    players_with_units: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            sum({{subQueryAlias}}.value)`,
+      correlatedQuery: {
+        asJoin: true,
+        joinSubQuery: `
+          SELECT
+              {{usedDimensions}},
+              sum(query__count) as value
+            FROM (
+                  SELECT {{usedDimensions}}
+                    FROM {{subQuery}} as {{subQueryAlias}}
+                  GROUP BY ALL
+              ) as {{subQueryAlias}}
+               JOIN {{subQuery}} as {{mainAlias}}
+                  on {{correlatedJoinClause}}
+          GROUP BY all`,
+        allowedDimensions: [
+          `ga.app_name`,
+          `ga.cohort_date`,
+          [
+            `ga.retention_by_day`,
+            `<=`
+          ],
+          [
+            `ga.session_number`,
+            `<=`
+          ]
+        ],
+        calculateMeasures: [
+          `ga.count`
+        ],
+        optionOverrides: sub(),
+        excludeFilters: [
+          `ga.retention_by_day`,
+          `ga.session_number`
+        ],
+        subQueryAlias: `base_players_with_units`
       }
     },
 

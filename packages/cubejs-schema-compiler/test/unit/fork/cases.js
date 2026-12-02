@@ -6,7 +6,8 @@ const PRE_AGGREGATIONS = `
   pre_aggregations: {
     main: {
       measures: [CUBE.spend, CUBE.revenue, CUBE.count, CUBE.technical_metric],
-      dimensions: [CUBE.app_name, CUBE.country, CUBE.retention_by_day],
+      dimensions: [CUBE.app_name, CUBE.country, CUBE.retention_by_day, CUBE.session_number,
+        CUBE.unit_sequence_number, CUBE.ad_format, CUBE.language_family, CUBE.language_name],
       time_dimension: CUBE.cohort_date,
       granularity: \`day\`,
       partition_granularity: \`month\`,
@@ -204,7 +205,176 @@ const queries = [
     },
   },
 
+  // ------------------------------- correlatedQuery, the shapes of the production model
+  {
+    name: 'production shape: three <= dimensions, all selected and filtered',
+    query: {
+      measures: ['ga.cumulative_ad_revenue'],
+      dimensions: ['ga.app_name', 'ga.retention_by_day', 'ga.session_number', 'ga.unit_sequence_number'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [
+        us,
+        { member: 'ga.retention_by_day', operator: 'lte', values: ['7'] },
+        { member: 'ga.session_number', operator: 'equals', values: ['1', '2', '3'] },
+        { member: 'ga.unit_sequence_number', operator: 'gt', values: ['0'] },
+      ],
+    },
+  },
+  {
+    name: 'production shape: three <= dimensions, one selected',
+    query: {
+      measures: ['ga.cumulative_ad_revenue', 'ga.revenue'],
+      dimensions: ['ga.app_name', 'ga.retention_by_day'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'week', dateRange: january }],
+      filters: [us, { member: 'ga.retention_by_day', operator: 'equals', values: ['0', '1', '3', '7'] }],
+    },
+  },
+  {
+    name: 'production shape: three <= dimensions, none selected or filtered',
+    query: {
+      measures: ['ga.cumulative_ad_revenue'],
+      dimensions: ['ga.app_name', 'ga.country'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'month', dateRange: january }],
+    },
+  },
+  {
+    name: 'production shape: filter on one of the required dimensions without selecting it is refused',
+    query: {
+      measures: ['ga.cumulative_ad_revenue'],
+      dimensions: ['ga.app_name', 'ga.retention_by_day'],
+      filters: [{ member: 'ga.session_number', operator: 'equals', values: ['1'] }],
+    },
+  },
+  {
+    name: 'production shape: includeFilters with excluded and required dimensions',
+    query: {
+      measures: ['ga.banner_ad_revenue', 'ga.cumulative_ad_revenue'],
+      dimensions: ['ga.app_name', 'ga.retention_by_day', 'ga.session_number'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [{ member: 'ga.retention_by_day', operator: 'lte', values: ['28'] }, { member: 'ga.session_number', operator: 'lte', values: ['5'] }],
+    },
+  },
+  {
+    name: 'production shape: includeFilters, a query filter on the same member stays on the outer query',
+    query: {
+      measures: ['ga.banner_ad_revenue'],
+      dimensions: ['ga.app_name'],
+      filters: [{ member: 'ga.ad_format', operator: 'equals', values: ['rewarded'] }],
+    },
+  },
+  {
+    name: 'production shape: explicit = entries, selected',
+    query: {
+      measures: ['ga.language_users'],
+      dimensions: ['ga.app_name', 'ga.language_family', 'ga.language_name'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [{ member: 'ga.language_family', operator: 'equals', values: ['Slavic'] }],
+    },
+  },
+  {
+    name: 'production shape: explicit = entries, filtered but not selected',
+    query: {
+      measures: ['ga.language_users'],
+      dimensions: ['ga.app_name'],
+      filters: [{ member: 'ga.language_name', operator: 'notEquals', values: ['en'] }],
+    },
+  },
+  {
+    name: 'production shape: includeFilters only',
+    query: {
+      measures: ['ga.interstitial_spend', 'ga.cohort_spend', 'ga.spend'],
+      dimensions: ['ga.app_name', 'ga.country'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [us],
+    },
+  },
+  {
+    name: 'production shape: asJoin with the joined template, <= dimensions selected',
+    query: {
+      measures: ['ga.players_with_units', 'ga.count'],
+      dimensions: ['ga.app_name', 'ga.retention_by_day', 'ga.session_number'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [us, { member: 'ga.retention_by_day', operator: 'lte', values: ['7'] }],
+    },
+  },
+  {
+    name: 'production shape: asJoin with the joined template, only equality dimensions',
+    query: {
+      measures: ['ga.players_with_units'],
+      dimensions: ['ga.app_name'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'month', dateRange: january }],
+    },
+  },
+  {
+    name: 'production shape: every kind of correlated measure in one query, through the view',
+    query: {
+      measures: [
+        'ga_view.cohort_spend', 'ga_view.cumulative_ad_revenue', 'ga_view.banner_ad_revenue',
+        'ga_view.language_users', 'ga_view.interstitial_spend', 'ga_view.players_with_units',
+        'ga_view.predicted_revenue_d7', 'ga_view.revenue',
+      ],
+      dimensions: ['ga_view.app_name', 'ga_view.retention_by_day', 'ga_view.session_number'],
+      timeDimensions: [{ dimension: 'ga_view.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [
+        { member: 'ga_view.country', operator: 'equals', values: ['US'] },
+        { member: 'ga_view.retention_by_day', operator: 'lte', values: ['7'] },
+      ],
+      order: [{ id: 'ga_view.cohort_date', desc: false }],
+      rowLimit: 50000,
+    },
+  },
+  {
+    name: 'production shape: measure filter and order by a correlated measure (SQL API push-down)',
+    query: {
+      measures: ['ga.cohort_spend'],
+      dimensions: ['ga.app_name'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [us, { member: 'ga.cohort_spend', operator: 'gte', values: ['1'] }],
+      order: [{ id: 'ga.cohort_spend', desc: false }, { id: 'ga.cohort_date', desc: false }],
+    },
+  },
+
   // ------------------------------------------------- correlatedQuery over pre-aggregations
+  {
+    name: 'rollup: production shape, three <= dimensions over the rollup',
+    model: 'rollup',
+    query: {
+      measures: ['ga.cumulative_ad_revenue', 'ga.revenue'],
+      dimensions: ['ga.app_name', 'ga.retention_by_day', 'ga.session_number'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [us, { member: 'ga.retention_by_day', operator: 'lte', values: ['7'] }],
+    },
+  },
+  {
+    name: 'rollup: production shape, asJoin with the joined template over the rollup',
+    model: 'rollup',
+    query: {
+      measures: ['ga.players_with_units', 'ga.count'],
+      dimensions: ['ga.app_name', 'ga.retention_by_day'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+    },
+  },
+  {
+    name: 'rollup: production shape, includeFilters and explicit = over the rollup',
+    model: 'rollup',
+    query: {
+      measures: ['ga.banner_ad_revenue', 'ga.language_users', 'ga.interstitial_spend'],
+      dimensions: ['ga.app_name', 'ga.language_family'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'week', dateRange: january }],
+      filters: [us],
+    },
+  },
+  {
+    name: 'rollup: measure filter and order by a correlated measure over the rollup',
+    model: 'rollup',
+    query: {
+      measures: ['ga.cohort_spend'],
+      dimensions: ['ga.app_name'],
+      timeDimensions: [{ dimension: 'ga.cohort_date', granularity: 'day', dateRange: january }],
+      filters: [us, { member: 'ga.cohort_spend', operator: 'gte', values: ['1'] }],
+      order: [{ id: 'ga.cohort_spend', desc: true }],
+    },
+  },
   {
     name: 'rollup: plain query reads the rollup with alias-qualified columns',
     model: 'rollup',
