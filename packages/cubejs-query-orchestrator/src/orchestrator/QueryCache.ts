@@ -1264,6 +1264,12 @@ export class QueryCache {
         // recomputes the result and dies on the same write, looping
         // forever. Serve the result uncached instead.
         .catch(e => {
+          // Only for results that came from the source. A refresh key computed locally
+          // (options.fetchResult) has no source query to repeat, and upstream wants its
+          // cache failures to propagate.
+          if (options.fetchResult) {
+            throw e;
+          }
           ctx.log('Cache set failed, serving uncached result', { error: e.stack || e });
           this.cacheDriver.remove(redisKey)
             .catch(err => this.logger('Error removing key', {
