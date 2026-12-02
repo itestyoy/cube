@@ -1,0 +1,22 @@
+# Used instead of .dockerignore when building Dockerfile.self-contained: that build compiles
+# Cube Store and the native module, so it needs the Rust sources the root .dockerignore hides.
+
+.git
+
+# Outputs of local builds and installs
+**/node_modules
+**/dist
+**/coverage
+# incremental build state: with it tsc believes the ignored dist/ is up to date and emits nothing
+**/*.tsbuildinfo
+rust/**/target
+packages/cubejs-backend-native/target
+packages/cubejs-backend-native/index.node
+packages/cubejs-server-core/playground/
+
+# Not part of the image
+docs-mintlify
+examples
+.*
+!.yarnrc.yml
+!.yarn/releases/
