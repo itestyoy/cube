@@ -243,7 +243,7 @@ function clusterCreate(
       shapesCovered: c.shapes,
       confidence,
       score: c.benefitMs * confidence,
-      cost: null,
+      cost: null as number | null,
       detail: `New rollup covering ${c.shapes} unaccelerated query shape(s): ${c.measures.size} measure(s), ${c.dims.size} dimension(s)${c.gran ? ` at ${c.gran}` : ''}.`,
       sampleHash: c.sampleHash,
     };

@@ -806,7 +806,7 @@ describe('pre-aggregations', () => {
   });
 
   it('pre-aggregation with clustered_by description', async () => {
-    const { compiler, cubeEvaluator, joinGraph } = prepareJsCompiler(
+    const compilers = prepareJsCompiler(
       `
         cube('Orders', {
           sql: \`SELECT * FROM orders\`,
@@ -870,9 +870,9 @@ describe('pre-aggregations', () => {
       `
     );
 
-    await compiler.compile();
+    await compilers.compiler.compile();
 
-    const query = new PostgresQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = new PostgresQuery(compilers, {
       measures: ['Orders.count'],
       timeDimensions: [{
         dimension: 'Orders.created_at',
@@ -893,7 +893,7 @@ describe('pre-aggregations', () => {
       'orders__status',
     ]);
 
-    const plainQuery = new PostgresQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const plainQuery = new PostgresQuery(compilers, {
       measures: ['OrdersPlain.count'],
       timeDimensions: [{
         dimension: 'OrdersPlain.created_at',
@@ -910,7 +910,7 @@ describe('pre-aggregations', () => {
   });
 
   it('pre-aggregation with partitioned_by description', async () => {
-    const { compiler, cubeEvaluator, joinGraph } = prepareJsCompiler(
+    const compilers = prepareJsCompiler(
       `
         cube('Orders', {
           sql: \`SELECT * FROM orders\`,
@@ -946,9 +946,9 @@ describe('pre-aggregations', () => {
       `
     );
 
-    await compiler.compile();
+    await compilers.compiler.compile();
 
-    const query = new PostgresQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = new PostgresQuery(compilers, {
       measures: ['Orders.count'],
       timeDimensions: [{
         dimension: 'Orders.created_at',
@@ -969,7 +969,7 @@ describe('pre-aggregations', () => {
   });
 
   it('pre-aggregation with partitioned_by referencing more than one column throws', async () => {
-    const { compiler, cubeEvaluator, joinGraph } = prepareJsCompiler(
+    const compilers = prepareJsCompiler(
       `
         cube('Orders', {
           sql: \`SELECT * FROM orders\`,
@@ -1008,9 +1008,9 @@ describe('pre-aggregations', () => {
       `
     );
 
-    await compiler.compile();
+    await compilers.compiler.compile();
 
-    const query = new PostgresQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = new PostgresQuery(compilers, {
       measures: ['Orders.count'],
       timeDimensions: [{
         dimension: 'Orders.created_at',

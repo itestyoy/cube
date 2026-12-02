@@ -40,7 +40,7 @@
     "@cubejs-backend/base-driver": "1.8.36",
     "@cubejs-backend/dotenv": "^9.0.2",
     "@cubejs-backend/shared": "1.8.36",
-    "@google-cloud/bigquery": "^7.7.0",
+    "@google-cloud/bigquery": "8.3.1",
     "@google-cloud/storage": "^8.1.0",
     "ramda": "^0.32.0"
   },

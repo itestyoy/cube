@@ -74,7 +74,7 @@ export function getLastUpdatedAtTimestamp(
 }
 
 export function getStructureVersion(
-  preAggregation: Pick<PreAggregationDescription, 'structureVersionLoadSql' | 'loadSql' | 'indexesSql' | 'streamOffset' | 'outputColumnTypes'>
+  preAggregation: Pick<PreAggregationDescription, 'structureVersionLoadSql' | 'loadSql' | 'indexesSql' | 'streamOffset' | 'outputColumnTypes' | 'clusteredBy' | 'partitionedBy'>
 ) {
   const versionArray: unknown[] = [preAggregation.structureVersionLoadSql || preAggregation.loadSql];
   if (preAggregation.indexesSql?.length) {

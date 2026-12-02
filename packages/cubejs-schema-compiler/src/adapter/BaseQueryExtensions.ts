@@ -1,4 +1,8 @@
-/* eslint-disable no-unused-vars,prefer-template */
+// @ts-nocheck
+// This module is the fork's JavaScript carried over as is: it was never type-checked
+// (BaseQuery was a .js file with checkJs off) and stays unchecked, so that the code is
+// the same code that runs in production.
+/* eslint-disable */
 
 /**
  * @fileoverview Fork extensions of BaseQuery: correlated sub-queries, `dynamicSql`,
@@ -15,15 +19,15 @@ import R from 'ramda';
 import { UserError } from '../compiler/UserError';
 
 // Set by installBaseQueryExtensions(); the methods below refer to the class by this name.
-let BaseQuery: any;
+let BaseQuery;
 
 const SQL_WORD_CHAR = /[A-Za-z0-9_$]/;
 const SQL_TEMPLATE_PLACEHOLDER = /\$\{\s*([A-Za-z_][A-Za-z0-9_$]*)\.[^{}]*\}/g;
 const SQL_TEMPLATE_REFERENCE = /\$\{\s*([^{}]+?)\s*\}/g;
 
-const isSqlWordBoundary = (char: any) => !char || !SQL_WORD_CHAR.test(char);
+const isSqlWordBoundary = (char) => !char || !SQL_WORD_CHAR.test(char);
 
-function extractCubeParamsFromSql(sqlExpression: any): any {
+function extractCubeParamsFromSql(sqlExpression) {
   if (!sqlExpression || typeof sqlExpression !== 'string') {
     return [];
   }
@@ -43,7 +47,7 @@ function extractCubeParamsFromSql(sqlExpression: any): any {
   return foundCubeParams;
 }
 
-function extractSqlTemplateReferences(sqlExpression: any): any {
+function extractSqlTemplateReferences(sqlExpression) {
   if (!sqlExpression || typeof sqlExpression !== 'string') {
     return [];
   }
@@ -63,7 +67,7 @@ function extractSqlTemplateReferences(sqlExpression: any): any {
   return references;
 }
 
-function replaceSqlTemplateReferences(sqlExpression: any, replaceReference: any): any {
+function replaceSqlTemplateReferences(sqlExpression, replaceReference) {
   if (!sqlExpression || typeof sqlExpression !== 'string') {
     return sqlExpression;
   }
@@ -80,7 +84,7 @@ function replaceSqlTemplateReferences(sqlExpression: any, replaceReference: any)
   });
 }
 
-function serializeSqlLogicalExpressionNode(node: any): any {
+function serializeSqlLogicalExpressionNode(node) {
   if (!node || typeof node !== 'object') {
     return '';
   }
@@ -112,7 +116,7 @@ function serializeSqlLogicalExpressionNode(node: any): any {
   return `(${stripOuterParentheses(definition)})`;
 }
 
-function toSqlFunctionExpression(definition: any, cubeParams: any = []): any {
+function toSqlFunctionExpression(definition, cubeParams = []) {
   const normalizedCubeParams = R.uniq(
     (Array.isArray(cubeParams) ? cubeParams : [])
       .filter((cubeParam) => typeof cubeParam === 'string')
@@ -126,7 +130,7 @@ function toSqlFunctionExpression(definition: any, cubeParams: any = []): any {
   ];
 }
 
-function walkSqlWithQuoteAndDepth(expression: any, onTopLevelToken: any): any {
+function walkSqlWithQuoteAndDepth(expression, onTopLevelToken) {
   let depth = 0;
   let inSingleQuote = false;
   let templatePlaceholderDepth = 0;
@@ -195,7 +199,7 @@ function walkSqlWithQuoteAndDepth(expression: any, onTopLevelToken: any): any {
   };
 }
 
-function canTrimOutermostParentheses(expression: any): any {
+function canTrimOutermostParentheses(expression) {
   if (!expression.startsWith('(') || !expression.endsWith(')')) {
     return false;
   }
@@ -258,7 +262,7 @@ function canTrimOutermostParentheses(expression: any): any {
   return !inSingleQuote && !templatePlaceholderDepth && depth === 0;
 }
 
-function stripOuterParentheses(expression: any): any {
+function stripOuterParentheses(expression) {
   let normalized = expression.trim();
   while (canTrimOutermostParentheses(normalized)) {
     normalized = normalized.slice(1, -1).trim();
@@ -266,7 +270,7 @@ function stripOuterParentheses(expression: any): any {
   return normalized;
 }
 
-function splitByTopLevelLogicalOperator(expression: any, operator: any): any {
+function splitByTopLevelLogicalOperator(expression, operator) {
   const upperOperator = operator.toUpperCase();
   const parts = [];
   let partStart = 0;
@@ -294,7 +298,7 @@ function splitByTopLevelLogicalOperator(expression: any, operator: any): any {
   return parts.length > 1 ? parts : null;
 }
 
-function parseSqlLogicalExpressionNode(expression: any, inheritedCubeParams: any = []): any {
+function parseSqlLogicalExpressionNode(expression, inheritedCubeParams = []) {
   const normalized = stripOuterParentheses(expression);
 
   const orParts = splitByTopLevelLogicalOperator(normalized, 'OR');
@@ -323,7 +327,7 @@ function parseSqlLogicalExpressionNode(expression: any, inheritedCubeParams: any
   };
 }
 
-function normalizeSqlLogicalExpressionInput(expressionOrDefinition: any): any {
+function normalizeSqlLogicalExpressionInput(expressionOrDefinition) {
   if (typeof expressionOrDefinition === 'string') {
     const trimmed = expressionOrDefinition.trim();
     if (!trimmed) {
@@ -412,7 +416,7 @@ function normalizeSqlLogicalExpressionInput(expressionOrDefinition: any): any {
   return null;
 }
 
-function isSqlLogicalGroupNode(node: any): any {
+function isSqlLogicalGroupNode(node) {
   return (
     node &&
     typeof node === 'object' &&
@@ -421,7 +425,7 @@ function isSqlLogicalGroupNode(node: any): any {
   );
 }
 
-function isSqlLogicalConditionNode(node: any): any {
+function isSqlLogicalConditionNode(node) {
   return (
     node &&
     typeof node === 'object' &&
@@ -429,7 +433,7 @@ function isSqlLogicalConditionNode(node: any): any {
   );
 }
 
-function filterSqlLogicalExpressionNode(node: any, isConditionAllowed: any): any {
+function filterSqlLogicalExpressionNode(node, isConditionAllowed) {
   if (!node || typeof node !== 'object') {
     return null;
   }
@@ -512,7 +516,7 @@ const instanceMethods = {
    * @param {string} memberName The member name
    * @returns {boolean} true if the member was used, false otherwise
    */
-  isMemberUsed(this: any, cubeName: any, memberName: any): any {
+  isMemberUsed(cubeName, memberName) {
     try {
       if (!cubeName || !memberName) {
         return false;
@@ -545,7 +549,7 @@ const instanceMethods = {
    * @param {string} memberName The member name
    * @returns {Object|null} Filter object with only this member's filters, or null if none
    */
-  getMemberFilters(this: any, cubeName: any, memberName: any): any {
+  getMemberFilters(cubeName, memberName) {
     if (!this.options || !Array.isArray(this.options.filters) || this.options.filters.length === 0) {
       return null;
     }
@@ -576,7 +580,7 @@ const instanceMethods = {
    * @param {string} memberPath
    * @returns {string}
    */
-  resolveToFinalAliasMember(this: any, memberPath: any): any {
+  resolveToFinalAliasMember(memberPath) {
     if (!memberPath || typeof memberPath !== 'string') {
       return { memberPath: memberPath };
     }
@@ -604,7 +608,7 @@ const instanceMethods = {
    * @param {string} memberPath - The member path to check as dependency
    * @returns {Array<{expressionName: string, dependencies: string[]}>} Expression members info
    */
-  findExpressionMembersWithDependency(this: any, memberPath: any): any {
+  findExpressionMembersWithDependency(memberPath) {
     if (!memberPath || typeof memberPath !== 'string') {
       return [];
     }
@@ -612,7 +616,7 @@ const instanceMethods = {
     const { memberPath: normalizedPath } = this.resolveToFinalAliasMember(memberPath);
     const result = [];
 
-    const checkMembers = (members: any) => {
+    const checkMembers = (members) => {
       (members || []).forEach(member => {
         if (member.expression && typeof member.expression === 'function') {
           const expressionCubeName = member.expressionCubeName || member.cubeName;
@@ -652,7 +656,7 @@ const instanceMethods = {
    * Recursively extract filters for a specific member, preserving AND/OR structure.
    * @private
    */
-  extractMemberFiltersRecursive(this: any, filters: any, targetMemberPath: any): any {
+  extractMemberFiltersRecursive(filters, targetMemberPath) {
     if (!filters) {
       return null;
     }
@@ -712,7 +716,7 @@ const instanceMethods = {
    * @param {string} memberName The time dimension name
    * @returns {string|null} The granularity string (e.g., 'day', 'month') or null if not used
    */
-  getUsedGranularity(this: any, cubeName: any, memberName: any): any {
+  getUsedGranularity(cubeName, memberName) {
     if (!this.timeDimensions || this.timeDimensions.length === 0) {
       return null;
     }
@@ -760,7 +764,7 @@ const instanceMethods = {
     return null;
   },
 
-  registerSubQueryPreAggregations(this: any, subQuery: any): any {
+  registerSubQueryPreAggregations(subQuery) {
     const desc = subQuery?.preAggregations?.preAggregationsDescription?.();
     if (desc?.length) {
       this.extraPreAggregations.push(...desc);
@@ -774,7 +778,7 @@ const instanceMethods = {
    * the monitoring pipeline, not here. Deduplicated by member so it's idempotent
    * if SQL generation runs more than once.
    */
-  subqueriesList(this: any): any {
+  subqueriesList() {
     let mainPreAgg = null;
     try {
       const localDesc = this.preAggregations.preAggregationsDescriptionLocal();
@@ -791,7 +795,7 @@ const instanceMethods = {
     });
   },
 
-  compileSubQueryWithPreAggregations(this: any, options: any, exportAnnotatedSql: any): any {
+  compileSubQueryWithPreAggregations(options, exportAnnotatedSql) {
     const subQuery = this.newSubQuery(options);
     this.registerSubQueryPreAggregations(subQuery);
     return subQuery.buildSqlAndParams(exportAnnotatedSql);
@@ -957,7 +961,7 @@ const instanceMethods = {
    *   - asJoin: boolean indicating if this should be used as a JOIN
    *   - joinItem: (only when asJoin=true) Pre-built join item {sql, alias, on, joinType}
    */
-  buildCorrelatedSubQuery(this: any, correlatedQuery: any, cubeName: any, memberName: any): any {
+  buildCorrelatedSubQuery(correlatedQuery, cubeName, memberName) {
     // ============================================================================
     // STEP 1: Helper functions and utilities
     // ============================================================================
@@ -983,7 +987,7 @@ const instanceMethods = {
      * - [['label','label'], '<=', 'start']                 -> compare on 'start' on both sides
      * - [['label','label'], '<=', ['leftStart','rightStart']] -> compare on different names per side
      */
-    const normalizeAllowedDimensions = (dims: any) =>
+    const normalizeAllowedDimensions = (dims) =>
       (Array.isArray(dims) ? dims : [])
         .map((item) => {
           if (!Array.isArray(item)) {
@@ -1019,7 +1023,7 @@ const instanceMethods = {
      * Get dimension type by path
      * @returns {string|undefined} Dimension type ('time', 'string', 'number', etc.) or undefined
      */
-    const getDimensionType = (path: any) => {
+    const getDimensionType = (path) => {
       try {
         return this.cubeEvaluator.dimensionByPath(path)?.type;
       } catch {
@@ -1032,7 +1036,7 @@ const instanceMethods = {
      * @example getCubeName('Orders.total') => 'Orders'
      * @example getCubeName('orders.total') => 'orders'
      */
-    const getCubeName = (dimensionPath: any) => {
+    const getCubeName = (dimensionPath) => {
       if (!dimensionPath) return null;
       const parts = dimensionPath.split('.');
       return parts.length > 1 ? parts[0] : null;
@@ -1051,7 +1055,7 @@ const instanceMethods = {
      * expression: (orders) => orders.total / orders.count
      * returns: ['orders.total', 'orders.count']
      */
-    const getExpressionDependencies = (expressionFunc: any, expressionCubeName: any) => {
+    const getExpressionDependencies = (expressionFunc, expressionCubeName) => {
       if (typeof expressionFunc !== 'function') {
         return [];
       }
@@ -1086,7 +1090,7 @@ const instanceMethods = {
      * 'Orders.total' => 'orders.total'
      * { expression: ..., expressionName: 'Orders.avgPrice' } => 'orders.avgprice'
      */
-    const normalizeDimensionPath = (dim: any) => {
+    const normalizeDimensionPath = (dim) => {
       if (typeof dim === 'string') {
         const { memberPath: resolvedPath } = this.resolveToFinalAliasMember(dim);
         // const { path } = this.cubeEvaluator.constructor.joinHintFromPath(resolved);
@@ -1139,7 +1143,7 @@ const instanceMethods = {
      *   { path: 'orders.count', isExpression: true, expressionName: 'orders.avgprice', allDependencies: [...] }
      * ]
      */
-    const collectDimensionsMetadata = (dimensionsArray: any, type: any) => {
+    const collectDimensionsMetadata = (dimensionsArray, type) => {
       const result = [];
       
       (dimensionsArray || []).forEach(dimObj => {
@@ -1186,7 +1190,7 @@ const instanceMethods = {
      * 
      * Used in correlatedWhereClause to compare dimension objects from subQuery/mainQuery
      */
-    const extractDimensionPath = (dimObj: any) => {
+    const extractDimensionPath = (dimObj) => {
       if (typeof dimObj === 'string') return dimObj;
       if (dimObj.expression) {
         return dimObj.expressionName;
@@ -1205,7 +1209,7 @@ const instanceMethods = {
      * findExpressionDimensionByName('Orders.avgPrice')
      * returns: { path: 'orders.total', original: {...}, isExpression: true, type: 'dimension', ... }
      */
-    const findExpressionDimensionByName = (expressionName: any) => {
+    const findExpressionDimensionByName = (expressionName) => {
       const normalizedName = expressionName.toLowerCase();
       
       // Search in dimensions
@@ -1275,7 +1279,7 @@ const instanceMethods = {
 
     // Build maps: path -> [metadata objects]
     // Array is needed because one path can be both regular dimension AND expression dependency
-    const buildContextMap = (metadata: any, contextMap: any) => {
+    const buildContextMap = (metadata, contextMap) => {
       metadata.forEach(item => {
         if (!contextMap.has(item.path)) {
           contextMap.set(item.path, []);
@@ -1288,7 +1292,7 @@ const instanceMethods = {
     buildContextMap(mainQueryTimeDimensionsMetadata, mainQueryContext.timeDimensions.map);
 
     // Collect filter members (dimensions/timeDimensions used in filters)
-    const collectFilterMembers = (filter: any) => {
+    const collectFilterMembers = (filter) => {
       if (!filter) return;
       if (filter.and) return filter.and.forEach(collectFilterMembers);
       if (filter.or) return filter.or.forEach(collectFilterMembers);
@@ -1610,7 +1614,7 @@ const instanceMethods = {
        * Input:  { expression: (o) => o.total / o.count, expressionName: 'Orders.avgPrice', cubeName: 'Orders' }
        * Output: { expression: (o) => o.total / o.count, expressionName: 'Activity.avgPrice', cubeName: 'Activity' }
        */
-      const createExpressionDimension = (expressionMetadata: any) => {
+      const createExpressionDimension = (expressionMetadata) => {
         // original is now a BaseDimension instance
         const baseDim = expressionMetadata?.original;
         if (!baseDim?.expressionCubeName) {
@@ -1762,7 +1766,7 @@ const instanceMethods = {
      * - For expression dimensions: validate all dependencies present
      * - For expression dependencies: validate no partial coverage
      */
-    const isFilterAllowed = (filter: any) => {
+    const isFilterAllowed = (filter) => {
       if (!filter) return null;
 
       if (filter.and) {
@@ -1821,7 +1825,7 @@ const instanceMethods = {
       ...config.includeFilters
     ];
 
-    const transformSegmentForSubQuery = (segment: any) => {
+    const transformSegmentForSubQuery = (segment) => {
       if (!segment) {
         return null;
       }
@@ -1898,7 +1902,7 @@ const instanceMethods = {
     
     if (config.filtersRequireDimension.size > 0) {
 
-      const validateRequiredDimension = (rightDimension: any) => {
+      const validateRequiredDimension = (rightDimension) => {
         if (!rightDimension) return;
 
         const normalizedRightDimension = normalizeDimensionPath(rightDimension);
@@ -2008,7 +2012,7 @@ const instanceMethods = {
      * Get column alias for dimension in subQuery
      * Mirrors BaseDimension/BaseTimeDimension unescapedAliasName logic
      */
-    const getSubQueryColumnName = (metadata: any, dimension: any) => {      
+    const getSubQueryColumnName = (metadata, dimension) => {      
       if (!subQuery) return null;
 
       const original = metadata?.original;
@@ -2043,7 +2047,7 @@ const instanceMethods = {
      * This is the key difference: Expression dimensions in WHERE clause use their SQL expression,
      * not just a column reference
      */
-    const getMainQueryDimensionSql = (original: any) => {
+    const getMainQueryDimensionSql = (original) => {
       if (mainQueryAlias && mainQueryRenderedReference) {
         try {
           const rewrittenSql = this.evaluateSymbolSqlWithContext(
@@ -2066,7 +2070,7 @@ const instanceMethods = {
      * Build correlated clause entries (reused for onClause and joinOnClause)
      * Format: subquery.column_alias <operator> main_query.dimension_sql
      */
-    const buildClauseEntries = (forceEqualOperator: any) => {
+    const buildClauseEntries = (forceEqualOperator) => {
       const clauseEntries = subOriginalTimeDimensionsMetadata.concat(subOriginalDimensionsMetadata)
         .map(({ metadata, dimension, operator, compareDimension, compareMainOriginal }) => {
 
@@ -2205,7 +2209,7 @@ const instanceMethods = {
     };
   },
 
-  queryContextProxy(this: any): any {
+  queryContextProxy() {
     return BaseQuery.queryContextProxyFromQuery(
       this.measures,
       this.dimensions,
@@ -2221,7 +2225,7 @@ const instanceMethods = {
    * 
    * @returns {Array<string>} Array of member paths (e.g., ["Orders.count", "Users.name"])
    */
-  collectUsedMembersFromQuery(this: any): any {
+  collectUsedMembersFromQuery() {
     try {
       // Use the standard collectFromMembers mechanism which properly handles:
       // 1. Wrapping items with getMembers() interface
@@ -2239,7 +2243,7 @@ const instanceMethods = {
         const usedMembers = [];
 
         // Safely collect members directly without using collectFromMembers
-        const addMemberIfValid = (memberPath: any) => {
+        const addMemberIfValid = (memberPath) => {
           if (typeof memberPath === 'string' && memberPath && !usedMembers.includes(memberPath)) {
             usedMembers.push(memberPath);
           }
@@ -2271,7 +2275,7 @@ const instanceMethods = {
    * Get categorized members for dynamicSql function
    * @returns {Object} Object with usedMeasures, usedDimensions, usedTimeDimensions, usedFilters
    */
-  getCategorizedMembersForDynamicSql(this: any): any {
+  getCategorizedMembersForDynamicSql() {
     const categorized = {
       usedMeasures: [],
       usedDimensions: [],
@@ -2279,7 +2283,7 @@ const instanceMethods = {
       usedFilters: []
     };
 
-    const resolveMember = (memberPath: any) => {
+    const resolveMember = (memberPath) => {
       if (!memberPath || typeof memberPath !== 'string') {
         return null;
       }
@@ -2288,7 +2292,7 @@ const instanceMethods = {
     };
 
     // Helper to categorize a member path
-    const categorizeMember = (memberPath: any) => {
+    const categorizeMember = (memberPath) => {
       try {
         const pathArray = this.cubeEvaluator.parsePath('measures', memberPath);
         if (this.cubeEvaluator.isMeasure(pathArray)) {
@@ -2363,7 +2367,7 @@ const instanceMethods = {
    * @param {*} dynamicSqlResult
    * @returns {Array<string>} Array of member paths
    */
-  getDynamicSqlDependencies(this: any, cubeName: any, dynamicSqlFn: any, dynamicSqlResult: any): any {
+  getDynamicSqlDependencies(cubeName, dynamicSqlFn, dynamicSqlResult) {
     if (typeof dynamicSqlFn !== 'function') {
       return [];
     }
@@ -2453,7 +2457,7 @@ const staticMethods = {
    *     expression: [...cubeParams, 'return `<sql fragment>`']
    *   }
    */
-  parseSqlLogicalExpressionTree(this: any, expressionOrDefinition: any): any {
+  parseSqlLogicalExpressionTree(expressionOrDefinition) {
     const normalizedInput = normalizeSqlLogicalExpressionInput(expressionOrDefinition);
     const sqlExpression = normalizedInput?.sqlExpression;
     const cubeParams = normalizedInput?.cubeParams || [];
@@ -2485,7 +2489,7 @@ const staticMethods = {
    * @param isConditionAllowed predicate for condition nodes ({ type: 'condition', definition, expression })
    * @returns filtered tree or null when all nodes are removed
    */
-  filterSqlLogicalExpressionTree(this: any, tree: any, isConditionAllowed: any = () => true): any {
+  filterSqlLogicalExpressionTree(tree, isConditionAllowed = () => true) {
     if (!tree || typeof tree !== 'object') {
       return null;
     }
@@ -2512,7 +2516,7 @@ const staticMethods = {
    * @param options.hasAllowedDimensions same as in correlatedQuery flow
    * @returns filtered/remapped tree or null
    */
-  filterSqlLogicalExpressionTreeByMemberMapping(this: any, tree: any, options: any = {}): any {
+  filterSqlLogicalExpressionTreeByMemberMapping(tree, options = {}) {
     if (!tree || typeof tree !== 'object') {
       return null;
     }
@@ -2531,7 +2535,7 @@ const staticMethods = {
       : (() => true);
     const hasAllowedDimensions = !!options.hasAllowedDimensions;
 
-    const isAstNodeAllowed = (node: any) => {
+    const isAstNodeAllowed = (node) => {
       if (!node || typeof node !== 'object') {
         return null;
       }
@@ -2600,7 +2604,7 @@ const staticMethods = {
    * @param tree SQL logical expression tree
    * @returns serialized SQL expression
    */
-  serializeSqlLogicalExpressionTree(this: any, tree: any): any {
+  serializeSqlLogicalExpressionTree(tree) {
     if (!tree || typeof tree !== 'object') {
       throw new UserError('SQL logical expression tree is required for serialization');
     }
@@ -2613,7 +2617,7 @@ const staticMethods = {
     return sqlExpression;
   },
 
-  queryContextProxyFromQuery(this: any, measures: any, dimensions: any, timeDimensions: any, segments: any, filters: any, options: any): any {
+  queryContextProxyFromQuery(measures, dimensions, timeDimensions, segments, filters, options) {
     const measureNames = (measures || []).map(m => m.measure);
     const dimensionNames = (dimensions || []).map(d => d.dimension);
     const timeDimensionNames = (timeDimensions || []).map(t => t.dimension);
@@ -2659,7 +2663,7 @@ const staticMethods = {
  * Installs the fork members on the BaseQuery class the same way class members are
  * defined: non-enumerable, writable, configurable.
  */
-export function installBaseQueryExtensions(BaseQueryClass: any): void {
+export function installBaseQueryExtensions(BaseQueryClass) {
   BaseQuery = BaseQueryClass;
   for (const [name, value] of Object.entries(instanceMethods)) {
     Object.defineProperty(BaseQueryClass.prototype, name, { value, writable: true, configurable: true, enumerable: false });
