@@ -35,7 +35,6 @@ enum Log {
  * Birdbox modes defined in CLI.
  */
 enum Mode {
-  CLI = 'cli',
   LOCAL = 'local',
   DOCKER = 'docker',
 }
@@ -64,12 +63,11 @@ export interface ContainerOptions {
 }
 
 /**
- * Birdbox options for local/cli mode.
+ * Birdbox options for local mode.
  */
 export interface LocalOptions extends ContainerOptions {
   schemaDir?: string
   cubejsConfig?: string
-  useCubejsServerBinary?: boolean
 }
 
 type RequiredEnv = {
@@ -443,7 +441,7 @@ export async function startBirdBoxFromContainer(
 }
 
 /**
- * Returns Birdbox in cli/local mode.
+ * Returns Birdbox in local mode.
  */
 export async function startBirdBoxFromCli(
   options: LocalOptions
@@ -508,13 +506,6 @@ export async function startBirdBoxFromCli(
 
   const testDir = path.join(process.cwd(), 'birdbox-test-project');
 
-  if (!options.useCubejsServerBinary) {
-    // cli mode, using a project created via cli
-    if (!fs.existsSync(testDir)) {
-      execInDir('.', 'npx cubejs-cli create birdbox-test-project -d postgres');
-    }
-  }
-
   // Do not remove whole dir as it contains node_modules
   if (fs.existsSync(path.join(testDir, '.env'))) {
     fs.unlinkSync(path.join(testDir, '.env'));
@@ -543,6 +534,7 @@ export async function startBirdBoxFromCli(
 
   if (options.cubejsConfig) {
     const configType = options.cubejsConfig.split('.').at(-1);
+
     for (const configFile of ['cube.js', 'cube.py']) {
       if (fs.existsSync(path.join(testDir, configFile))) {
         fs.removeSync(path.join(testDir, configFile));
@@ -589,12 +581,8 @@ export async function startBirdBoxFromCli(
 
   try {
     cli = spawn(
-      options.useCubejsServerBinary
-        ? path.resolve(process.cwd(), '../cubejs-server/bin/server')
-        : 'npm',
-      options.useCubejsServerBinary
-        ? []
-        : ['run', 'dev'],
+      path.resolve(process.cwd(), '../cubejs-server/bin/server'),
+      [],
       {
         cwd: testDir,
         shell: true,
@@ -645,6 +633,7 @@ export async function startBirdBoxFromCli(
       }
       if (cli.pid) {
         process.stdout.write(`[Birdbox] Killing process group '${cli.pid}'\n`);
+
         // Here, normally, we kill the process group by passing -cli.pid (a negative value), but
         // with killCube we just kill the main process, and then can't kill any process group --
         // maybe that test has poor cleanup actions.
@@ -678,7 +667,7 @@ export async function startBirdBoxFromCli(
 }
 
 export interface BirdboxOptions {
-   // Schema directory. LOCAL mode.
+  // Schema directory. LOCAL mode.
   schemaDir?: string,
   // Config file. LOCAL mode.
   cubejsConfig?: string,
@@ -705,7 +694,6 @@ export async function getBirdbox(
       mode: {
         describe: 'Determines Birdbox mode.',
         choices: [
-          Mode.CLI,
           Mode.LOCAL,
           Mode.DOCKER,
         ],
@@ -750,9 +738,9 @@ export async function getBirdbox(
 
   // birdbox instantiation
   let birdbox;
+
   try {
     switch (mode) {
-      case Mode.CLI:
       case Mode.LOCAL: {
         birdbox = await startBirdBoxFromCli({
           type: type === 'postgres' ? 'postgresql' : type,
@@ -760,7 +748,6 @@ export async function getBirdbox(
           log,
           cubejsConfig: options.cubejsConfig,
           schemaDir: options.schemaDir,
-          useCubejsServerBinary: mode === Mode.LOCAL,
           schemas: options?.schemas,
         });
         break;

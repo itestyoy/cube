@@ -1,9 +1,11 @@
-import { parseSqlInterval } from '@cubejs-backend/shared';
-import { BaseQuery } from './BaseQuery';
+import { escapeIdentifierBackslash, parseSqlInterval, splitSqlInterval } from '@cubejs-backend/shared';
+import { BaseQuery, type DateJoinConditionFn } from './BaseQuery';
 import { BaseFilter } from './BaseFilter';
+import type { QueryFilterTreeItem } from './QueryTypes';
+import type { EvaluatedPreAggregationDefinition } from './PreAggregations';
 import { BaseTimeDimension } from './BaseTimeDimension';
 
-const GRANULARITY_TO_INTERVAL = {
+const GRANULARITY_TO_INTERVAL: Record<string, string> = {
   day: 'DAY',
   week: 'WEEK(MONDAY)',
   hour: 'HOUR',
@@ -14,42 +16,60 @@ const GRANULARITY_TO_INTERVAL = {
   year: 'YEAR'
 };
 
+const INT64_MIN = BigInt('-9223372036854775808');
+const INT64_MAX = BigInt('9223372036854775807');
+
+function isInt64Literal(value: unknown): boolean {
+  const str = String(value);
+  if (!/^-?\d+$/.test(str)) {
+    return false;
+  }
+  const n = BigInt(str);
+  return n >= INT64_MIN && n <= INT64_MAX;
+}
+
 class BigqueryFilter extends BaseFilter {
-  public likeIgnoreCase(column, not, param, type) {
+  public likeIgnoreCase(column: string, not: boolean, param: unknown, type: string) {
     const p = (!type || type === 'contains' || type === 'ends') ? '%' : '';
     const s = (!type || type === 'contains' || type === 'starts') ? '%' : '';
     return `LOWER(${column})${not ? ' NOT' : ''} LIKE CONCAT('${p}', LOWER(${this.allocateParam(param)}) , '${s}')`;
   }
 
-  public castParameter() {
+  // A FLOAT64 operand coerces an INT64 or NUMERIC column, rounding big integers
+  // and defeating cluster pruning, so whole numbers are cast to INT64 instead.
+  public castParameter(param?: unknown) {
     if (this.definition().type === 'boolean') {
       return 'CAST(? AS BOOL)';
     } else if (this.measure || this.definition().type === 'number') {
       // TODO here can be measure type of string actually
-      return 'CAST(? AS FLOAT64)';
+      return isInt64Literal(param) ? 'CAST(? AS INT64)' : 'CAST(? AS FLOAT64)';
     }
     return '?';
   }
 
-  public castToString(sql) {
+  public allocateCastParam(param: unknown): string {
+    return this.query.paramAllocator.allocateParamsForQuestionString(this.castParameter(param), [param]);
+  }
+
+  public castToString(sql: string) {
     return `CAST(${sql} as STRING)`;
   }
 }
 
 export class BigqueryQuery extends BaseQuery {
-  public castToString(sql) {
+  public castToString(sql: string) {
     return `CAST(${sql} as STRING)`;
   }
 
-  public convertTz(field) {
+  public convertTz(field: string) {
     return `TIMESTAMP(DATETIME(${field}, '${this.timezone}'))`;
   }
 
-  public timeStampCast(value) {
+  public timeStampCast(value: string) {
     return `TIMESTAMP(${value})`;
   }
 
-  public dateTimeCast(value) {
+  public dateTimeCast(value: string) {
     // When querying pre-aggregations, time dimensions are stored as TIMESTAMP
     // Use TIMESTAMP casting to avoid type mismatch with DATETIME
     if (this.evaluateSymbolContext?.rollupQuery) {
@@ -58,11 +78,11 @@ export class BigqueryQuery extends BaseQuery {
     return `DATETIME(TIMESTAMP(${value}))`;
   }
 
-  public escapeColumnName(name) {
-    return `\`${name}\``;
+  public escapeColumnName(name: string) {
+    return escapeIdentifierBackslash(name);
   }
 
-  public timeGroupedColumn(granularity, dimension) {
+  public timeGroupedColumn(granularity: string, dimension: string) {
     return this.timeStampCast(`DATETIME_TRUNC(${dimension}, ${GRANULARITY_TO_INTERVAL[granularity]})`);
   }
 
@@ -132,6 +152,12 @@ export class BigqueryQuery extends BaseQuery {
       return [`'${intervalParsed.hour}:${intervalParsed.minute}:${intervalParsed.second}' HOUR TO SECOND`, 'SECOND'];
     } else if (intervalParsed.minute && intervalParsed.second && intKeys === 2) {
       return [`'${intervalParsed.minute}:${intervalParsed.second}' MINUTE TO SECOND`, 'SECOND'];
+    } else if (intervalParsed.hour && intKeys === 1) {
+      return [`${intervalParsed.hour} HOUR`, 'HOUR'];
+    } else if (intervalParsed.minute && intKeys === 1) {
+      return [`${intervalParsed.minute} MINUTE`, 'MINUTE'];
+    } else if (intervalParsed.second && intKeys === 1) {
+      return [`${intervalParsed.second} SECOND`, 'SECOND'];
     } else if (intervalParsed.millisecond && intKeys === 1) {
       return [`'${intervalParsed.millisecond}' MILLISECOND`, 'MILLISECOND'];
     }
@@ -143,7 +169,7 @@ export class BigqueryQuery extends BaseQuery {
     return this.formatInterval(interval);
   }
 
-  public newFilter(filter) {
+  public newFilter(filter: QueryFilterTreeItem) {
     return new BigqueryFilter(this, filter);
   }
 
@@ -162,25 +188,32 @@ export class BigqueryQuery extends BaseQuery {
     return 6;
   }
 
-  public subtractInterval(date, interval) {
-    const [intervalFormatted, timeUnit] = this.formatInterval(interval);
-    if (['YEAR', 'MONTH', 'QUARTER'].includes(timeUnit) || intervalFormatted.includes('WEEK')) {
-      return this.timeStampCast(`DATETIME_SUB(DATETIME(${date}), INTERVAL ${intervalFormatted})`);
-    }
-
-    return `TIMESTAMP_SUB(${date}, INTERVAL ${intervalFormatted})`;
+  public subtractInterval(date: string, interval: string) {
+    return this.applyInterval('SUB', date, interval);
   }
 
-  public addInterval(date, interval) {
-    const [intervalFormatted, timeUnit] = this.formatInterval(interval);
-    if (['YEAR', 'MONTH', 'QUARTER'].includes(timeUnit) || intervalFormatted.includes('WEEK')) {
-      return this.timeStampCast(`DATETIME_ADD(DATETIME(${date}), INTERVAL ${intervalFormatted})`);
-    }
-
-    return `TIMESTAMP_ADD(${date}, INTERVAL ${intervalFormatted})`;
+  public addInterval(date: string, interval: string) {
+    return this.applyInterval('ADD', date, interval);
   }
 
-  public subtractTimestampInterval(timestamp, interval) {
+  /**
+   * DATETIME_ADD and friends take an INTERVAL of one date part — a range literal such as
+   * `INTERVAL '3 14' MONTH TO DAY` parses on its own but not as their argument — so a compound
+   * interval is applied one unit at a time, coarsest first.
+   */
+  private applyInterval(direction: 'SUB' | 'ADD', date: string, interval: string): string {
+    const parts = splitSqlInterval(interval).map(part => this.formatInterval(part));
+
+    return parts.reduce((acc, [intervalFormatted, timeUnit]) => {
+      if (['YEAR', 'MONTH', 'QUARTER'].includes(timeUnit) || intervalFormatted.includes('WEEK')) {
+        return this.timeStampCast(`DATETIME_${direction}(DATETIME(${acc}), INTERVAL ${intervalFormatted})`);
+      }
+
+      return `TIMESTAMP_${direction}(${acc}, INTERVAL ${intervalFormatted})`;
+    }, date);
+  }
+
+  public subtractTimestampInterval(timestamp: string, interval: string) {
     return this.subtractInterval(timestamp, interval);
   }
 
@@ -188,7 +221,7 @@ export class BigqueryQuery extends BaseQuery {
     return `${interval}`;
   }
 
-  public addTimestampInterval(timestamp, interval) {
+  public addTimestampInterval(timestamp: string, interval: string) {
     return this.addInterval(timestamp, interval);
   }
 
@@ -205,7 +238,7 @@ export class BigqueryQuery extends BaseQuery {
    * Overridden from BaseQuery to support BigQuery strict data types for
    * joining conditions (note timeStampCast)
    */
-  public override rollingWindowToDateJoinCondition(granularity) {
+  public override rollingWindowToDateJoinCondition(granularity: string) {
     return Object.values(
       this.timeDimensions.reduce((acc, td) => {
         const key = td.dimension;
@@ -219,11 +252,11 @@ export class BigqueryQuery extends BaseQuery {
         }
 
         return acc;
-      }, {})
+      }, {} as Record<string, BaseTimeDimension>)
     ).map(
-      d => [
+      (d): [BaseTimeDimension, DateJoinConditionFn] => [
         d,
-        (dateFrom: string, dateTo: string, dateField: string, _dimensionDateFrom: string, _dimensionDateTo: string, _isFromStartToEnd: boolean) => `${dateField} >= ${this.timeGroupedColumn(granularity, dateFrom)} AND ${dateField} <= ${this.timeStampCast(dateTo)}`
+        (dateFrom: string, dateTo: string, dateField: string, _dimensionDateFrom: string, _dimensionDateTo: string, _isFromStartToEnd?: boolean) => `${dateField} >= ${this.timeGroupedColumn(granularity, dateFrom)} AND ${dateField} <= ${this.timeStampCast(dateTo)}`
       ]
     );
   }
@@ -233,7 +266,11 @@ export class BigqueryQuery extends BaseQuery {
    * Overridden from BaseQuery to support BigQuery strict data types for
    * joining conditions (note timeStampCast)
    */
-  public override rollingWindowDateJoinCondition(trailingInterval, leadingInterval, offset) {
+  public override rollingWindowDateJoinCondition(
+    trailingInterval: string | undefined,
+    leadingInterval: string | undefined,
+    offset: string | undefined
+  ) {
     offset = offset || 'end';
     return Object.values(
       this.timeDimensions.reduce((acc, td) => {
@@ -248,10 +285,10 @@ export class BigqueryQuery extends BaseQuery {
         }
 
         return acc;
-      }, {})
+      }, {} as Record<string, BaseTimeDimension>)
     )
       .map(
-        d => [d, (dateFrom: string, dateTo: string, dateField: string, _dimensionDateFrom: string, _dimensionDateTo: string, isFromStartToEnd: boolean) => {
+        (d): [BaseTimeDimension, DateJoinConditionFn] => [d, (dateFrom: string, dateTo: string, dateField: string, _dimensionDateFrom: string, _dimensionDateTo: string, isFromStartToEnd?: boolean) => {
         // dateFrom based window
           const conditions: string[] = [];
           if (trailingInterval !== 'unbounded') {
@@ -272,7 +309,11 @@ export class BigqueryQuery extends BaseQuery {
   }
 
   // Should be protected, but BaseQuery is in js
-  public override dateFromStartToEndConditionSql(dateJoinCondition, fromRollup, isFromStartToEnd) {
+  public override dateFromStartToEndConditionSql(
+    dateJoinCondition: [BaseTimeDimension, DateJoinConditionFn][],
+    fromRollup: boolean,
+    isFromStartToEnd: boolean
+  ) {
     return dateJoinCondition.map(
       ([d, f]) => ({
         filterToWhere: () => {
@@ -295,23 +336,23 @@ export class BigqueryQuery extends BaseQuery {
   }
 
   // eslint-disable-next-line no-unused-vars
-  public preAggregationLoadSql(cube, preAggregation, tableName) {
+  public preAggregationLoadSql(cube: string, preAggregation: EvaluatedPreAggregationDefinition, tableName: string) {
     return this.preAggregationSql(cube, preAggregation);
   }
 
-  public hllInit(sql) {
+  public hllInit(sql: string) {
     return `HLL_COUNT.INIT(${sql})`;
   }
 
-  public hllMerge(sql) {
+  public hllMerge(sql: string) {
     return `HLL_COUNT.MERGE(${sql})`;
   }
 
-  public countDistinctApprox(sql) {
+  public countDistinctApprox(sql: string) {
     return `APPROX_COUNT_DISTINCT(${sql})`;
   }
 
-  public concatStringsSql(strings) {
+  public concatStringsSql(strings: string[]) {
     return `CONCAT(${strings.join(', ')})`;
   }
 
@@ -332,6 +373,7 @@ export class BigqueryQuery extends BaseQuery {
     templates.functions.DATETRUNC = 'TIMESTAMP(DATETIME_TRUNC(CAST({{ args[1] }} AS DATETIME), {% if date_part|upper == \'WEEK\' %}{{ \'WEEK(MONDAY)\' }}{% else %}{{ date_part }}{% endif %}))';
     templates.functions.LOG = 'LOG({{ args_concat }}{% if args[1] is undefined %}, 10{% endif %})';
     templates.functions.BTRIM = 'TRIM({{ args_concat }})';
+    templates.functions.APPROXDISTINCT = 'APPROX_COUNT_DISTINCT({{ args_concat }})';
     templates.functions.STRPOS = 'STRPOS({{ args_concat }})';
     templates.functions.DATEDIFF = 'DATETIME_DIFF(CAST({{ args[2] }} AS DATETIME), CAST({{ args[1] }} AS DATETIME), {{ date_part }})';
     // DATEADD is being rewritten to DATE_ADD
@@ -340,9 +382,14 @@ export class BigqueryQuery extends BaseQuery {
     templates.functions.UTCTIMESTAMP = 'CURRENT_TIMESTAMP()';
     delete templates.functions.TO_CHAR;
     delete templates.functions.PERCENTILECONT;
+    delete templates.functions.WIDTH_BUCKET;
     templates.expressions.binary = '{% if op == \'%\' %}MOD({{ left }}, {{ right }}){% else %}({{ left }} {{ op }} {{ right }}){% endif %}';
     templates.expressions.interval = 'INTERVAL {{ interval }}';
-    templates.expressions.extract = 'EXTRACT({% if date_part == \'DOW\' %}DAYOFWEEK{% elif date_part == \'DOY\' %}DAYOFYEAR{% else %}{{ date_part }}{% endif %} FROM {{ expr }})';
+    // BigQuery `/` on INT64 operands returns FLOAT64; DIV() is integer division
+    // truncating toward zero, matching PostgreSQL (DIV(12, -7) = -1)
+    templates.expressions.int_division = 'DIV({{ left }}, {{ right }})';
+    // Postgres DOW is 0-based (Sunday = 0), BigQuery DAYOFWEEK is 1-based
+    templates.expressions.extract = '{% if date_part == \'dow\' %}(EXTRACT(DAYOFWEEK FROM {{ expr }}) - 1){% elif date_part == \'doy\' %}EXTRACT(DAYOFYEAR FROM {{ expr }}){% else %}EXTRACT({{ date_part }} FROM {{ expr }}){% endif %}';
     templates.expressions.timestamp_literal = 'TIMESTAMP(\'{{ value }}\')';
     templates.expressions.rolling_window_expr_timestamp_cast = 'TIMESTAMP({{ value }})';
     templates.expressions.ilike = 'LOWER({{ expr }}) {% if negated %}NOT {% endif %}LIKE LOWER({{ pattern }})';
@@ -351,7 +398,7 @@ export class BigqueryQuery extends BaseQuery {
     templates.tesseract.ilike = 'LOWER({{ expr }}) {% if negated %}NOT {% endif %} LIKE {{ pattern }}';
     templates.tesseract.series_bounds_cast = 'TIMESTAMP({{ expr }})';
     templates.tesseract.bool_param_cast = 'CAST({{ expr }} AS BOOL)';
-    templates.tesseract.number_param_cast = 'CAST({{ expr }} AS FLOAT64)';
+    templates.tesseract.number_param_cast = 'CAST({{ expr }} AS {% if is_integer %}INT64{% else %}FLOAT64{% endif %})';
     templates.types.boolean = 'BOOL';
     templates.types.float = 'FLOAT64';
     templates.types.double = 'FLOAT64';
@@ -384,6 +431,14 @@ export class BigqueryQuery extends BaseQuery {
     'GENERATE_TIMESTAMP_ARRAY(TIMESTAMP({{ range_source }}.{{ min_name }}), TIMESTAMP({{ range_source }}.{{ max_name }}), INTERVAL {{ granularity }})\n' +
     '{% endif %}' +
     ') AS d';
+    // GoogleSQL requires a set operator to say which mode it is: a bare UNION does not parse.
+    templates.statements.union = '{% for query in queries %}(\n' +
+      '{{ query | indent(2, true) }}\n' +
+      ')' +
+      '{% if not loop.last %}\nUNION {% if distinct %}DISTINCT{% else %}ALL{% endif %} {% endif %}' +
+      '{% endfor %}' +
+      '{% if limit is not none %}\nLIMIT {{ limit }}{% endif %}';
+
     return templates;
   }
 }

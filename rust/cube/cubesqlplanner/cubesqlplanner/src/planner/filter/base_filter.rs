@@ -2,7 +2,7 @@ use super::filter_operator::FilterOperator;
 use super::typed_filter::{resolve_base_symbol, TypedFilter};
 use crate::cube_bridge::base_query_options::FilterValue;
 use crate::planner::Compiler;
-use crate::planner::MemberSymbol;
+use crate::planner::{MemberId, MemberSymbol};
 use cubenativeutils::CubeError;
 use itertools::Itertools;
 use std::rc::Rc;
@@ -98,11 +98,11 @@ impl BaseFilter {
         &self,
         member_evaluator: Rc<MemberSymbol>,
     ) -> Result<Rc<Self>, CubeError> {
-        // No compiler here (called from static-filter symbol rewriting, which
-        // has none). A member swap keeps the same operator/values, so the only
-        // branch that would need a compiler is a to_date rolling window — not
-        // reachable from this path. FIXME: removed once granularities are
-        // resolved during early compilation rather than at filter-build time.
+        // No compiler here. A member swap keeps the same operator/values, so
+        // the only branch that would need a compiler is a to_date rolling
+        // window — not reachable from this path. FIXME: removed once
+        // granularities are resolved during early compilation rather than at
+        // filter-build time.
         let typed_filter = self
             .typed_filter
             .to_builder()
@@ -157,6 +157,10 @@ impl BaseFilter {
 
     pub fn member_name(&self) -> String {
         self.member_evaluator().full_name()
+    }
+
+    pub fn member_id(&self) -> MemberId {
+        self.member_evaluator().id().clone()
     }
 
     /// True when the filter compares its member to exactly one value

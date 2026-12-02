@@ -1,5 +1,8 @@
-use cubestore::config::{validate_config, Config, CubeServices};
+use cubestore::config::{
+    env_parse_positive_lenient, is_router, validate_config, Config, CubeServices,
+};
 use cubestore::http::status::serve_status_probes;
+use cubestore::telemetry::process::start_process_metrics;
 use cubestore::telemetry::{init_agent_sender, track_event};
 use cubestore::util::logger::init_cube_logger;
 use cubestore::util::metrics::init_metrics;
@@ -73,6 +76,13 @@ fn main() {
     #[cfg(not(target_os = "windows"))]
     cubestore::util::respawn::init();
 
+    let role = if is_router(config.config_obj().as_ref()) {
+        "router"
+    } else {
+        "worker"
+    };
+    start_process_metrics(role, None);
+
     let mut tokio_builder = Builder::new_multi_thread();
     tokio_builder.enable_all();
     tokio_builder.thread_name("cubestore-main");
@@ -82,6 +92,20 @@ fn main() {
     if let Ok(var) = std::env::var("CUBESTORE_EVENT_LOOP_MAX_BLOCKING_THREADS") {
         tokio_builder.max_blocking_threads(var.parse().unwrap());
     }
+    // The parser and plan-depth budgets are stack budgets, so this stack has to hold them;
+    // tokio's 2 MiB default does not. A value too small to do that would overflow on the first
+    // query of any depth, which is the unreportable abort the budgets exist to avoid.
+    const MIN_MAIN_STACK_SIZE: usize = 2 * 1024 * 1024;
+    let main_stack_size = env_parse_positive_lenient("CUBESTORE_MAIN_STACK_SIZE", 8 * 1024 * 1024);
+    if main_stack_size < MIN_MAIN_STACK_SIZE {
+        log::warn!(
+            "Raising CUBESTORE_MAIN_STACK_SIZE from {} to {}: anything smaller cannot hold the \
+             parser and plan depth budgets",
+            main_stack_size,
+            MIN_MAIN_STACK_SIZE
+        );
+    }
+    tokio_builder.thread_stack_size(main_stack_size.max(MIN_MAIN_STACK_SIZE));
     let runtime = tokio_builder.build().unwrap();
     runtime.block_on(async move {
         init_agent_sender().await;
@@ -95,7 +119,7 @@ fn main() {
         let services = config.cube_services().await;
 
         if enable_telemetry {
-            track_event("Cube Store Start".to_string(), HashMap::new()).await;
+            track_event("Cube Store Start".to_string(), HashMap::new());
         }
 
         stop_on_ctrl_c(&services).await;

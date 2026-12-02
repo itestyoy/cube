@@ -6487,13 +6487,19 @@ exports[`Queries with the @cubejs-backend/oracle-driver Tesseract: querying BigE
 Array [
   Object {
     "BigECommerce.count": "1",
-    "BigECommerce.totalCountRetailWeekAgo": "1",
+    "BigECommerce.totalCountRetailWeekAgo": null,
     "RetailCalendar.retail_date": "2020-02-16T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-02-16T00:00:00.000",
   },
   Object {
-    "BigECommerce.count": "1",
+    "BigECommerce.count": null,
     "BigECommerce.totalCountRetailWeekAgo": "1",
+    "RetailCalendar.retail_date": "2020-02-23T00:00:00.000",
+    "RetailCalendar.retail_date.week": "2020-02-23T00:00:00.000",
+  },
+  Object {
+    "BigECommerce.count": "1",
+    "BigECommerce.totalCountRetailWeekAgo": null,
     "RetailCalendar.retail_date": "2020-03-15T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-03-15T00:00:00.000",
   },
@@ -6504,32 +6510,50 @@ Array [
     "RetailCalendar.retail_date.week": "2020-03-22T00:00:00.000",
   },
   Object {
-    "BigECommerce.count": "1",
+    "BigECommerce.count": null,
     "BigECommerce.totalCountRetailWeekAgo": "1",
+    "RetailCalendar.retail_date": "2020-03-29T00:00:00.000",
+    "RetailCalendar.retail_date.week": "2020-03-29T00:00:00.000",
+  },
+  Object {
+    "BigECommerce.count": "1",
+    "BigECommerce.totalCountRetailWeekAgo": null,
     "RetailCalendar.retail_date": "2020-04-05T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-04-05T00:00:00.000",
   },
   Object {
+    "BigECommerce.count": null,
+    "BigECommerce.totalCountRetailWeekAgo": "1",
+    "RetailCalendar.retail_date": "2020-04-12T00:00:00.000",
+    "RetailCalendar.retail_date.week": "2020-04-12T00:00:00.000",
+  },
+  Object {
     "BigECommerce.count": "3",
-    "BigECommerce.totalCountRetailWeekAgo": "3",
+    "BigECommerce.totalCountRetailWeekAgo": null,
     "RetailCalendar.retail_date": "2020-05-10T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-05-10T00:00:00.000",
   },
   Object {
+    "BigECommerce.count": null,
+    "BigECommerce.totalCountRetailWeekAgo": "3",
+    "RetailCalendar.retail_date": "2020-05-17T00:00:00.000",
+    "RetailCalendar.retail_date.week": "2020-05-17T00:00:00.000",
+  },
+  Object {
     "BigECommerce.count": "2",
-    "BigECommerce.totalCountRetailWeekAgo": "2",
+    "BigECommerce.totalCountRetailWeekAgo": null,
     "RetailCalendar.retail_date": "2020-05-24T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-05-24T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "1",
-    "BigECommerce.totalCountRetailWeekAgo": "1",
+    "BigECommerce.totalCountRetailWeekAgo": "2",
     "RetailCalendar.retail_date": "2020-05-31T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-05-31T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "2",
-    "BigECommerce.totalCountRetailWeekAgo": "2",
+    "BigECommerce.totalCountRetailWeekAgo": "1",
     "RetailCalendar.retail_date": "2020-06-07T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-06-07T00:00:00.000",
   },
@@ -6546,80 +6570,98 @@ Array [
     "RetailCalendar.retail_date.week": "2020-06-21T00:00:00.000",
   },
   Object {
-    "BigECommerce.count": "2",
+    "BigECommerce.count": null,
     "BigECommerce.totalCountRetailWeekAgo": "2",
+    "RetailCalendar.retail_date": "2020-06-28T00:00:00.000",
+    "RetailCalendar.retail_date.week": "2020-06-28T00:00:00.000",
+  },
+  Object {
+    "BigECommerce.count": "2",
+    "BigECommerce.totalCountRetailWeekAgo": null,
     "RetailCalendar.retail_date": "2020-08-30T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-08-30T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "1",
-    "BigECommerce.totalCountRetailWeekAgo": "1",
+    "BigECommerce.totalCountRetailWeekAgo": "2",
     "RetailCalendar.retail_date": "2020-09-06T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-09-06T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "2",
-    "BigECommerce.totalCountRetailWeekAgo": "2",
+    "BigECommerce.totalCountRetailWeekAgo": "1",
     "RetailCalendar.retail_date": "2020-09-13T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-09-13T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "1",
-    "BigECommerce.totalCountRetailWeekAgo": "1",
+    "BigECommerce.totalCountRetailWeekAgo": "2",
     "RetailCalendar.retail_date": "2020-09-20T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-09-20T00:00:00.000",
   },
   Object {
-    "BigECommerce.count": "1",
+    "BigECommerce.count": null,
     "BigECommerce.totalCountRetailWeekAgo": "1",
+    "RetailCalendar.retail_date": "2020-09-27T00:00:00.000",
+    "RetailCalendar.retail_date.week": "2020-09-27T00:00:00.000",
+  },
+  Object {
+    "BigECommerce.count": "1",
+    "BigECommerce.totalCountRetailWeekAgo": null,
     "RetailCalendar.retail_date": "2020-10-11T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-10-11T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "2",
-    "BigECommerce.totalCountRetailWeekAgo": "2",
+    "BigECommerce.totalCountRetailWeekAgo": "1",
     "RetailCalendar.retail_date": "2020-10-18T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-10-18T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "1",
-    "BigECommerce.totalCountRetailWeekAgo": "1",
+    "BigECommerce.totalCountRetailWeekAgo": "2",
     "RetailCalendar.retail_date": "2020-10-25T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-10-25T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "3",
-    "BigECommerce.totalCountRetailWeekAgo": "3",
+    "BigECommerce.totalCountRetailWeekAgo": "1",
     "RetailCalendar.retail_date": "2020-11-01T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-11-01T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "2",
-    "BigECommerce.totalCountRetailWeekAgo": "2",
+    "BigECommerce.totalCountRetailWeekAgo": "3",
     "RetailCalendar.retail_date": "2020-11-08T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-11-08T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "3",
-    "BigECommerce.totalCountRetailWeekAgo": "3",
+    "BigECommerce.totalCountRetailWeekAgo": "2",
     "RetailCalendar.retail_date": "2020-11-15T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-11-15T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "1",
-    "BigECommerce.totalCountRetailWeekAgo": "1",
+    "BigECommerce.totalCountRetailWeekAgo": "3",
     "RetailCalendar.retail_date": "2020-11-22T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-11-22T00:00:00.000",
   },
   Object {
     "BigECommerce.count": "3",
-    "BigECommerce.totalCountRetailWeekAgo": "3",
+    "BigECommerce.totalCountRetailWeekAgo": "1",
     "RetailCalendar.retail_date": "2020-11-29T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-11-29T00:00:00.000",
   },
   Object {
+    "BigECommerce.count": null,
+    "BigECommerce.totalCountRetailWeekAgo": "3",
+    "RetailCalendar.retail_date": "2020-12-06T00:00:00.000",
+    "RetailCalendar.retail_date.week": "2020-12-06T00:00:00.000",
+  },
+  Object {
     "BigECommerce.count": "2",
-    "BigECommerce.totalCountRetailWeekAgo": "2",
+    "BigECommerce.totalCountRetailWeekAgo": null,
     "RetailCalendar.retail_date": "2020-12-13T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-12-13T00:00:00.000",
   },
@@ -6628,6 +6670,12 @@ Array [
     "BigECommerce.totalCountRetailWeekAgo": "2",
     "RetailCalendar.retail_date": "2020-12-20T00:00:00.000",
     "RetailCalendar.retail_date.week": "2020-12-20T00:00:00.000",
+  },
+  Object {
+    "BigECommerce.count": null,
+    "BigECommerce.totalCountRetailWeekAgo": "2",
+    "RetailCalendar.retail_date": "2020-12-27T00:00:00.000",
+    "RetailCalendar.retail_date.week": "2020-12-27T00:00:00.000",
   },
 ]
 `;
@@ -10898,17 +10946,17 @@ Array [
   Object {
     "BigECommerce.orderDate": "2020-01-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-01-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "1",
   },
   Object {
     "BigECommerce.orderDate": "2020-02-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-02-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "1",
   },
   Object {
     "BigECommerce.orderDate": "2020-03-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-03-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "1",
   },
   Object {
     "BigECommerce.orderDate": "2020-04-01T00:00:00.000",
@@ -10918,12 +10966,12 @@ Array [
   Object {
     "BigECommerce.orderDate": "2020-05-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-05-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "2",
   },
   Object {
     "BigECommerce.orderDate": "2020-06-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-06-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "3",
   },
   Object {
     "BigECommerce.orderDate": "2020-07-01T00:00:00.000",
@@ -10938,22 +10986,22 @@ Array [
   Object {
     "BigECommerce.orderDate": "2020-09-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-09-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "3",
   },
   Object {
     "BigECommerce.orderDate": "2020-10-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-10-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "3",
   },
   Object {
     "BigECommerce.orderDate": "2020-11-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-11-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "2",
   },
   Object {
     "BigECommerce.orderDate": "2020-12-01T00:00:00.000",
     "BigECommerce.orderDate.month": "2020-12-01T00:00:00.000",
-    "BigECommerce.rollingCountBy2Week": null,
+    "BigECommerce.rollingCountBy2Week": "2",
   },
 ]
 `;
@@ -15608,6 +15656,36 @@ Array [
 ]
 `;
 
+exports[`Queries with the @cubejs-backend/oracle-driver querying custom granularities ECommerce: count by fiscal_year_by_1st_april + no dimension 1`] = `
+Array [
+  Object {
+    "ECommerce.count": "5",
+    "ECommerce.customOrderDateNoPreAgg": "2019-04-01T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.fiscal_year_by_1st_april": "2019-04-01T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "39",
+    "ECommerce.customOrderDateNoPreAgg": "2020-04-01T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.fiscal_year_by_1st_april": "2020-04-01T00:00:00.000",
+  },
+]
+`;
+
+exports[`Queries with the @cubejs-backend/oracle-driver querying custom granularities ECommerce: count by fiscal_year_by_15th_april + no dimension 1`] = `
+Array [
+  Object {
+    "ECommerce.count": "6",
+    "ECommerce.customOrderDateNoPreAgg": "2019-04-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.fiscal_year_by_15th_april": "2019-04-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "38",
+    "ECommerce.customOrderDateNoPreAgg": "2020-04-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.fiscal_year_by_15th_april": "2020-04-15T00:00:00.000",
+  },
+]
+`;
+
 exports[`Queries with the @cubejs-backend/oracle-driver querying custom granularities ECommerce: count by half_year + dimension 1`] = `
 Array [
   Object {
@@ -16019,37 +16097,102 @@ Array [
 ]
 `;
 
+exports[`Queries with the @cubejs-backend/oracle-driver querying custom granularities ECommerce: count by monthly_from_15th + no dimension 1`] = `
+Array [
+  Object {
+    "ECommerce.count": "1",
+    "ECommerce.customOrderDateNoPreAgg": "2019-12-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2019-12-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "1",
+    "ECommerce.customOrderDateNoPreAgg": "2020-01-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-01-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "1",
+    "ECommerce.customOrderDateNoPreAgg": "2020-02-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-02-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "3",
+    "ECommerce.customOrderDateNoPreAgg": "2020-03-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-03-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "3",
+    "ECommerce.customOrderDateNoPreAgg": "2020-04-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-04-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "5",
+    "ECommerce.customOrderDateNoPreAgg": "2020-05-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-05-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "4",
+    "ECommerce.customOrderDateNoPreAgg": "2020-06-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-06-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "3",
+    "ECommerce.customOrderDateNoPreAgg": "2020-08-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-08-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "4",
+    "ECommerce.customOrderDateNoPreAgg": "2020-09-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-09-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "8",
+    "ECommerce.customOrderDateNoPreAgg": "2020-10-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-10-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "9",
+    "ECommerce.customOrderDateNoPreAgg": "2020-11-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-11-15T00:00:00.000",
+  },
+  Object {
+    "ECommerce.count": "2",
+    "ECommerce.customOrderDateNoPreAgg": "2020-12-15T00:00:00.000",
+    "ECommerce.customOrderDateNoPreAgg.monthly_from_15th": "2020-12-15T00:00:00.000",
+  },
+]
+`;
+
 exports[`Queries with the @cubejs-backend/oracle-driver querying custom granularities ECommerce: count by two_mo_by_feb + no dimension + rollingCountByLeading 1`] = `
 Array [
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2019-12-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2019-12-01T10:00:00.000",
-    "ECommerce.rollingCountByLeading": "8",
+    "ECommerce.rollingCountByLeading": "4",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-02-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-02-01T10:00:00.000",
-    "ECommerce.rollingCountByLeading": "12",
+    "ECommerce.rollingCountByLeading": "13",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-04-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-04-01T10:00:00.000",
-    "ECommerce.rollingCountByLeading": "6",
+    "ECommerce.rollingCountByLeading": "8",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-06-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-06-01T10:00:00.000",
-    "ECommerce.rollingCountByLeading": "19",
+    "ECommerce.rollingCountByLeading": "10",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-08-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-08-01T10:00:00.000",
-    "ECommerce.rollingCountByLeading": "16",
+    "ECommerce.rollingCountByLeading": "20",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-10-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-10-01T10:00:00.000",
-    "ECommerce.rollingCountByLeading": null,
+    "ECommerce.rollingCountByLeading": "6",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-12-01T10:00:00.000",
@@ -16064,7 +16207,7 @@ Array [
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2019-12-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2019-12-01T10:00:00.000",
-    "ECommerce.rollingCountByTrailing": "3",
+    "ECommerce.rollingCountByTrailing": "2",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-02-01T10:00:00.000",
@@ -16074,27 +16217,27 @@ Array [
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-04-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-04-01T10:00:00.000",
-    "ECommerce.rollingCountByTrailing": "12",
+    "ECommerce.rollingCountByTrailing": "6",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-06-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-06-01T10:00:00.000",
-    "ECommerce.rollingCountByTrailing": null,
+    "ECommerce.rollingCountByTrailing": "7",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-08-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-08-01T10:00:00.000",
-    "ECommerce.rollingCountByTrailing": "10",
+    "ECommerce.rollingCountByTrailing": "6",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-10-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-10-01T10:00:00.000",
-    "ECommerce.rollingCountByTrailing": "16",
+    "ECommerce.rollingCountByTrailing": "14",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-12-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-12-01T10:00:00.000",
-    "ECommerce.rollingCountByTrailing": null,
+    "ECommerce.rollingCountByTrailing": "6",
   },
 ]
 `;
@@ -16104,17 +16247,17 @@ Array [
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2019-12-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2019-12-01T10:00:00.000",
-    "ECommerce.rollingCountByUnbounded": "3",
+    "ECommerce.rollingCountByUnbounded": "2",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-02-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-02-01T10:00:00.000",
-    "ECommerce.rollingCountByUnbounded": "6",
+    "ECommerce.rollingCountByUnbounded": "5",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-04-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-04-01T10:00:00.000",
-    "ECommerce.rollingCountByUnbounded": "18",
+    "ECommerce.rollingCountByUnbounded": "11",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-06-01T10:00:00.000",
@@ -16124,12 +16267,12 @@ Array [
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-08-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-08-01T10:00:00.000",
-    "ECommerce.rollingCountByUnbounded": "28",
+    "ECommerce.rollingCountByUnbounded": "24",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-10-01T10:00:00.000",
     "ECommerce.customOrderDateNoPreAgg.two_mo_by_feb": "2020-10-01T10:00:00.000",
-    "ECommerce.rollingCountByUnbounded": "44",
+    "ECommerce.rollingCountByUnbounded": "38",
   },
   Object {
     "ECommerce.customOrderDateNoPreAgg": "2020-12-01T10:00:00.000",

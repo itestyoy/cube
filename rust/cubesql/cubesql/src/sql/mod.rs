@@ -1,3 +1,4 @@
+pub mod arrow_column;
 pub(crate) mod auth_service;
 pub mod compiler_cache;
 pub(crate) mod database_variables;
@@ -20,4 +21,5 @@ pub use postgres::*;
 pub use server_manager::ServerManager;
 pub use session::{Session, SessionProperties, SessionState};
 pub use session_manager::SessionManager;
+pub use statement::{redact_error_message, redact_sql_literals, redacted_query_key};
 pub use types::{ColumnFlags, ColumnType};

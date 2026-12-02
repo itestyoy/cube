@@ -49,6 +49,51 @@ HAVING status = 'shipped'
 LIMIT 1 OFFSET 1;
 ```
 
+`SELECT DISTINCT ON (expression [, ...])` is also supported, with the same
+semantics as PostgreSQL: for each set of rows with matching values in the
+given expressions, only the first row is kept, using the order specified by
+`ORDER BY` (which must start with the `DISTINCT ON` expressions).
+
+Example:
+
+```sql
+SELECT DISTINCT ON (status) status, city
+FROM orders
+ORDER BY status, id DESC;
+```
+
+#### `UNION`
+
+`UNION` and `UNION ALL` combine the results of two or more `SELECT` statements.
+`UNION ALL` keeps all rows. `UNION` removes duplicate rows.
+
+Example:
+
+```sql
+SELECT DISTINCT status AS value
+FROM orders
+UNION
+SELECT DISTINCT city AS value
+FROM users;
+```
+
+If all `SELECT` statements query cubes of the same data source, the SQL API
+uses [query pushdown][ref-qpd] to run the whole union in that data source. The
+[row limit][ref-row-limit] then applies to the result of the union, not to each
+`SELECT` statement. The SQL API also pushes down filters and projections over
+the union.
+
+In these cases, the SQL API runs the union in [query post-processing][ref-qpp]:
+
+- The `SELECT` statements query cubes of different data sources. Each `SELECT`
+  statement is subject to the row limit on its own. See [Querying across data
+  sources][ref-cross-data-source-queries] for details.
+- The data source can't run set operations: Druid, ksqlDB, and SQLite.
+
+An `ORDER BY` clause that sorts the whole union runs in post-processing. It
+sorts the rows that remain after the row limit. Read more about this [edge
+case][ref-row-limit-edge-case].
+
 ### `EXPLAIN`
 
 Synopsis:
@@ -173,6 +218,80 @@ SET TIME ZONE 'UTC';
 Use `DEFAULT` to reset the time zone to its default. The `LOCAL` form
 (`SET TIME ZONE LOCAL`) is not supported.
 
+### `CREATE TEMPORARY TABLE`
+
+Synopsis:
+
+```sql
+CREATE TEMPORARY TABLE table_name AS query
+CREATE TEMPORARY TABLE table_name ( column_name data_type [, ...] )
+```
+
+Creates a table that lives for the duration of the session, either filled by a
+query or empty, to be filled by [`COPY`](#copy). Temporary tables can be joined
+with cubes, and are dropped with `DROP TABLE`.
+
+Column types are limited to those `COPY` can load:
+
+- `boolean`
+- `smallint`, `integer`, `bigint`
+- `real`, `double precision`, `numeric` (up to a precision of 38)
+- `varchar`, `text`, and the other variable-width character types (`character
+  varying`, `nvarchar`, `string`), as well as `uuid`, `json` and `jsonb`, all of
+  which are stored as text
+- `date`, `timestamp` (and `datetime`) without a time zone
+
+A `numeric` without a precision holds `numeric(38, 10)`, so values are rounded to
+ten decimal places. Give the precision and scale to keep more of them.
+
+Fixed-width `character`/`char` columns are not accepted: PostgreSQL pads their
+values to the declared width and ignores trailing blanks when comparing them, which
+a text column does not do. Use `varchar` or `text` instead.
+
+The amount of data held is capped per session and per server, by the
+`CUBESQL_TEMP_TABLE_SESSION_MEM` (10 MiB) and `CUBESQL_TEMP_TABLE_TOTAL_MEM`
+(100 MiB) environment variables.
+
+### `COPY`
+
+Synopsis:
+
+```sql
+COPY table_name [ ( column_name [, ...] ) ]
+FROM STDIN
+[ [ WITH ] ( option [, ...] ) ]
+```
+
+Loads data sent by the client into a [temporary
+table](#create-temporary-table). Only `FROM STDIN` is supported: cubes are a
+read-only data source, so a temporary table is the only place data can go, and
+a file or a program target would read on the Cube host rather than on the
+machine running the client.
+
+Columns not listed in the statement are left `NULL`. Repeating the command
+appends more rows to the table.
+
+Supported options: `FORMAT` (`text` or `csv`), `DELIMITER`, `NULL`, `HEADER`,
+`QUOTE`, `ESCAPE`, `FORCE_NOT_NULL`, `FORCE_NULL`, and `ENCODING` (`UTF8`
+only). They behave as [in PostgreSQL][link-postgres-copy], including their
+defaults. The pre-9.0 syntax (e.g. `CSV HEADER`) is supported as well; the
+`BINARY` format is not.
+
+Example, using the `\copy` command of `psql` to load a CSV file:
+
+```sql
+CREATE TEMPORARY TABLE targets (city text, target numeric(10, 2));
+CREATE TABLE
+
+\copy targets FROM 'targets.csv' WITH (FORMAT csv, HEADER)
+COPY 42
+
+SELECT city, SUM(count), MAX(target)
+FROM orders CROSS JOIN targets
+WHERE orders.city = targets.city
+GROUP BY 1;
+```
+
 ## SQL functions and operators
 
 SQL API currently implements a subset of functions and operators [supported by
@@ -241,6 +360,16 @@ of the PostgreSQL documentation.
 | `SIGN` | Sign of the argument (`-1`, `0`, or `+1`) | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `SQRT` | Square root | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `TRUNC` | Truncates to integer (towards zero) | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>❌ Inner (projections)</nobr> |
+| `WIDTH_BUCKET` | Assigns a value to a bucket in an equal-width histogram | ✅ Yes | ❌ No |
+
+<Note>
+
+`WIDTH_BUCKET` pushdown is only available on data sources whose SQL dialect
+supports it. It is not supported with Apache Pinot, BigQuery, CrateDB, Cube Store,
+Dremio, Druid, DuckDB, Firebolt, Hive, ksqlDB, Microsoft SQL Server, MySQL,
+QuestDB, or SQLite.
+
+</Note>
 
 ### Trigonometric functions
 
@@ -285,7 +414,7 @@ of the PostgreSQL documentation.
 | `POSITION` | Returns first starting index of the specified `substring` within `string`, or zero if it's not present | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `RTRIM` | Removes the longest string containing only characters in `characters` from the end of `string` | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `SUBSTRING` | Extracts the substring of `string` | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
-| `TRIM` | Removes the longest string containing only characters in `characters` from the start, end, or both ends of string | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>❌ Inner (projections)</nobr> |
+| `TRIM` | Removes the longest string containing only characters in `characters` from the start, end, or both ends of string | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `UPPER` | Converts the string to all upper case | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>❌ Inner (projections)</nobr> |
 
 ### Other string functions
@@ -306,7 +435,16 @@ of the PostgreSQL documentation.
 | `REPEAT` | Repeats string the specified number of times | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `REPLACE` | Replaces all occurrences in `string` of substring `from` with substring `to` | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `RIGHT` | Returns last `n` characters in the string, or when `n` is negative, returns all but first `ABS(n)` characters | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `SPLIT_PART` | Splits `string` at occurrences of `delimiter` and returns the `n`-th field (counting from one) | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `STARTS_WITH` | Returns `TRUE` if string starts with prefix | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>❌ Inner (projections)</nobr> |
+
+<Note>
+
+`SPLIT_PART` pushdown is only available on Amazon Redshift, CrateDB, Cube Store,
+Databricks, Dremio, DuckDB, Firebolt, Materialize, Postgres, and Snowflake. With
+other data sources, Cube evaluates it after fetching the data.
+
+</Note>
 
 ### Pattern matching
 
@@ -350,11 +488,31 @@ of the PostgreSQL documentation.
 | Function | Description | [Pushdown][ref-qpd] | <nobr>[Post-processing][ref-qpp]</nobr> |
 | --- | --- | --- | --- |
 | `DATE_ADD` | Add an interval to a timestamp with time zone | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
-| `DATE_TRUNC` | Truncate a timestamp to specified precision | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `DATE_TRUNC` | Truncate a timestamp to specified precision. Only [default granularities][ref-default-granularities] are supported, see below | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `DATEDIFF` | From [Redshift](https://docs.aws.amazon.com/redshift/latest/dg/r_DATEDIFF_function.html). Returns the difference between the date parts of two date or time expressions | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `EXTRACT` | Retrieves subfields such as year or hour from date/time values | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `LOCALTIMESTAMP` | Returns the current date and time **without** time zone | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `NOW` | Returns the current date and time **with** time zone | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+
+<Warning>
+
+`DATE_TRUNC` only accepts the default granularities: `year`, `quarter`, `month`,
+`week`, `day`, `hour`, `minute`, `second`. [Custom
+granularities][ref-granularities] can't be addressed by name via the SQL API,
+even though they are exposed in the [metadata][ref-meta-api] and can be queried
+via the [REST API][ref-rest-api]. (The [GraphQL API][ref-graphql-api] can't
+address them by name either — its schema only exposes fields for the default
+granularities.) Using a custom granularity name results in an error:
+
+```
+Execution error: Unsupported date_trunc granularity: fiscal_quarter
+```
+
+To query a custom granularity via the SQL API, define a [proxy
+dimension][ref-proxy-granularity] that references it. It is exposed as a regular
+time dimension and can be selected directly.
+
+</Warning>
 
 ### Conditional expressions
 
@@ -389,12 +547,15 @@ of the PostgreSQL documentation.
 | `AVG` | Computes the average (arithmetic mean) of all the non-`NULL` input values | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `COUNT` | Computes the number of input rows in which the input value is not `NULL` | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `COUNT(DISTINCT)` | Computes the number of input rows containing unique input values | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `APPROX_DISTINCT` | Computes the approximate number of input rows containing unique input values | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `MAX` | Computes the maximum of the non-`NULL` input values | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `MIN` | Computes the minimum of the non-`NULL` input values | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `SUM` | Computes the sum of the non-`NULL` input values | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
 | `MEASURE` | Works with measures of [any type][ref-sql-api-aggregate-functions] | ✅ Yes | <nobr>❌ Outer</nobr><br/><nobr>✅ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
-| `STRING_AGG` | Concatenates the input values into a string, separated by a delimiter (supports `DISTINCT`) | ✅ Yes | ❌ No |
+| `STRING_AGG` | Concatenates the input values into a string, separated by a delimiter (supports `DISTINCT`) | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>❌ Inner (projections)</nobr> |
 | `PERCENTILE_CONT` | Computes a continuous percentile, used with `WITHIN GROUP (ORDER BY ...)` | ✅ Yes | ❌ No |
+| `APPROX_PERCENTILE_CONT` | Computes an approximate continuous percentile, e.g., `APPROX_PERCENTILE_CONT(expr, 0.5)` | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>❌ Inner (projections)</nobr> |
+| `APPROX_MEDIAN` | Computes an approximate median, same as `APPROX_PERCENTILE_CONT(expr, 0.5)` | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>❌ Inner (projections)</nobr> |
 
 In projections in inner parts of post-processing queries:
 * `AVG`, `COUNT`, `MAX`, `MIN`, and `SUM` can only be used with measures of
@@ -405,8 +566,21 @@ of the relevant cube.
 <Note>
 
 `PERCENTILE_CONT` pushdown is only available on data sources whose SQL dialect
-supports it. It is not supported with BigQuery, ClickHouse, Microsoft SQL Server,
-MySQL, or Presto.
+supports it. It is not supported with Amazon Athena, BigQuery, ClickHouse, Microsoft SQL
+Server, MySQL, Presto, or Trino.
+
+`APPROX_PERCENTILE_CONT` and `APPROX_MEDIAN` pushdown is only available with
+Amazon Athena, Presto, and Trino. With other data sources, use these functions
+in the outer query of a [post-processing][ref-qpp] query.
+
+`APPROX_DISTINCT` pushdown is only available with Amazon Athena, Amazon Redshift,
+Apache Pinot, BigQuery, ClickHouse, CrateDB, Databricks, Dremio, DuckDB, Firebolt,
+Microsoft SQL Server 2019 or later, Oracle, Presto, Snowflake, Trino, and Vertica.
+With other data sources, use `COUNT(DISTINCT)` instead.
+
+`STRING_AGG` pushdown is not supported with Microsoft SQL Server; use it in the
+outer query of a [post-processing][ref-qpp] query. With Hive, ksqlDB, Oracle, and
+Vertica, queries with `STRING_AGG` fail.
 
 </Note>
 
@@ -439,18 +613,38 @@ of the PostgreSQL documentation.
 
 </Info>
 
-Window functions are supported via [query pushdown][ref-qpd] only; they are not
-available in [query post-processing][ref-qpp]. Two kinds are supported:
+Window functions run with [query pushdown][ref-qpd] or in [query
+post-processing][ref-qpp]. In post-processing, a window function reads the
+result of a regular query, so the row limit can cut off rows. Read more about
+this [edge case][ref-row-limit-edge-case].
+
+Two kinds are supported:
 
 - **Aggregate functions used as window functions** — any supported aggregate
   function (such as `SUM`, `AVG`, `COUNT`, `MIN`, or `MAX`) combined with an
   `OVER (...)` clause.
-- **The `LAG` and `LEAD` window functions:**
+- **Built-in window functions:**
 
 | Function | Description | [Pushdown][ref-qpd] | <nobr>[Post-processing][ref-qpp]</nobr> |
 | --- | --- | --- | --- |
-| `LAG` | Returns the value from a row at a given offset before the current row within its partition | ✅ Yes | ❌ No |
-| `LEAD` | Returns the value from a row at a given offset after the current row within its partition | ✅ Yes | ❌ No |
+| `ROW_NUMBER` | Returns the number of the current row within its partition, counting from 1 | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `RANK` | Returns the rank of the current row, with gaps | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `DENSE_RANK` | Returns the rank of the current row, without gaps | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `PERCENT_RANK` | Returns the relative rank of the current row, from 0 to 1 | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `CUME_DIST` | Returns the cumulative distribution of the current row within its partition, from 0 to 1 | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `FIRST_VALUE` | Returns the value from the first row of the window frame | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `LAST_VALUE` | Returns the value from the last row of the window frame | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `NTH_VALUE` | Returns the value from the n-th row of the window frame, counting from 1 | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `LAG` | Returns the value from a row at a given offset before the current row within its partition | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+| `LEAD` | Returns the value from a row at a given offset after the current row within its partition | ✅ Yes | <nobr>✅ Outer</nobr><br/><nobr>❌ Inner (selections)</nobr><br/><nobr>✅ Inner (projections)</nobr> |
+
+<Note>
+
+`NTH_VALUE` pushdown is not supported with Microsoft SQL Server. Pushdown of
+built-in window functions is not supported with MongoDB. `NTILE` is not
+supported.
+
+</Note>
 
 ### Row and array comparisons
 
@@ -475,16 +669,27 @@ of the PostgreSQL documentation.
 
 <Note>
 
-See the [XIRR recipe](/recipes/data-modeling/xirr) for more details.
+See the [XIRR function reference](/reference/core-data-apis/xirr) and the
+[XIRR recipe](/recipes/data-modeling/xirr) for more details.
 
 </Note>
 
 
 [ref-qpd]: /reference/core-data-apis/sql-api/query-format#query-pushdown
 [ref-qpp]: /reference/core-data-apis/sql-api/query-format#query-post-processing
+[ref-row-limit]: /reference/core-data-apis/queries#row-limit
+[ref-row-limit-edge-case]: /reference/core-data-apis/sql-api/query-format#row-limit-edge-case
+[ref-cross-data-source-queries]: /recipes/data-modeling/cross-data-source-queries
 [ref-sql-api]: /reference/core-data-apis/sql-api
 [ref-sql-api-aggregate-functions]: /reference/core-data-apis/sql-api/query-format#aggregate-functions
+[ref-granularities]: /reference/data-modeling/dimensions#granularities
+[ref-default-granularities]: /docs/data-modeling/dimensions#time-dimensions
+[ref-proxy-granularity]: /docs/data-modeling/dimensions#time-dimension-granularity-references
+[ref-meta-api]: /reference/core-data-apis/rest-api/reference#metadata-api
+[ref-rest-api]: /reference/core-data-apis/rest-api
+[ref-graphql-api]: /reference/core-data-apis/graphql-api
 [link-postgres-funcs]: https://www.postgresql.org/docs/current/functions.html
+[link-postgres-copy]: https://www.postgresql.org/docs/current/sql-copy.html
 [link-github-sql-api]: https://github.com/cube-js/cube/issues?q=is%3Aopen+is%3Aissue+label%3Aapi%3Asql
 [link-github-new-sql-api-issue]: https://github.com/cube-js/cube/issues/new?assignees=&labels=&projects=&template=sql_api_query_issue.md&title=
 [link-xirr]: https://support.microsoft.com/en-us/office/xirr-function-de1242ec-6477-445b-b11b-a303ad9adc9d

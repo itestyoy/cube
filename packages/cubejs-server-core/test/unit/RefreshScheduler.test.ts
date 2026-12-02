@@ -1,7 +1,7 @@
 import R from 'ramda';
-import { BaseDriver } from '@cubejs-backend/query-orchestrator';
-import { pausePromise, SchemaFileRepository, createPromiseLock } from '@cubejs-backend/shared';
-import { CubejsServerCore, CompilerApi, RefreshScheduler } from '../../src';
+import { BaseDriver, QueryWithParams } from '@cubejs-backend/query-orchestrator';
+import { pausePromise, SchemaFileRepository, createPromiseLock, testLogger } from '@cubejs-backend/shared';
+import { CubejsServerCore, CompilerApi, OrchestratorApi, RefreshScheduler } from '../../src';
 
 const schemaContent = `
 cube('Foo', {
@@ -232,6 +232,170 @@ cube('Bar', {
   ]),
 };
 
+const repositoryWithRefreshKeys: SchemaFileRepository = {
+  localPath: () => __dirname,
+  dataSchemaFiles: () => Promise.resolve([
+    {
+      fileName: 'main.js', content: `
+cube('Interval', {
+  sql: 'select * from interval_cube',
+
+  refreshKey: {
+    every: '1 hour'
+  },
+
+  measures: {
+    count: {
+      type: 'count'
+    }
+  }
+});
+
+cube('Sql', {
+  sql: 'select * from sql_cube',
+
+  refreshKey: {
+    sql: 'SELECT MAX(updated_at) AS refresh_key FROM sql_cube_refresh'
+  },
+
+  measures: {
+    count: {
+      type: 'count'
+    }
+  }
+});
+`,
+    },
+  ]),
+};
+
+const repositoryWithRefreshKeysAndView: SchemaFileRepository = {
+  localPath: () => __dirname,
+  dataSchemaFiles: async () => [
+    ...(await repositoryWithRefreshKeys.dataSchemaFiles()),
+    {
+      fileName: 'view.js', content: `
+view('SqlView', {
+  cubes: [{
+    join_path: Sql,
+    includes: '*',
+  }],
+});
+`,
+    },
+  ],
+};
+
+const repositoryWithRefreshSql: SchemaFileRepository = {
+  localPath: () => __dirname,
+  dataSchemaFiles: () => Promise.resolve([
+    {
+      fileName: 'main.js', content: `
+cube('Foo', {
+  sql: \`select * from foo_\${SECURITY_CONTEXT.tenantId.unsafeValue()}\`,
+
+  measures: {
+    count: {
+      type: 'count'
+    },
+
+    total: {
+      sql: 'amount',
+      type: 'sum'
+    }
+  },
+
+  dimensions: {
+    time: {
+      sql: 'timestamp',
+      type: 'time'
+    }
+  },
+
+  preAggregations: {
+    partitioned: {
+      type: 'rollup',
+      measureReferences: [count],
+      timeDimensionReference: time,
+      granularity: 'day',
+      partitionGranularity: 'day',
+      refreshKey: {
+        sql: 'SELECT MAX(updated_at) FROM foo_updates'
+      }
+    },
+    incremental: {
+      type: 'rollup',
+      measureReferences: [count],
+      timeDimensionReference: time,
+      granularity: 'hour',
+      partitionGranularity: 'day',
+      refreshKey: {
+        every: '1 hour',
+        incremental: true,
+        updateWindow: '1 day'
+      },
+      buildRangeStart: {
+        sql: 'SELECT min(timestamp) FROM foo_range'
+      },
+      buildRangeEnd: {
+        sql: 'SELECT max(timestamp) FROM foo_range'
+      }
+    },
+    buildRange: {
+      type: 'rollup',
+      measureReferences: [count],
+      timeDimensionReference: time,
+      granularity: 'day',
+      partitionGranularity: 'month',
+      buildRangeStart: {
+        sql: 'SELECT min(timestamp) FROM foo_range'
+      },
+      buildRangeEnd: {
+        sql: 'SELECT max(timestamp) FROM foo_range'
+      }
+    },
+    notPartitioned: {
+      type: 'rollup',
+      measureReferences: [count],
+      timeDimensionReference: time,
+      granularity: 'day',
+      refreshKey: {
+        sql: 'SELECT MAX(updated_at) FROM foo_updates'
+      }
+    },
+    original: {
+      type: 'originalSql',
+      refreshKey: {
+        sql: 'SELECT MAX(updated_at) FROM foo_updates'
+      }
+    },
+    every: {
+      type: 'rollup',
+      measureReferences: [count],
+      timeDimensionReference: time,
+      granularity: 'day',
+      partitionGranularity: 'day',
+      refreshKey: {
+        every: '1 hour'
+      }
+    },
+    namesItsTable: {
+      type: 'rollup',
+      measureReferences: [count, total],
+      timeDimensionReference: time,
+      granularity: 'day',
+      partitionGranularity: 'day',
+      refreshKey: {
+        sql: 'SELECT MAX(updated_at) FROM stb_pre_aggregations.foo_names_its_table'
+      }
+    }
+  }
+});
+`,
+    },
+  ]),
+};
+
 class MockDriver extends BaseDriver {
   public tables: any[] = [];
 
@@ -261,7 +425,7 @@ class MockDriver extends BaseDriver {
   // eslint-disable-next-line @typescript-eslint/no-empty-function
   public async testConnection() {}
 
-  public query(query) {
+  public query(query: string) {
     this.executedQueries.push(query);
 
     // Track query attempts for backoff testing
@@ -270,7 +434,11 @@ class MockDriver extends BaseDriver {
     }
 
     let promise: any = Promise.resolve([query]);
-    promise = promise.then((res) => new Promise(resolve => setTimeout(() => resolve(res), 150)));
+    promise = promise.then((res: unknown) => new Promise(resolve => setTimeout(() => resolve(res), 150)));
+
+    if (query.includes('sql_cube_refresh')) {
+      promise = promise.then(() => [{ refresh_key: 'sql-key' }]);
+    }
 
     // Simulate query failure for backoff testing
     if (this.shouldFailQuery && this.failQueryPattern && query.match(this.failQueryPattern)) {
@@ -296,7 +464,7 @@ class MockDriver extends BaseDriver {
     }
 
     if (this.tablesReady.find(t => query.indexOf(t) !== -1)) {
-      promise = promise.then(res => res.concat({ tableReady: true }));
+      promise = promise.then((res: unknown[]) => res.concat({ tableReady: true }));
     }
 
     promise.cancel = () => {
@@ -305,23 +473,23 @@ class MockDriver extends BaseDriver {
     return promise;
   }
 
-  public async getTablesQuery(schema) {
+  public async getTablesQuery(schema: string) {
     if (this.tablesQueryDelay) {
       await this.delay(this.tablesQueryDelay);
     }
     return this.tables.map(t => ({ table_name: t.replace(`${schema}.`, '') }));
   }
 
-  public delay(timeout) {
+  public delay(timeout: number) {
     return new Promise(resolve => setTimeout(() => resolve(null), timeout));
   }
 
-  public async createSchemaIfNotExists(schema) {
+  public async createSchemaIfNotExists(schema: string): Promise<null> {
     this.schema = schema;
     return null;
   }
 
-  public loadPreAggregationIntoTable(preAggregationTableName, loadSql) {
+  public loadPreAggregationIntoTable(preAggregationTableName: string, loadSql: string) {
     const matchedTableName = preAggregationTableName.match(/^(.*)_([0-9a-z]+)_([0-9a-z]+)_([0-9a-z]+)$/);
     const timezoneMatch = loadSql.match(/AT TIME ZONE '(.*?)'/);
     const timezone = timezoneMatch && timezoneMatch[1];
@@ -338,7 +506,7 @@ class MockDriver extends BaseDriver {
     return resPromise;
   }
 
-  public async dropTable(tableName) {
+  public async dropTable(tableName: string) {
     this.tables = this.tables.filter(t => t !== tableName);
     return this.query(`DROP TABLE ${tableName}`);
   }
@@ -350,16 +518,31 @@ class MockDriver extends BaseDriver {
 
 let testCounter = 1;
 
-const setupScheduler = ({ repository, useOriginalSqlPreAggregations, skipAssertSecurityContext }: {
+let backgroundErrors: unknown[] = [];
+
+const assertSecurityContext = (securityContext: unknown, skipAssertSecurityContext?: true) => {
+  try {
+    expect(typeof securityContext).toEqual('object');
+    if (!skipAssertSecurityContext) {
+      expect(securityContext).toHaveProperty('tenantId');
+    }
+  } catch (e) {
+    backgroundErrors.push(e);
+    throw e;
+  }
+};
+
+const setupScheduler = ({ repository, useOriginalSqlPreAggregations, skipAssertSecurityContext, refreshKeyRenewalThreshold }: {
   repository: SchemaFileRepository,
   useOriginalSqlPreAggregations?: boolean,
-  skipAssertSecurityContext?: true
+  skipAssertSecurityContext?: true,
+  refreshKeyRenewalThreshold?: number
 }) => {
   const mockDriver = new MockDriver();
   const externalDriver = new MockDriver();
 
   class CubejsServerCoreDisabledRefreshTimer extends CubejsServerCore {
-    public startScheduledRefreshTimer() {
+    public startScheduledRefreshTimer(): null {
       // disabling interval
       return null;
     }
@@ -367,20 +550,14 @@ const setupScheduler = ({ repository, useOriginalSqlPreAggregations, skipAssertS
 
   const serverCore = new CubejsServerCoreDisabledRefreshTimer({
     apiSecret: 'foo',
-    logger: (msg, params) => console.log(msg, params),
+    logger: testLogger,
     driverFactory: async ({ securityContext }) => {
-      expect(typeof securityContext).toEqual('object');
-      if (!skipAssertSecurityContext) {
-        expect(securityContext.hasOwnProperty('tenantId')).toEqual(true);
-      }
+      assertSecurityContext(securityContext, skipAssertSecurityContext);
 
       return mockDriver;
     },
     externalDriverFactory: async ({ securityContext }) => {
-      expect(typeof securityContext).toEqual('object');
-      if (!skipAssertSecurityContext) {
-        expect(securityContext.hasOwnProperty('tenantId')).toEqual(true);
-      }
+      assertSecurityContext(securityContext, skipAssertSecurityContext);
 
       return externalDriver;
     },
@@ -390,6 +567,7 @@ const setupScheduler = ({ repository, useOriginalSqlPreAggregations, skipAssertS
         queueOptions: () => ({
           concurrency: 2,
         }),
+        ...(refreshKeyRenewalThreshold !== undefined && { refreshKeyRenewalThreshold }),
       },
       preAggregationsOptions: {
         queueOptions: () => ({
@@ -408,9 +586,7 @@ const setupScheduler = ({ repository, useOriginalSqlPreAggregations, skipAssertS
       compileContext: {
         useOriginalSqlPreAggregations,
       },
-      logger: (msg, params) => {
-        console.log(msg, params);
-      },
+      logger: testLogger,
     }
   );
 
@@ -427,6 +603,16 @@ describe('Refresh Scheduler', () => {
     delete process.env.CUBEJS_DROP_PRE_AGG_WITHOUT_TOUCH;
     delete process.env.CUBEJS_TOUCH_PRE_AGG_TIMEOUT;
     delete process.env.CUBEJS_DB_QUERY_TIMEOUT;
+    delete process.env.CUBEJS_REFRESH_KEY_LOCAL_TIME;
+    backgroundErrors = [];
+  });
+
+  afterEach(() => {
+    const [error] = backgroundErrors;
+    backgroundErrors = [];
+    if (error) {
+      throw error;
+    }
   });
 
   afterAll(async () => {
@@ -492,7 +678,6 @@ describe('Refresh Scheduler', () => {
       const refreshResult = await refreshScheduler.runScheduledRefresh(ctx, {
         concurrency: 2, workerIndices: [0], queryIteratorState, preAggregationsWarmup: true,
       });
-      console.log(mockDriver.createdTables);
       expect(mockDriver.createdTables).toEqual(
         R.take(mockDriver.createdTables.length, result1),
       );
@@ -683,6 +868,7 @@ describe('Refresh Scheduler', () => {
                 external: false,
               },
               cube: 'Foo',
+              dataSource: 'default',
               references: {
                 dimensions: [],
                 measures: ['Foo.count'],
@@ -832,8 +1018,6 @@ describe('Refresh Scheduler', () => {
       result.filter((x, qi) => qi % 2 === 0).concat(result.filter((x, qi) => qi % 2 === 1)),
     );
 
-    console.log('Running refresh on existing queryIteratorSate');
-
     const refreshResult = await refreshScheduler.runScheduledRefresh(
       ctx,
       { concurrency: 2, workerIndices: [1], timezones: ['UTC', 'America/Los_Angeles'], queryIteratorState },
@@ -843,6 +1027,61 @@ describe('Refresh Scheduler', () => {
   });
 
   describe('Manual pre-aggregations rebuild via postBuildJobs', () => {
+    test('A dry run reports statuses and builds nothing', async () => {
+      process.env.CUBEJS_EXTERNAL_DEFAULT = 'false';
+      process.env.CUBEJS_SCHEDULED_REFRESH_DEFAULT = 'true';
+
+      const {
+        refreshScheduler, mockDriver, serverCore
+      } = setupScheduler({ repository: repositoryWithPreAggregations });
+
+      const ctx = { authInfo: { tenantId: 'tenant1' }, securityContext: { tenantId: 'tenant1' }, requestId: 'XXX' };
+      const options = {
+        metadata: undefined as unknown,
+        preAggregations: [{ id: 'Foo.first' }],
+        timezones: ['UTC'],
+        throwErrors: false,
+        preAggregationLoadConcurrency: 1,
+      };
+      const retryContinueWait = async <T>(fn: () => Promise<T>): Promise<T> => {
+        for (;;) {
+          try {
+            return await fn();
+          } catch (err: any) {
+            if (err.error !== 'Continue wait') {
+              throw err;
+            }
+          }
+        }
+      };
+      const waitForQueue = async () => {
+        const orchestrator = await serverCore.getOrchestratorApi(ctx);
+        const lock = createPromiseLock();
+        const interval = setInterval(async () => {
+          if ((await orchestrator.getPreAggregationQueueStates()).length === 0) {
+            lock.resolve();
+          }
+        }, 500);
+        await lock.promise;
+        clearInterval(interval);
+      };
+
+      const before = await retryContinueWait(() => refreshScheduler.getBuildJobsStatus(ctx, options));
+      expect(before.length).toEqual(5);
+      expect(before.map(({ status }) => status)).toEqual(Array(5).fill('missing_partition'));
+      await waitForQueue();
+      expect(mockDriver.createdTables).toEqual([]);
+
+      await retryContinueWait(() => refreshScheduler.postBuildJobs(ctx, options));
+      await waitForQueue();
+      const createdTables = mockDriver.createdTables.length;
+      expect(createdTables).toEqual(5);
+
+      const after = await retryContinueWait(() => refreshScheduler.getBuildJobsStatus(ctx, options));
+      expect(after.map(({ status }) => status)).toEqual(Array(5).fill('done'));
+      expect(mockDriver.createdTables.length).toEqual(createdTables);
+    });
+
     test('All pre-aggregations', async () => {
       process.env.CUBEJS_EXTERNAL_DEFAULT = 'false';
       process.env.CUBEJS_SCHEDULED_REFRESH_DEFAULT = 'true';
@@ -902,6 +1141,14 @@ describe('Refresh Scheduler', () => {
       const buildJobs = await refreshScheduler.getCachedBuildJobs(ctx, jobs);
       const allTokensExist = jobs.every(token => buildJobs.some(job => job.token === token));
       expect(allTokensExist).toBeTruthy();
+
+      // Not only the first entry: every entry of a posted job is its own poll token.
+      // https://github.com/cube-js/cube/issues/11615
+      buildJobs.forEach(({ job }) => {
+        expect(job?.dataSource).toEqual('default');
+        expect(['UTC', 'America/Los_Angeles']).toContain(job?.timezone);
+        expect(job?.context.securityContext).toMatchObject({ tenantId: 'tenant1' });
+      });
     });
 
     test('Only `first` pre-aggregation', async () => {
@@ -915,10 +1162,13 @@ describe('Refresh Scheduler', () => {
       const ctx = { authInfo: { tenantId: 'tenant1' }, securityContext: { tenantId: 'tenant1' }, requestId: 'XXX' };
 
       let finish = false;
+      let jobs: string[] = [];
+      // What the job stores when the context it runs in was extended from it.
+      const jobContext = { securityContext: { tenant: 'posted' } };
 
       while (!finish) {
         try {
-          await refreshScheduler.postBuildJobs(
+          jobs = await refreshScheduler.postBuildJobs(
             ctx,
             {
               metadata: undefined,
@@ -926,7 +1176,8 @@ describe('Refresh Scheduler', () => {
               timezones: ['UTC', 'America/Los_Angeles'],
               forceBuildPreAggregations: false,
               throwErrors: false,
-            }
+            },
+            jobContext,
           );
           finish = true;
         } catch (err: any) {
@@ -954,6 +1205,10 @@ describe('Refresh Scheduler', () => {
       expect(mockDriver.createdTables.filter(o => o.tableName.includes('foo_first') && o.timezone === 'America/Los_Angeles').length).toEqual(5);
       expect(mockDriver.createdTables.filter(o => o.tableName.includes('foo_orphaned')).length).toEqual(0);
       expect(mockDriver.createdTables.filter(o => o.tableName.includes('foo_second')).length).toEqual(0);
+
+      const buildJobs = await refreshScheduler.getCachedBuildJobs(ctx, jobs);
+      expect(buildJobs.length).toBeGreaterThan(0);
+      buildJobs.forEach(({ job }) => expect(job?.context).toEqual(jobContext));
     });
 
     test('Only `first` pre-aggregation with dateRange', async () => {
@@ -1066,10 +1321,11 @@ describe('Refresh Scheduler', () => {
       repository: repositoryWithoutPreAggregations,
     });
 
+    const ctx = { authInfo: { tenantId: 'tenant1' }, securityContext: { tenantId: 'tenant1' }, requestId: 'XXX' };
     const queryIteratorState = {};
 
     for (let i = 0; i < 1000; i++) {
-      const refreshResult = await refreshScheduler.runScheduledRefresh(null, {
+      const refreshResult = await refreshScheduler.runScheduledRefresh(ctx, {
         concurrency: 1,
         workerIndices: [0],
         queryIteratorState,
@@ -1093,7 +1349,7 @@ describe('Refresh Scheduler', () => {
       await refreshScheduler.runScheduledRefresh({
         securityContext: undefined,
         authInfo: null,
-        requestId: 'Empty security context'
+        requestId: 'empty-security-context'
       }, {
         concurrency: 1,
         workerIndices: [0],
@@ -1102,12 +1358,31 @@ describe('Refresh Scheduler', () => {
     await refreshScheduler.runScheduledRefresh({
       securityContext: undefined,
       authInfo: null,
-      requestId: 'Empty security context'
+      requestId: 'empty-security-context'
     }, {
       concurrency: 1,
       workerIndices: [0],
       throwErrors: true
     });
+  });
+
+  test('Invalid requestId in context only warns', async () => {
+    const { serverCore } = setupScheduler({
+      repository: repositoryWithoutPreAggregations,
+      skipAssertSecurityContext: true,
+    });
+    const logger = jest.spyOn(serverCore, 'logger');
+    // Not in UserBackgroundContext, but JS configs pass it and it reaches the scheduler
+    const ctx = { securityContext: {}, requestId: 'tenant 1' };
+
+    await serverCore.runScheduledRefresh(ctx, { concurrency: 1, workerIndices: [0], throwErrors: true });
+
+    expect(logger).toHaveBeenCalledWith('Refresh Scheduler Warning', expect.objectContaining({
+      warning: expect.stringContaining('"tenant 1"'),
+    }));
+    expect(logger).toHaveBeenCalledWith('Refresh Scheduler Run', expect.objectContaining({
+      requestId: 'scheduler-tenant 1',
+    }));
   });
 
   test('rollupJoin scheduledRefresh', async () => {
@@ -1116,6 +1391,7 @@ describe('Refresh Scheduler', () => {
       refreshScheduler
     } = setupScheduler({ repository: repositoryWithRollupJoin, useOriginalSqlPreAggregations: true });
     const ctx = { authInfo: { tenantId: 'tenant1' }, securityContext: { tenantId: 'tenant1' }, requestId: 'XXX' };
+
     for (let i = 0; i < 1000; i++) {
       try {
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -1159,6 +1435,7 @@ describe('Refresh Scheduler', () => {
     // Run refresh until it tries to create foo_first table and fails
     const queryIteratorState = {};
     const maxIterations = 100;
+
     for (let i = 0; i < maxIterations; i++) {
       try {
         await refreshScheduler.runScheduledRefresh(ctx, {
@@ -1205,9 +1482,21 @@ describe('Refresh Scheduler', () => {
     // Initial backoff multiplier is 1 second
     expect(backoffData!.backoffMultiplier).toBeGreaterThanOrEqual(1);
 
-    // Step 1: Immediate retry - should skip due to backoff (10-second window)
+    // The first windows (1s from each build start) have passed, and the earliest entries have expired,
+    // by now; force all foo_first partitions into backoff so the retries below run inside it
+    for (const partition of possiblePartitions) {
+      const tableName = `stb_pre_aggregations.foo_first${partition}`;
+      const data = await preAggsInstance.getPreAggBackoff(tableName);
+      await preAggsInstance.updatePreAggBackoff(tableName, {
+        backoffMultiplier: data?.backoffMultiplier ?? 1,
+        nextTimestamp: new Date(Date.now() + 60 * 1000),
+      });
+    }
+
+    // Step 1: Immediate retry - should skip due to backoff
     const beforeSkipAttempts = mockDriver.queryAttempts;
     const immediateRetryCount = 5;
+
     for (let i = 0; i < immediateRetryCount; i++) {
       try {
         await refreshScheduler.runScheduledRefresh(ctx, {
@@ -1221,15 +1510,188 @@ describe('Refresh Scheduler', () => {
       }
     }
 
-    // Query attempts should not increase significantly (skipped due to backoff)
-    // Allow some margin for other pre-aggregations processed by scheduler
-    expect(mockDriver.queryAttempts).toBeLessThanOrEqual(beforeSkipAttempts + 2);
+    // No new attempts: every partition in backoff is skipped
+    expect(mockDriver.queryAttempts).toBe(beforeSkipAttempts);
+  });
 
-    // Step 2: Verify backoff persists - pre-aggregation is still in backoff after 500ms
-    await mockDriver.delay(500);
-    const backoffDataStillActive = await preAggsInstance.getPreAggBackoff(targetTableName!);
-    expect(backoffDataStillActive).not.toBeNull();
-    // backoffDataStillActive exists, which means backoff is still in place
-    // (nextTimestamp may be close to current time due to test execution delays)
+  describe('Local refresh key', () => {
+    const ctx = { authInfo: { tenantId: 'tenant1' }, securityContext: { tenantId: 'tenant1' }, requestId: 'local-refresh-key' };
+
+    const runRefresh = async (refreshKeyRenewalThreshold?: number) => {
+      const { refreshScheduler, mockDriver, serverCore, compilerApi } = setupScheduler({
+        repository: repositoryWithRefreshKeys,
+        refreshKeyRenewalThreshold,
+      });
+
+      const orchestrator = await serverCore.getOrchestratorApi(ctx);
+      const queryCache = orchestrator.getQueryOrchestrator().getQueryCache();
+      const intervalQuery = await compilerApi.getSql({ measures: ['Interval.count'], timezone: 'UTC' });
+      const intervalKeys = new Set<string>(intervalQuery.cacheKeyQueries.map((q: QueryWithParams) => queryCache.refreshKeyCacheKey(q, intervalQuery.dataSource)));
+      const set = jest.spyOn(queryCache.getCacheDriver(), 'set');
+      let localEntries;
+
+      try {
+        await refreshScheduler.runScheduledRefresh(ctx, {
+          concurrency: 1,
+          workerIndices: [0],
+          throwErrors: true,
+          timezones: ['UTC'],
+        });
+        localEntries = set.mock.calls.filter(([key]) => intervalKeys.has(key));
+      } finally {
+        set.mockRestore();
+      }
+
+      return {
+        localEntries,
+        intervalKeyQueries: mockDriver.executedQueries.filter(q => intervalQuery.cacheKeyQueries.some(([sql]: QueryWithParams) => sql === q)),
+        sqlKeyQueries: mockDriver.executedQueries.filter(q => q.match(/sql_cube_refresh/)),
+      };
+    };
+
+    test('warms both kinds of refresh key with the flag off', async () => {
+      const { intervalKeyQueries, sqlKeyQueries } = await runRefresh();
+
+      expect(intervalKeyQueries.length).toBeGreaterThan(0);
+      expect(sqlKeyQueries.length).toBeGreaterThan(0);
+    });
+
+    test.each([undefined, 0])('skips uncached local interval keys (threshold=%s)', async threshold => {
+      process.env.CUBEJS_REFRESH_KEY_LOCAL_TIME = 'true';
+
+      const { intervalKeyQueries, sqlKeyQueries, localEntries } = await runRefresh(threshold);
+
+      expect(localEntries).toEqual([]);
+      expect(intervalKeyQueries).toEqual([]);
+      expect(sqlKeyQueries.length).toBeGreaterThan(0);
+    });
+
+    // A query on a view runs its cubes' refresh keys, which the cubes warm themselves
+    test('warms refresh keys from cubes only, not views', async () => {
+      const { refreshScheduler, mockDriver, compilerApi } = setupScheduler({ repository: repositoryWithRefreshKeysAndView });
+      const getSql = jest.spyOn(compilerApi, 'getSql');
+
+      await refreshScheduler.runScheduledRefresh(ctx, {
+        concurrency: 1,
+        workerIndices: [0],
+        throwErrors: true,
+        timezones: ['UTC'],
+      });
+
+      const plannedMembers = getSql.mock.calls
+        .flatMap(([query]) => [...(query.measures || []), ...(query.dimensions || [])])
+        .filter((member): member is string => typeof member === 'string');
+      expect(plannedMembers).toEqual(expect.arrayContaining(['Interval.count', 'Sql.count']));
+      expect(plannedMembers.filter(member => member.startsWith('SqlView.'))).toEqual([]);
+      expect(mockDriver.executedQueries.filter(q => q.match(/sql_cube_refresh/)).length).toBeGreaterThan(0);
+    });
+
+    test('warms local refresh key entries without SQL when refreshKeyRenewalThreshold is set', async () => {
+      process.env.CUBEJS_REFRESH_KEY_LOCAL_TIME = 'true';
+
+      const { intervalKeyQueries, sqlKeyQueries, localEntries } = await runRefresh(120);
+
+      expect(localEntries.length).toBeGreaterThan(0);
+      expect(intervalKeyQueries).toEqual([]);
+      expect(sqlKeyQueries.length).toBeGreaterThan(0);
+    });
+  });
+  describe('Pre-aggregations list', () => {
+    const ctx = { authInfo: { tenantId: 'tenant1' }, securityContext: { tenantId: 'tenant1' }, requestId: 'pre-aggregations-list' };
+
+    const retryContinueWait = async <T>(fn: () => Promise<T>): Promise<T> => {
+      for (let i = 0; i < 100; i++) {
+        try {
+          return await fn();
+        } catch (e) {
+          if ((<{ error: string }>e).error !== 'Continue wait') {
+            throw e;
+          }
+        }
+      }
+      throw new Error('Continue wait did not resolve');
+    };
+
+    const listQuery = async (compilerApi: CompilerApi, cacheOnly: boolean) => ({
+      timezones: ['UTC', 'America/Los_Angeles'],
+      preAggregations: (await compilerApi.preAggregations()).map(p => ({ id: p.id, cacheOnly })),
+    });
+
+    const json = (value: unknown) => JSON.parse(JSON.stringify(value));
+
+    test.each([false, true])('returns the refresh SQL of preAggregationPartitions without expanding partitions (cacheOnly=%s)', async cacheOnly => {
+      process.env.CUBEJS_EXTERNAL_DEFAULT = 'false';
+      const { refreshScheduler, compilerApi } = setupScheduler({ repository: repositoryWithRefreshSql });
+      const query = await listQuery(compilerApi, cacheOnly);
+
+      // Builds the range cache first, so the cache-only run below reads SQL rather than 'Waiting for cache'
+      await retryContinueWait(() => refreshScheduler.preAggregationPartitions(ctx, { ...query, preAggregations: query.preAggregations.map(p => ({ ...p, cacheOnly: false })) }));
+      const expected = (await retryContinueWait(() => refreshScheduler.preAggregationPartitions(ctx, query)))
+        .map(({ preAggregation }) => preAggregation);
+
+      const expand = jest.spyOn(OrchestratorApi.prototype, 'expandPartitionsInPreAggregations');
+      let actual;
+
+      try {
+        actual = await retryContinueWait(() => refreshScheduler.preAggregationsWithRefreshSql(ctx, query));
+        // Only a refresh key that names the pre-aggregation's own table differs per partition.
+        expect(expand.mock.calls.map(([{ preAggregations }]) => preAggregations[preAggregations.length - 1].preAggregationId))
+          .toEqual(['Foo.namesItsTable']);
+      } finally {
+        expand.mockRestore();
+      }
+
+      expect(json(actual)).toEqual(json(expected));
+
+      const byId = Object.fromEntries(json(actual).map((p: any) => [p.id, p.preAggregation]));
+      expect(byId['Foo.partitioned'].refreshKey.sql).toEqual(expect.any(String));
+      expect(byId['Foo.incremental'].refreshRangeStart.sql).toEqual(expect.any(String));
+      expect(byId['Foo.notPartitioned'].refreshKey.sql).toEqual(expect.any(String));
+      expect(byId['Foo.original'].refreshKey.sql).toEqual(expect.any(String));
+      expect(byId['Foo.buildRange'].refreshRangeStart.sql).toEqual(expect.any(String));
+      expect(byId['Foo.buildRange'].refreshRangeEnd.sql).toEqual(expect.any(String));
+      expect(byId['Foo.namesItsTable'].refreshKey.sql).toMatch(/foo_names_its_table\d{8}/);
+    });
+
+    test('leaves out the refresh SQL of partitioned pre-aggregations until their build range is cached', async () => {
+      process.env.CUBEJS_EXTERNAL_DEFAULT = 'false';
+      const { refreshScheduler, compilerApi, mockDriver } = setupScheduler({ repository: repositoryWithRefreshSql });
+      const query = await listQuery(compilerApi, true);
+
+      const actual = await refreshScheduler.preAggregationsWithRefreshSql(ctx, query);
+      const expected = (await refreshScheduler.preAggregationPartitions(ctx, query)).map(({ preAggregation }) => preAggregation);
+
+      expect(json(actual)).toEqual(json(expected));
+      expect(mockDriver.executedQueries).toEqual([]);
+      const byId = Object.fromEntries(json(actual).map((p: any) => [p.id, p.preAggregation]));
+      expect(byId['Foo.partitioned'].refreshKey).toEqual({});
+      expect(byId['Foo.notPartitioned'].refreshKey.sql).toEqual(expect.any(String));
+    });
+
+    test('does not compile pre-aggregations without refresh SQL', async () => {
+      process.env.CUBEJS_EXTERNAL_DEFAULT = 'false';
+      const { refreshScheduler, compilerApi } = setupScheduler({ repository: repositoryWithPreAggregations });
+      const query = await listQuery(compilerApi, true);
+      const getSql = jest.spyOn(compilerApi, 'getSql');
+
+      const actual = await refreshScheduler.preAggregationsWithRefreshSql(ctx, query);
+
+      expect(getSql).not.toHaveBeenCalled();
+      expect(json(actual)).toEqual(json(await compilerApi.preAggregations()));
+    });
+
+    test('returns metaOnly pre-aggregations as they are', async () => {
+      const { refreshScheduler, compilerApi } = setupScheduler({ repository: repositoryWithRefreshSql });
+      const query = await listQuery(compilerApi, true);
+      const getSql = jest.spyOn(compilerApi, 'getSql');
+
+      const actual = await refreshScheduler.preAggregationsWithRefreshSql(ctx, {
+        ...query,
+        preAggregations: query.preAggregations.map(p => ({ ...p, metaOnly: true })),
+      });
+
+      expect(getSql).not.toHaveBeenCalled();
+      expect(actual).toEqual(await compilerApi.preAggregations());
+    });
   });
 });

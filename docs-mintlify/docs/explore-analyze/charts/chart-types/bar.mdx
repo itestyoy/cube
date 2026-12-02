@@ -5,6 +5,16 @@ description: Compare values across categories with grouped, stacked, percentage,
 
 Bar charts compare values across discrete categories. Use them when the magnitude of individual values matters and direct comparison between categories is the goal.
 
+<iframe
+  width="100%"
+  height="400"
+  src="https://www.youtube-nocookie.com/embed/-sm-GhWx2i8"
+  title="Bar charts in Cube"
+  frameBorder="0"
+  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+  allowFullScreen
+/>
+
 ## Variants
 
 ### Basic
@@ -12,7 +22,10 @@ Bar charts compare values across discrete categories. Use them when the magnitud
 One dimension on the X axis, one measure on the Y axis. Each category gets a single bar.
 
 <Frame>
-  <img src="https://ucarecdn.com/4181db03-8959-4753-a09d-12aa182d5309/" />
+  <img
+    src="https://static.cube.dev/docs/explore-analyze/charts/chart-types/bar/basic-bar-v2.png"
+    alt="Bar chart of order count by month, beside the Fields tab with Count as the measure and Created at (Month) as the dimension"
+  />
 </Frame>
 
 ### Grouped
@@ -45,6 +58,22 @@ Assign one series to the right Y axis and set its mark type to **Line** in [seri
 
 {/* Screenshot: composite bar+line chart with dual Y axes — order count (bars, left axis) and average order value (line, right axis). Place directly below this heading, full-width. (hidden — replace this comment with <Frame><img src="..." /></Frame> when image is ready) */}
 
+### Top N with Other
+
+A bar chart can show the biggest categories and group the rest into one bar. Cube builds it from a [Top N field](/docs/explore-analyze/workbooks/calculated-fields#top-n-fields):
+
+1. Add a measure, such as `Count`, and a string dimension with many values to the query.
+2. Open the dimension's menu and choose **Top N…**. Set the number of values to show, for example 5, and choose **Create**.
+3. On the **Chart** tab, choose **Bar**.
+
+The chart has a bar for each of the top members and one `Other` bar for the rest. For a measure like `Count`, the bars add up to the same total as the original dimension. Cube computes `Other` in SQL, so its value is also correct for measures that can't be summed, such as percentages.
+
+The bars follow the order of the results, and `Other` comes last. **Sort** under **Dimension** on the **Fields** tab reads **None**. Pick another **Sort** to change the order. With **Ascending**, **Descending** or a Y-axis sort, `Other` is sorted like any other bar.
+
+To split the bars of another dimension by the top members, add that dimension to the query, such as `Status`. Then set the Top N field as the measure's **Break down by** field on the **Fields** tab. The legend has one entry for each top member and one for `Other`. To pick the top members separately for each bar, choose **Edit Top N…** in the field's menu and set **Ranked within** to that dimension.
+
+{/* Screenshot: bar chart of Count by Users City, top 5 — five bars and an Other bar. Place directly below this heading, full-width. (hidden — replace this comment with <Frame><img src="..." /></Frame> when image is ready) */}
+
 ## Stacking
 
 Stacking behavior is set in the **Color & stacking** section of the Style tab:
@@ -63,16 +92,16 @@ Stacking can also be set independently per Y-axis series — enabling grouped cl
 
 ## Data labels
 
-Bar charts support totals labels on stacked charts — showing the aggregate value above each full stack. Enable **Data Labels** in the Fields tab, then configure:
+Bar charts support totals labels on stacked charts — showing the aggregate value above each full stack. Enable **Data labels** in the Style tab, then configure:
 
-- **Format** — number format applied to the label value
+- **Format** — **Auto** by default, which uses the measure's format from the data model; pick **Number**, **Percentage** or **Currency** to override it. See [Data labels](/docs/explore-analyze/charts/configuration/data-labels)
 - **Font size** — size of the label text
 - **Position** — Outside end, Inside end, Inside center, or Inside base
 
-{/* Screenshot: stacked bar with total labels above each stack, Fields tab open showing Data Labels toggle enabled and Position set to "Outside end". Place directly below this heading, full-width. (hidden — replace this comment with <Frame><img src="..." /></Frame> when image is ready) */}
+{/* Screenshot: stacked bar with total labels above each stack, Style tab open showing Data labels toggle enabled and Position set to "Outside end". Place directly below this heading, full-width. (hidden — replace this comment with <Frame><img src="..." /></Frame> when image is ready) */}
 
 ## Axis behavior
 
-Bar charts use an ordinal X axis — each bar is labeled independently, the axis is not time-aware, and categories not present in the result set are not plotted. With time fields, bars are ordered ascending automatically. For other data types, order follows the results table sort.
+Bar charts use an ordinal X axis — each bar is labeled independently, the axis is not time-aware, and categories not present in the result set are not plotted. With time fields, bars are ordered ascending automatically. Other dimensions are sorted in ascending order by default, while bins, value groups and Top N fields keep the results order. Pick another **Sort** for the dimension on the Fields tab to change the order, such as **None** to keep the results table order.
 
 Tooltips on stacked bars are scoped to the segment under the cursor, not the full stack total.

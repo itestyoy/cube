@@ -19,14 +19,14 @@ use crate::cluster::worker_services::{
     WorkerProcessing,
 };
 
-use crate::ack_error;
+use crate::app_metrics;
 use crate::cluster::message::NetworkMessage;
 use crate::cluster::rate_limiter::{ProcessRateLimiter, TaskType, TraceIndex};
 use crate::cluster::transport::{ClusterTransport, MetaStoreTransport, WorkerConnection};
 use crate::config::injection::{DIService, Injector};
 use crate::config::is_router;
 #[allow(unused_imports)]
-use crate::config::{Config, ConfigObj, RepartitionStrategy};
+use crate::config::{Config, ConfigObj, RepartitionStrategy, TopKAggregateStrategy};
 use crate::metastore::chunks::chunk_file_name;
 use crate::metastore::job::{Job, JobRunnerPool, JobStatus, JobType};
 use crate::metastore::{
@@ -41,8 +41,12 @@ use crate::queryplanner::query_executor::{QueryExecutor, SerializedRecordBatchSt
 use crate::queryplanner::serialized_plan::SerializedPlan;
 use crate::remotefs::RemoteFs;
 use crate::store::ChunkDataStore;
-use crate::telemetry::tracing::{TraceIdAndSpanId, TracingHelper};
+use crate::telemetry::tracing::{
+    record_result, record_trace_obj, trace_obj_request_id, ProcessMemoryWindow, TraceIdAndSpanId,
+    TracingHelper,
+};
 use crate::trace::{MainTrace, OpKind, SubprocessTrace, WorkerTrace};
+use crate::util::memory::MemoryHandler;
 use crate::CubeError;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -231,12 +235,36 @@ pub struct ClusterImpl {
 
 crate::di_service!(ClusterImpl, [Cluster]);
 
+/// Planning decisions the sending node takes from its own configuration and that the receiving node
+/// must reproduce. Each of these shapes both the worker subtree and the node that combines it, so a
+/// receiver planning its half from a different value returns wrong rows instead of failing. They
+/// travel with the query so that the sender's configuration decides for the whole plan.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanningFlags {
+    pub group_by_limit_factor: usize,
+    pub topk_strategy: TopKAggregateStrategy,
+}
+
+impl PlanningFlags {
+    pub fn from_config(config: &dyn ConfigObj) -> PlanningFlags {
+        PlanningFlags {
+            group_by_limit_factor: config.group_by_limit_factor(),
+            topk_strategy: config.topk_aggregate_strategy(),
+        }
+    }
+}
+
 /// Parameters that the worker node uses to plan queries.  Generally, it needs to construct the same
 /// query plans as the router node (or if there are multiple levels of cluster send, the node from
 /// which it received the query).  We include the necessary information here.
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerPlanningParams {
     pub worker_partition_count: usize,
+    /// Absent from a sender that predates the flags. Such a sender planned its half from its own
+    /// configuration, so the receiver falls back to its own -- the same value, as long as the two
+    /// binaries still agree on the defaults.
+    #[serde(default)]
+    pub flags: Option<PlanningFlags>,
 }
 
 impl WorkerPlanningParams {
@@ -244,6 +272,7 @@ impl WorkerPlanningParams {
     pub fn no_worker() -> WorkerPlanningParams {
         WorkerPlanningParams {
             worker_partition_count: 1,
+            flags: None,
         }
     }
 }
@@ -354,6 +383,9 @@ impl WorkerProcessing for WorkerProcessor {
                 let memory_pool =
                     detailed.then(crate::queryplanner::query_executor::TrackingMemoryPool::new);
                 let memory_pool_for_exec = memory_pool.clone();
+                let trace_obj = plan_node.trace_obj();
+                let memory_handler: Arc<dyn MemoryHandler> =
+                    config.injector().get_service_typed().await;
                 let future = async move {
                     let time = SystemTime::now();
                     debug!("Running select in worker started");
@@ -422,14 +454,18 @@ impl WorkerProcessing for WorkerProcessor {
                     );
 
                     let context = OtelContext::new().with_remote_span_context(span_context);
-                    let span = tracing::info_span!("Process on select worker");
+                    let span = crate::work_span!("Process on select worker");
+                    record_trace_obj(&span, trace_obj.as_deref());
 
-                    span.set_parent(context);
+                    // Fails only when no OpenTelemetry layer is installed or the span is filtered
+                    // out, and either way the span just stays untraced.
+                    let _ = span.set_parent(context);
                     span
                 });
 
+                let run_span = span.clone();
                 let run = async move {
-                    if let Some(span) = span {
+                    if let Some(span) = run_span {
                         future.instrument(span).await
                     } else {
                         future.await
@@ -438,8 +474,17 @@ impl WorkerProcessing for WorkerProcessor {
 
                 let ctx = detailed.then(crate::trace::TraceCtx::new);
                 let started = std::time::Instant::now();
-                let (schema, records, data_loaded_size) =
-                    crate::trace::scoped(ctx.clone(), run).await?;
+                // A select subprocess runs one select at a time, so the process heap is its own.
+                let memory_window = ProcessMemoryWindow::start(memory_handler);
+                let result = crate::trace::scoped(ctx.clone(), run).await;
+                if let Some(span) = &span {
+                    record_result(span, &result);
+                    memory_window.usage().record(span);
+                    if let Ok((_, _, data_loaded_size)) = &result {
+                        span.record("cubestore.data_loaded_bytes", *data_loaded_size as u64);
+                    }
+                }
+                let (schema, records, data_loaded_size) = result?;
                 let total_us = started.elapsed().as_micros() as u64;
                 let subtrace = ctx.map(|c| SubprocessTrace {
                     total_us,
@@ -460,6 +505,13 @@ impl WorkerProcessing for WorkerProcessor {
 
     fn process_type() -> String {
         "sel-worker".to_string()
+    }
+
+    fn request_label(request: &WorkerMessage) -> Option<String> {
+        match request {
+            WorkerMessage::Select(plan, ..) => trace_obj_request_id(plan.trace_obj().as_deref())
+                .map(|id| format!("request {}", id)),
+        }
     }
 }
 
@@ -562,7 +614,7 @@ impl Cluster for ClusterImpl {
         }
     }
 
-    #[instrument(level = "trace", skip(self, plan_node))]
+    #[instrument(level = "trace", skip_all, fields(node_name = node_name))]
     async fn run_select(
         &self,
         node_name: &str,
@@ -799,7 +851,7 @@ impl Cluster for ClusterImpl {
         Ok(())
     }
 
-    #[instrument(level = "trace", skip(self, m))]
+    #[instrument(level = "trace", skip_all)]
     async fn process_message_on_worker(&self, m: NetworkMessage) -> NetworkMessage {
         match m {
             NetworkMessage::RouterSelect(plan) => {
@@ -1389,6 +1441,11 @@ impl ClusterImpl {
         Ok(())
     }
 
+    /// Cancelled when the processing loops are stopped.
+    pub fn stop_token(&self) -> CancellationToken {
+        self.stop_token.clone()
+    }
+
     pub async fn stop_processing_loops(&self) -> Result<(), CubeError> {
         self.stop_token.cancel();
 
@@ -1604,7 +1661,7 @@ impl ClusterImpl {
             }
         }
     }
-    #[instrument(level = "trace", skip(self, plan_node))]
+    #[instrument(level = "trace", skip_all)]
     async fn run_local_select_worker_impl(
         &self,
         plan_node: SerializedPlan,
@@ -1914,7 +1971,7 @@ impl ClusterImpl {
         Ok(())
     }
 
-    #[instrument(level = "trace", skip(self, m))]
+    #[instrument(level = "trace", skip_all, fields(node_name = node_name))]
     async fn send_or_process_locally(
         &self,
         node_name: &str,
@@ -1937,7 +1994,7 @@ impl ClusterImpl {
         }
     }
 
-    #[instrument(level = "trace", skip(self, m))]
+    #[instrument(level = "trace", skip_all, fields(node_name = node_name))]
     async fn call_streaming(
         self: &Arc<Self>,
         node_name: &str,
@@ -2118,13 +2175,11 @@ impl ClusterImpl {
                     log::debug!("Startup warmup cancelled");
                     return;
                 }
-                // TODO: propagate 'not found' and log in debug mode. Compaction might remove files,
-                //       so they are not errors most of the time.
-                ack_error!(
-                    self.remote_fs
-                        .download_file(file, p.get_row().file_size())
-                        .await
-                );
+                let result = self
+                    .remote_fs
+                    .download_file(file.clone(), p.get_row().file_size())
+                    .await;
+                self.report_warmup_download(result, &file);
             }
             for c in chunks {
                 if self.stop_token.is_cancelled() {
@@ -2134,20 +2189,32 @@ impl ClusterImpl {
                 if c.get_row().in_memory() {
                     continue;
                 }
+                let file = chunk_file_name(c.get_id(), c.get_row().suffix());
                 let result = self
                     .remote_fs
-                    .download_file(
-                        chunk_file_name(c.get_id(), c.get_row().suffix()),
-                        c.get_row().file_size(),
-                    )
+                    .download_file(file.clone(), c.get_row().file_size())
                     .await;
-                // TODO: propagate 'not found' and log in debug mode. Compaction might remove files,
-                //       so they are not errors most of the time.
-                ack_error!(result);
+                self.report_warmup_download(result, &file);
             }
         }
         log::debug!("Startup warmup finished");
         return;
+    }
+
+    /// A file that is gone by the time the pass reaches it is the normal case: the walk takes as
+    /// long as it takes and compaction removes what it replaces meanwhile, so its absence says how
+    /// far behind the snapshot the pass ran rather than that anything is wrong. A file that is
+    /// really missing is reported by the query that needs it, which is also the one that can tell,
+    /// since by then the metastore either still names the file or does not.
+    fn report_warmup_download(&self, result: Result<String, CubeError>, remote_path: &str) {
+        match result {
+            Ok(_) => {}
+            Err(e) if e.is_file_not_found() => {
+                app_metrics::WARMUP_MISSING.increment();
+                log::debug!("Skipping warmup of {}: {}", remote_path, e.message);
+            }
+            Err(e) => log::error!("Warmup of {} failed: {:?}", remote_path, e),
+        }
     }
 }
 
@@ -2315,6 +2382,106 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use std::fs;
+
+    /// The wire shape a node that predates the planning flags writes.
+    #[derive(Serialize, Deserialize)]
+    struct WorkerPlanningParamsWithoutFlags {
+        worker_partition_count: usize,
+    }
+
+    fn to_flexbuffers<T: Serialize>(value: &T) -> Vec<u8> {
+        let mut ser = flexbuffers::FlexbufferSerializer::new();
+        value.serialize(&mut ser).unwrap();
+        ser.take_buffer()
+    }
+
+    fn from_flexbuffers<'de, T: Deserialize<'de>>(buffer: &'de [u8]) -> T {
+        T::deserialize(flexbuffers::Reader::get_root(buffer).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn planning_flags_absent_from_a_sender_that_omits_them() {
+        // A message from a node that predates the flags must still be read, and must leave the
+        // flags absent so that the receiver falls back to its own configuration -- which is what
+        // that sender planned its half from.
+        let buffer = to_flexbuffers(&WorkerPlanningParamsWithoutFlags {
+            worker_partition_count: 3,
+        });
+        let params: WorkerPlanningParams = from_flexbuffers(&buffer);
+        assert_eq!(params.worker_partition_count, 3);
+        assert!(params.flags.is_none());
+    }
+
+    #[test]
+    fn planning_flags_are_ignored_by_a_receiver_that_does_not_know_them() {
+        // The reverse direction: a peer that predates the flags must still read the rest of the
+        // message rather than fail on the field it does not know.
+        let buffer = to_flexbuffers(&WorkerPlanningParams {
+            worker_partition_count: 3,
+            flags: Some(PlanningFlags {
+                group_by_limit_factor: 2,
+                topk_strategy: TopKAggregateStrategy::FullMerge,
+            }),
+        });
+        let params: WorkerPlanningParamsWithoutFlags = from_flexbuffers(&buffer);
+        assert_eq!(params.worker_partition_count, 3);
+    }
+
+    #[test]
+    fn planning_flags_round_trip() {
+        let flags = PlanningFlags {
+            group_by_limit_factor: 5,
+            topk_strategy: TopKAggregateStrategy::VectorizedStreaming,
+        };
+        let params: WorkerPlanningParams =
+            from_flexbuffers(&to_flexbuffers(&WorkerPlanningParams {
+                worker_partition_count: 7,
+                flags: Some(flags),
+            }));
+        assert_eq!(params.worker_partition_count, 7);
+        assert_eq!(params.flags, Some(flags));
+    }
+
+    #[test]
+    fn planning_flags_strategy_wire_names() {
+        // The names are the cross-node contract, so a renamed variant must not change them.
+        #[derive(Serialize)]
+        struct FlagsWithStrategyAsString {
+            group_by_limit_factor: usize,
+            topk_strategy: &'static str,
+        }
+
+        for (name, strategy) in [
+            ("streaming", TopKAggregateStrategy::Streaming),
+            (
+                "vectorized_streaming",
+                TopKAggregateStrategy::VectorizedStreaming,
+            ),
+            ("full_merge", TopKAggregateStrategy::FullMerge),
+        ] {
+            let buffer = to_flexbuffers(&FlagsWithStrategyAsString {
+                group_by_limit_factor: 1,
+                topk_strategy: name,
+            });
+            let flags: PlanningFlags = from_flexbuffers(&buffer);
+            assert_eq!(flags.topk_strategy, strategy, "wire name {}", name);
+        }
+    }
+
+    /// The values a receiver falls back to when the sender sends no flags.
+    #[test]
+    fn planning_flags_from_config() {
+        let config = Config::test("planning_flags_from_config")
+            .update_config(|mut c| {
+                c.group_by_limit_factor = 4;
+                c.topk_aggregate_strategy = TopKAggregateStrategy::FullMerge;
+                c
+            })
+            .config_obj();
+        let flags = PlanningFlags::from_config(config.as_ref());
+        assert_eq!(flags.group_by_limit_factor, 4);
+        assert_eq!(flags.topk_strategy, TopKAggregateStrategy::FullMerge);
+    }
 
     fn config_with_workers(name: &str, workers: Vec<String>) -> Arc<dyn ConfigObj> {
         Config::test(name)

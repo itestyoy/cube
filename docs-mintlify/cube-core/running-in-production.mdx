@@ -3,12 +3,16 @@ title: Running in production
 description: "Cube makes use of two different kinds of cache:"
 ---
 
+import DevModeWarningShort from '/snippets/dev-mode-warning-short.mdx';
+
 - In-memory storage of query results
 - Pre-aggregations
 
 Cube Store is enabled by default when running Cube in development mode. In
 production, Cube Store **must** run as a separate process. The easiest way to do
 this is to use the official Docker images for Cube and Cube Store.
+
+<DevModeWarningShort />
 
 <Info>
 
@@ -74,7 +78,7 @@ services:
 <div style={{ textAlign: "center" }}>
   <img
     alt="Cube Store cluster with Cube"
-    src="https://ucarecdn.com/28747c64-bc0e-4f2c-a438-e5a112c68436/"
+    src="https://static.cube.dev/docs/shared/28747c64.png"
     style={{ border: "none" }}
     width="100%"
   />
@@ -207,6 +211,30 @@ will lead to undefined behavior of the cluster, including connection errors and
 data loss. If any cluster node is down, it'll lead to a complete cluster outage.
 If Cube Store replication and high availability are required, please consider
 using Cube Cloud.
+
+### High availability with redundant clusters
+
+You can still make a Cube Core deployment highly available by running two or
+more fully independent Cube clusters and balancing traffic between them:
+
+- Each cluster has its own Cube Store router and workers, its own Refresh
+  Worker, and its own API instances. Run several API instance pods per cluster.
+- Give each Cube Store cluster its own persistent storage location, e.g., a
+  different `CUBESTORE_REMOTE_DIR` or bucket path. Clusters must never share
+  metadata or pre-aggregation files.
+- Put a load balancer in front of the API instances of all clusters and use the
+  [`/readyz`][ref-api-readyz] endpoint as its health check, so traffic is routed
+  away from a cluster whose Cube Store router is unreachable. `/readyz` also
+  tests the connection to the data source unless the API instances run in
+  rollup-only mode, so a data source outage marks every cluster unhealthy.
+  Set [`CUBEJS_ROLLUP_ONLY`][ref-rollup-only] to `true` on the API instances
+  (they then serve only queries that match pre-aggregations), or configure the
+  load balancer to fail open when all backends are unhealthy.
+
+Each Refresh Worker builds pre-aggregations for its own cluster, so your data
+source receives refresh queries from every cluster. Clusters refresh on their
+own schedules, so results may differ slightly between them until all of them
+have refreshed.
 
 ## Storage
 
@@ -350,6 +378,53 @@ Cube Store does not have any in-built authentication mechanisms. For this reason
 we recommend running your Cube Store cluster with a network configuration that
 only allows access from the Cube deployment.
 
+### Running as a non-root user
+
+The Cube Store Docker image runs `cubestored` as the `cubestore` user (UID and
+GID `10001`).
+
+Older images ran as `root`, so existing volumes are owned by `root`. To keep
+upgrades working, a container started as `root` changes the owner of the
+directories set by `CUBESTORE_DATA_DIR`, `CUBESTORE_REMOTE_DIR`, and
+`CUBESTORE_DUMP_DIR` to `cubestore` on every start, and then drops privileges.
+
+<Warning>
+
+For a host bind mount, such as `.cubestore:/cube/data`, the owner changes on the
+host as well. You will need `sudo` to modify or delete that directory from the
+host afterwards.
+
+</Warning>
+
+If the owner can't be changed, e.g., on NFS with root squashing, on a read-only
+mount, or when capabilities are dropped with `--cap-drop ALL`, the container
+exits with an error. In that case, make the directories writable by UID `10001`
+yourself and start the container as that user:
+
+```bash
+docker run --user 10001:10001 -p 3030:3030 cubejs/cubestore
+```
+
+In Kubernetes, set it in the pod's security context. `fsGroup` makes mounted
+volumes writable by the `cubestore` group:
+
+```yaml
+securityContext:
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+```
+
+The image also works under an arbitrary UID with GID `0`, as assigned by
+OpenShift.
+
+<Info>
+
+Changing the owner on start is a transitional step. A future release will always
+start as `cubestore` and leave volume ownership to you.
+
+</Info>
+
 ### Data-at-rest encryption
 
 [Persistent storage](#persistent-storage) is secured using the standard AWS S3,
@@ -364,12 +439,12 @@ Store operations.
 <Note>
 
 Available on the [Enterprise plan](https://cube.dev/pricing).
-Also requires the M [Cube Store Worker tier](/admin/account-billing/pricing#cube-store-worker-tiers).
+Also requires the Performance M or higher [Cube Store Worker tier](/admin/account-billing/pricing#cube-store-worker-tiers).
 
 </Note>
 
 You can provide, rotate, or drop your own [customer-managed keys][ref-cmk] (CMK)
-for Cube Store via the **Encryption Keys** page in Cube Cloud.
+for Cube Store via the **Encryption keys** page in Cube Cloud.
 
 ## Troubleshooting
 
@@ -425,6 +500,8 @@ It's not supported by Cube or the vendor.
 [link-wsl2]: https://docs.microsoft.com/en-us/windows/wsl/install-win10
 [ref-caching-partitioning]: /docs/pre-aggregations/using-pre-aggregations#partitioning
 [ref-config-env]: /reference/configuration/environment-variables
+[ref-api-readyz]: /reference/core-data-apis/rest-api/reference#readyz
+[ref-rollup-only]: /reference/configuration/environment-variables#cubejs_rollup_only
 [link-parquet-encryption]: https://parquet.apache.org/docs/file-format/data-pages/encryption/
 [link-aes]: https://en.wikipedia.org/wiki/Advanced_Encryption_Standard
 [ref-cmk]: /admin/deployment/encryption-keys

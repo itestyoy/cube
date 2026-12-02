@@ -7,7 +7,7 @@
 /* eslint-disable import/first */
 import { vi } from 'vitest';
 
-import { CubeApi as CubeApiOriginal, Query } from '../src/index.js';
+import { CubeApi as CubeApiOriginal, CubeSqlParam, Query } from '../src/index.js';
 import HttpTransport from '../src/HttpTransport.js';
 import RequestError from '../src/RequestError.js';
 import {
@@ -183,6 +183,64 @@ describe('CubeApi Load', () => {
     const res = await cubeApi.load([DescriptiveQueryRequestCompact as Query, DescriptiveQueryRequestCompact as Query], undefined, undefined, 'compact');
     expect(res).toBeInstanceOf(ResultSet);
     expect(res.rawData()).toEqual(DescriptiveQueryResponse.results[0].data);
+  });
+});
+
+// https://github.com/cube-js/cube/issues/6149
+describe('CubeApi Load with a 200 response that is not a load response', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const mockResponse = (text: string) => {
+    vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+      subscribe: (cb) => Promise.resolve(cb({
+        status: 200,
+        text: () => Promise.resolve(text),
+        json: () => Promise.resolve(JSON.parse(text))
+      } as any,
+      async () => undefined as any)),
+      // Without it, a subscription's `subscribeNext` polls `next()` on a 5s timer that outlives the test
+      unsubscribe: async () => undefined,
+    }));
+  };
+
+  const cubeApi = () => new CubeApi('token', {
+    apiUrl: 'http://localhost:4000/cubejs-api/v1',
+  });
+
+  test('non-JSON body is a RequestError carrying the body text', async () => {
+    mockResponse('[object Blob]');
+
+    const error = await cubeApi().load({ measures: ['Foo.count'] }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(RequestError);
+    expect(error.message).toContain('[object Blob]');
+    expect(error.status).toBe(200);
+  });
+
+  test('JSON body without `results` is a RequestError', async () => {
+    mockResponse(JSON.stringify({ foo: 'bar' }));
+
+    const error = await cubeApi().load({ measures: ['Foo.count'] }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(RequestError);
+    expect(error.message).toContain('{"foo":"bar"}');
+    expect(error.response).toEqual({ foo: 'bar' });
+    expect(error.status).toBe(200);
+  });
+
+  test('subscribe passes the RequestError to the callback', async () => {
+    mockResponse(JSON.stringify({ foo: 'bar' }));
+
+    const error = await new Promise((resolve) => {
+      const sub = cubeApi().subscribe({ measures: ['Foo.count'] }, null, (e) => {
+        sub.unsubscribe();
+        resolve(e);
+      });
+    });
+
+    expect(error).toBeInstanceOf(RequestError);
   });
 });
 
@@ -418,6 +476,27 @@ describe('CubeApi cubeSql', () => {
     JSON.stringify({ data: [['Shipped', '45102']] }),
   ].join('\n');
 
+  // The SQL API reports the pre-aggregations behind a result next to
+  // `lastRefreshTime` on the schema line, so a client can match the result to the
+  // build behind it (CORE-664).
+  const cubeSqlResponseBodyWithPreAggregations = [
+    JSON.stringify({
+      schema: [
+        { name: 'status', column_type: 'String' },
+      ],
+      lastRefreshTime: '2026-02-24T00:34:01.594Z',
+      external: true,
+      usedPreAggregations: {
+        'dev_pre_aggregations.orders_main': {
+          preAggregationId: 'Orders.main',
+          lastUpdatedAt: 1771893241594,
+          type: 'rollup',
+        },
+      },
+    }),
+    JSON.stringify({ data: [['Active']] }),
+  ].join('\n');
+
   const cubeSqlResponseBodyNoRefreshTime = [
     JSON.stringify({
       schema: [
@@ -503,6 +582,345 @@ describe('CubeApi cubeSql', () => {
     await expect(
       cubeApi.cubeSql('SELECT created_date FROM deals')
     ).rejects.toThrow('Post-Processing Error: Cast error: Error parsing \'2026-05-01\' as timestamp');
+  });
+
+  // Regression: a large result returned in a single data chunk must not be spread
+  // into `rows.push(...)` — beyond ~123k elements that overflows V8's argument-count
+  // limit with "RangeError: Maximum call stack size exceeded".
+  test('should handle a large single-chunk result without a call-stack overflow', async () => {
+    const rowCount = 130000;
+    const largeResponseBody = [
+      JSON.stringify({ schema: [{ name: 'id', column_type: 'Int64' }] }),
+      JSON.stringify({ data: Array.from({ length: rowCount }, (_, i) => [String(i)]) }),
+    ].join('\n');
+
+    vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+      subscribe: (cb) => Promise.resolve(cb({
+        status: 200,
+        text: () => Promise.resolve(JSON.stringify({ error: largeResponseBody })),
+      } as any,
+      async () => undefined as any))
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    const res = await cubeApi.cubeSql('SELECT id FROM big_table');
+    expect(res.data).toHaveLength(rowCount);
+    expect(res.data[0]).toEqual(['0']);
+    expect(res.data[rowCount - 1]).toEqual([String(rowCount - 1)]);
+  });
+
+  // Regression: `cubeSql` used to build its request params from a fixed whitelist,
+  // so a `timezone` option compiled (after a cast) but never reached the request body
+  // and the query silently ran in the deployment's default time zone.
+  test('should forward the timezone option to the request params', async () => {
+    const requestSpy = vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+      subscribe: (cb) => Promise.resolve(cb({
+        status: 200,
+        text: () => Promise.resolve(JSON.stringify({ error: cubeSqlResponseBodyNoRefreshTime })),
+      } as any,
+      async () => undefined as any))
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    await cubeApi.cubeSql('SELECT status FROM users', { timezone: 'America/Los_Angeles' });
+    expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[0]).toBe('cubesql');
+    expect(requestSpy.mock.calls[0]?.[1]?.timezone).toBe('America/Los_Angeles');
+  });
+
+  test('should omit timezone from the request params when not set', async () => {
+    const requestSpy = vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+      subscribe: (cb) => Promise.resolve(cb({
+        status: 200,
+        text: () => Promise.resolve(JSON.stringify({ error: cubeSqlResponseBodyNoRefreshTime })),
+      } as any,
+      async () => undefined as any))
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    await cubeApi.cubeSql('SELECT status FROM users');
+    expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[1]).not.toHaveProperty('timezone');
+  });
+
+  test('should forward the timezone option to the stream request params', async () => {
+    const requestStreamSpy = vi.spyOn(HttpTransport.prototype, 'requestStream').mockImplementation(() => ({
+      stream: async () => (async function* generate() {
+        yield new TextEncoder().encode(`${cubeSqlResponseBodyNoRefreshTime}\n`);
+      }()),
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    const chunks: unknown[] = [];
+    for await (const chunk of cubeApi.cubeSqlStream('SELECT status FROM users', { timezone: 'America/Los_Angeles' })) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.length).toBeGreaterThan(0);
+    expect(requestStreamSpy).toHaveBeenCalled();
+    expect(requestStreamSpy.mock.calls[0]?.[0]).toBe('cubesql');
+    expect(requestStreamSpy.mock.calls[0]?.[1]?.params?.timezone).toBe('America/Los_Angeles');
+  });
+
+  test('should omit timezone from the stream request params when not set', async () => {
+    const requestStreamSpy = vi.spyOn(HttpTransport.prototype, 'requestStream').mockImplementation(() => ({
+      stream: async () => (async function* generate() {
+        yield new TextEncoder().encode(`${cubeSqlResponseBodyNoRefreshTime}\n`);
+      }()),
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    for await (const chunk of cubeApi.cubeSqlStream('SELECT status FROM users')) {
+      // drain the stream
+    }
+
+    expect(requestStreamSpy).toHaveBeenCalled();
+    // `undefined` is dropped both by JSON.stringify (POST body) and by
+    // requestStream's query-string builder, so it never reaches the wire.
+    expect(requestStreamSpy.mock.calls[0]?.[1]?.params?.timezone).toBeUndefined();
+  });
+
+  const sqlParams: CubeSqlParam[] = [
+    { name: 'status', value: 'completed', type: 'string' },
+    { name: 'minAmount', value: 10, type: 'number' },
+    { name: 'since', value: null, type: 'time' },
+  ];
+
+  test('should forward the params option to the request body', async () => {
+    const requestSpy = vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+      subscribe: (cb) => Promise.resolve(cb({
+        status: 200,
+        text: () => Promise.resolve(JSON.stringify({ error: cubeSqlResponseBodyNoRefreshTime })),
+      } as any,
+      async () => undefined as any))
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    await cubeApi.cubeSql('SELECT status FROM users WHERE status = :status', { params: sqlParams });
+    expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[0]).toBe('cubesql');
+    expect(requestSpy.mock.calls[0]?.[1]?.params).toEqual(sqlParams);
+  });
+
+  // A server predating parameter support rejects an unknown `params` key, so a
+  // query without parameters must not send one.
+  test('should omit params from the request body when not set', async () => {
+    const requestSpy = vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+      subscribe: (cb) => Promise.resolve(cb({
+        status: 200,
+        text: () => Promise.resolve(JSON.stringify({ error: cubeSqlResponseBodyNoRefreshTime })),
+      } as any,
+      async () => undefined as any))
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    await cubeApi.cubeSql('SELECT status FROM users');
+    expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[1]).not.toHaveProperty('params');
+  });
+
+  test('should send params in the POST body as an array', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      status: 200,
+      text: () => Promise.resolve(JSON.stringify({ error: cubeSqlResponseBodyNoRefreshTime })),
+    } as any);
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    await cubeApi.cubeSql('SELECT status FROM users WHERE status = :status', { params: sqlParams });
+    expect(fetchSpy).toHaveBeenCalled();
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('http://localhost:4000/cubejs-api/v1/cubesql');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string).params).toEqual(sqlParams);
+  });
+
+  test('should forward the params option to the stream request params', async () => {
+    const requestStreamSpy = vi.spyOn(HttpTransport.prototype, 'requestStream').mockImplementation(() => ({
+      stream: async () => (async function* generate() {
+        yield new TextEncoder().encode(`${cubeSqlResponseBodyNoRefreshTime}\n`);
+      }()),
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    for await (const chunk of cubeApi.cubeSqlStream('SELECT status FROM users WHERE status = :status', { params: sqlParams })) {
+      // drain the stream
+    }
+
+    expect(requestStreamSpy).toHaveBeenCalled();
+    expect(requestStreamSpy.mock.calls[0]?.[0]).toBe('cubesql');
+    expect(requestStreamSpy.mock.calls[0]?.[1]?.params?.params).toEqual(sqlParams);
+  });
+
+  test('should list the query parameters with cubeSqlParams', async () => {
+    const described = [
+      { name: 'status', type: 'string' },
+      { name: 'since', type: 'time' },
+      { name: 'other', type: 'unknown' },
+    ];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      status: 200,
+      text: () => Promise.resolve(JSON.stringify({ params: described })),
+    } as any);
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    const sql = 'SELECT status FROM users WHERE status = :status AND created_at > :since';
+    const result = await cubeApi.cubeSqlParams(sql);
+
+    expect(result).toEqual(described);
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    // The endpoint only accepts POST, whatever the URL length would pick.
+    expect(url).toBe('http://localhost:4000/cubejs-api/v1/cubesql/params');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual({ query: sql });
+  });
+
+  test('should reject cubeSqlParams with the server error for an invalid query', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      status: 400,
+      text: () => Promise.resolve(JSON.stringify({ error: 'Error during planning: table "nope" not found' })),
+    } as any);
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    await expect(cubeApi.cubeSqlParams('SELECT * FROM nope WHERE x = :x'))
+      .rejects.toThrow('Error during planning: table "nope" not found');
+  });
+
+  test('should parse usedPreAggregations from response', async () => {
+    vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+      subscribe: (cb) => Promise.resolve(cb({
+        status: 200,
+        text: () => Promise.resolve(JSON.stringify({ error: cubeSqlResponseBodyWithPreAggregations })),
+      } as any,
+      async () => undefined as any))
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    const res = await cubeApi.cubeSql('SELECT status FROM orders');
+    expect(res.usedPreAggregations).toEqual({
+      'dev_pre_aggregations.orders_main': {
+        preAggregationId: 'Orders.main',
+        lastUpdatedAt: 1771893241594,
+        type: 'rollup',
+      },
+    });
+    // The metadata fields are independent: reading one must not drop the others.
+    expect(res.lastRefreshTime).toBe('2026-02-24T00:34:01.594Z');
+    expect(res.external).toBe(true);
+    expect(res.data).toEqual([['Active']]);
+  });
+
+  test('should omit usedPreAggregations when the query hit no pre-aggregation', async () => {
+    vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+      subscribe: (cb) => Promise.resolve(cb({
+        status: 200,
+        text: () => Promise.resolve(JSON.stringify({ error: cubeSqlResponseBodyNoRefreshTime })),
+      } as any,
+      async () => undefined as any))
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    const res = await cubeApi.cubeSql('SELECT status FROM users');
+    expect(res.usedPreAggregations).toBeUndefined();
+    expect(res.external).toBeUndefined();
+    // Absent must stay ABSENT, not become an explicit `undefined` key.
+    expect('usedPreAggregations' in res).toBe(false);
+    expect('external' in res).toBe(false);
+  });
+
+  test('should emit usedPreAggregations on the stream schema chunk', async () => {
+    vi.spyOn(HttpTransport.prototype, 'requestStream').mockImplementation(() => ({
+      stream: async () => (async function* generate() {
+        yield new TextEncoder().encode(`${cubeSqlResponseBodyWithPreAggregations}\n`);
+      }()),
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    const chunks: any[] = [];
+    for await (const chunk of cubeApi.cubeSqlStream('SELECT status FROM orders')) {
+      chunks.push(chunk);
+    }
+
+    const schemaChunk = chunks.find((chunk) => chunk.type === 'schema');
+    expect(schemaChunk?.usedPreAggregations).toEqual({
+      'dev_pre_aggregations.orders_main': {
+        preAggregationId: 'Orders.main',
+        lastUpdatedAt: 1771893241594,
+        type: 'rollup',
+      },
+    });
+    expect(schemaChunk?.lastRefreshTime).toBe('2026-02-24T00:34:01.594Z');
+  });
+
+  test('should emit usedPreAggregations when the schema arrives in the trailing buffer', async () => {
+    // No newline after the schema line, so it is only flushed by the
+    // end-of-stream drain — a second, easily-forgotten copy of the same spread.
+    vi.spyOn(HttpTransport.prototype, 'requestStream').mockImplementation(() => ({
+      stream: async () => (async function* generate() {
+        yield new TextEncoder().encode(cubeSqlResponseBodyWithPreAggregations.split('\n')[0]);
+      }()),
+    }));
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1',
+    });
+
+    const chunks: any[] = [];
+    for await (const chunk of cubeApi.cubeSqlStream('SELECT status FROM orders')) {
+      chunks.push(chunk);
+    }
+
+    const schemaChunk = chunks.find((chunk) => chunk.type === 'schema');
+    expect(schemaChunk?.usedPreAggregations).toEqual({
+      'dev_pre_aggregations.orders_main': {
+        preAggregationId: 'Orders.main',
+        lastUpdatedAt: 1771893241594,
+        type: 'rollup',
+      },
+    });
   });
 });
 
@@ -724,6 +1142,96 @@ describe('CubeApi with baseRequestId', () => {
     await cubeApi.meta({ baseRequestId });
 
     expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[1]?.baseRequestId).toBe(baseRequestId);
+  });
+});
+
+describe('CubeApi meta onlyViews', () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+    vi.restoreAllMocks();
+  });
+
+  const metaResponse = {
+    cubes: [{
+      name: 'OrdersView',
+      title: 'Orders View',
+      type: 'view',
+      measures: [{
+        name: 'count',
+        title: 'Count',
+        shortTitle: 'Count',
+        type: 'number'
+      }],
+      dimensions: [],
+      segments: []
+    }]
+  };
+
+  const mockMetaRequest = () => vi.spyOn(HttpTransport.prototype, 'request').mockImplementation(() => ({
+    subscribe: (cb) => Promise.resolve(cb({
+      status: 200,
+      text: () => Promise.resolve(JSON.stringify(metaResponse)),
+      json: () => Promise.resolve(metaResponse)
+    } as any,
+    async () => undefined as any))
+  }));
+
+  test('should pass onlyViews to meta request', async () => {
+    const requestSpy = mockMetaRequest();
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1'
+    });
+
+    await cubeApi.meta({ onlyViews: true });
+
+    expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[1]?.onlyViews).toBe(true);
+  });
+
+  test('should not send onlyViews when the option is omitted', async () => {
+    const requestSpy = mockMetaRequest();
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1'
+    });
+
+    await cubeApi.meta();
+
+    expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[1]).not.toHaveProperty('onlyViews');
+  });
+
+  test('should not send onlyViews when the option is false', async () => {
+    const requestSpy = mockMetaRequest();
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1'
+    });
+
+    await cubeApi.meta({ onlyViews: false });
+
+    expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[1]).not.toHaveProperty('onlyViews');
+  });
+
+  test('should keep other meta options working alongside onlyViews', async () => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const baseRequestId = 'meta-only-views-request-id';
+
+    const requestSpy = mockMetaRequest();
+
+    const cubeApi = new CubeApi('token', {
+      apiUrl: 'http://localhost:4000/cubejs-api/v1'
+    });
+
+    await cubeApi.meta({ onlyViews: true, signal, baseRequestId });
+
+    expect(requestSpy).toHaveBeenCalled();
+    expect(requestSpy.mock.calls[0]?.[1]?.onlyViews).toBe(true);
+    expect(requestSpy.mock.calls[0]?.[1]?.signal).toBe(signal);
     expect(requestSpy.mock.calls[0]?.[1]?.baseRequestId).toBe(baseRequestId);
   });
 });

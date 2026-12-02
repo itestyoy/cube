@@ -1,11 +1,10 @@
 use crate::cachestore::cache_item::{
-    CacheItem, CacheItemIndexKey, CacheItemRocksIndex, CacheItemRocksTable,
+    CacheItem, CacheItemIndexKey, CacheItemRocksIndex, CacheItemRocksTable, CacheRemoveKey,
     CACHE_ITEM_SIZE_WITHOUT_VALUE,
 };
 use crate::cachestore::queue_item::{
-    QueueItem, QueueItemIndexKey, QueueItemRocksIndex, QueueItemRocksTable, QueueItemStatus,
-    QueueResultAckEvent, QueueResultAckEventResult, QueueRetrieveResponse,
-    QUEUE_ITEM_EXTERNAL_ID_MAX_LEN, QUEUE_ITEM_PROCESS_ID_MAX_LEN,
+    active_keys_to_value, QueueItem, QueueItemIndexKey, QueueItemRocksIndex, QueueItemRocksTable,
+    QueueItemStatus, QueueResultAckEvent, QueueResultAckEventResult, QueueRetrieveResponse,
 };
 use crate::cachestore::queue_result::{QueueResultRocksIndex, QueueResultRocksTable};
 use crate::cachestore::{compaction, QueueItemPayload, QueueResult};
@@ -189,6 +188,85 @@ pub struct RocksCacheStore {
 }
 
 impl RocksCacheStore {
+    async fn cache_delete_by_key(&self, key: String) -> Result<u64, CubeError> {
+        let result = self
+            .store
+            .write_operation("cache_delete", move |db_ref, batch_pipe| {
+                let cache_schema = CacheItemRocksTable::new(db_ref.clone());
+                let index_key = CacheItemIndexKey::ByPath(key);
+                let row_opt = cache_schema
+                    .get_single_opt_row_by_index(&index_key, &CacheItemRocksIndex::ByPath)?;
+
+                if let Some(row) = row_opt {
+                    let row_id = row.get_id();
+                    let raw_size = row.get_row().get_value().len() as u64;
+
+                    cache_schema.delete_row(row, batch_pipe)?;
+
+                    Ok(Some((row_id, raw_size)))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await?;
+
+        if let Some((row_id, raw_size)) = result {
+            self.cache_eviction_manager
+                .notify_delete_batch(vec![row_id], raw_size)?;
+
+            Ok(1)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Not atomic: every chunk is its own write, so a large prefix neither
+    /// holds all the values in memory nor keeps other writes waiting behind
+    /// a single batch.
+    async fn cache_delete_by_prefix(&self, prefix: String) -> Result<u64, CubeError> {
+        let row_ids = self
+            .store
+            .read_operation("cache_delete_by_prefix_lookup", move |db_ref| {
+                CacheItemRocksTable::new(db_ref).get_row_ids_by_index(
+                    &CacheItemIndexKey::ByPrefix(prefix),
+                    &CacheItemRocksIndex::ByPrefix,
+                )
+            })
+            .await?;
+
+        let mut deleted = 0_u64;
+
+        for chunk in row_ids.chunks(self.cache_eviction_manager.delete_batch_size()) {
+            let chunk = chunk.to_vec();
+            let (deleted_row_ids, raw_size) = self
+                .store
+                .write_operation("cache_delete_by_prefix", move |db_ref, batch_pipe| {
+                    let cache_schema = CacheItemRocksTable::new(db_ref.clone());
+
+                    let mut deleted_row_ids = Vec::with_capacity(chunk.len());
+                    let mut raw_size = 0_u64;
+
+                    for row_id in chunk {
+                        // The row can be gone already: eviction, TTL or a concurrent remove.
+                        if let Some(row) = cache_schema.try_delete(row_id, batch_pipe)? {
+                            deleted_row_ids.push(row_id);
+                            raw_size += row.get_row().get_value().len() as u64;
+                        }
+                    }
+
+                    Ok((deleted_row_ids, raw_size))
+                })
+                .await?;
+
+            deleted += deleted_row_ids.len() as u64;
+
+            self.cache_eviction_manager
+                .notify_delete_batch(deleted_row_ids, raw_size)?;
+        }
+
+        Ok(deleted)
+    }
+
     pub async fn get_listener(&self) -> RocksCacheStoreListener {
         let listeners = self.store.listeners.read().await;
 
@@ -488,6 +566,27 @@ impl RocksCacheStore {
     pub async fn check_all_indexes(&self) -> Result<(), CubeError> {
         RocksStore::check_all_indexes(&self.store).await
     }
+
+    /// Schedules a no-op on both RW loops (default + queue) and awaits them, so that any
+    /// operation previously enqueued on those loops has finished and released its transient
+    /// Arc<DB> clone. NOTE: this only flushes the two RW loops; it does NOT wait for out-of-queue
+    /// readers (read_operation_out_of_queue), which run on detached spawn_blocking tasks with
+    /// their own Arc<DB> clone. LazyRocksCacheStore::wipe additionally waits on db_strong_count()
+    /// to cover those before closing the DB.
+    pub async fn drain_rw_loops(&self) -> Result<(), CubeError> {
+        self.store
+            .read_operation("wipe_barrier", |_| Ok(()))
+            .await?;
+        self.read_operation_queue("wipe_barrier", |_| Ok(()))
+            .await?;
+
+        Ok(())
+    }
+
+    /// Number of strong references to the underlying RocksDB handle.
+    pub fn db_strong_count(&self) -> usize {
+        Arc::strong_count(&self.store.db)
+    }
 }
 
 impl RocksCacheStore {
@@ -524,25 +623,18 @@ impl RocksCacheStore {
             .await
     }
 
-    async fn queue_result_delete_by_id(&self, id: u64) -> Result<(), CubeError> {
-        self.write_operation_queue("queue_result_delete_by_id", move |db_ref, batch_pipe| {
-            let result_schema = QueueResultRocksTable::new(db_ref.clone());
-            result_schema.try_delete(id, batch_pipe)?;
-
-            Ok(())
-        })
-        .await
-    }
-
     /// This method should be called when we are sure that we return data to the consumer
-    async fn queue_result_ready_to_delete(&self, id: u64) -> Result<(), CubeError> {
+    async fn queue_result_ready_to_delete(
+        &self,
+        id: u64,
+    ) -> Result<Option<QueueResultResponse>, CubeError> {
         self.write_operation_queue("queue_result_ready_to_delete", move |db_ref, batch_pipe| {
             let result_schema = QueueResultRocksTable::new(db_ref.clone());
             if let Some(row) = result_schema.get_row(id)? {
-                Self::queue_result_ready_to_delete_impl(&result_schema, batch_pipe, row)?;
+                Self::queue_result_ready_to_delete_impl(&result_schema, batch_pipe, row)
+            } else {
+                Ok(None)
             }
-
-            Ok(())
         })
         .await
     }
@@ -690,6 +782,135 @@ impl RocksCacheStore {
             })
             .collect()
     }
+
+    /// The budget is prefix scoped, exclusivity and priority blind. Shared by
+    /// `QUEUE RETRIEVE` and `QUEUE ADD_AND_RETRIEVE` so that they cannot drift apart.
+    fn queue_prefix_counters(
+        queue_schema: &QueueItemRocksTable,
+        path: &str,
+    ) -> Result<(u64, Vec<String>), CubeError> {
+        let prefix = QueueItem::extract_prefix(path.to_string()).unwrap_or("".to_string());
+
+        let pending = queue_schema.count_rows_by_index(
+            &QueueItemIndexKey::ByPrefixAndStatus(prefix.clone(), QueueItemStatus::Pending),
+            &QueueItemRocksIndex::ByPrefixAndStatus,
+        )?;
+
+        let active = queue_schema
+            .get_rows_by_index(
+                &QueueItemIndexKey::ByPrefixAndStatus(prefix, QueueItemStatus::Active),
+                &QueueItemRocksIndex::ByPrefixAndStatus,
+            )?
+            .into_iter()
+            .map(|item| item.into_row().key)
+            .collect();
+
+        Ok((pending, active))
+    }
+
+    /// Moves the item to the active status inside the caller's batch. Shared by
+    /// `QUEUE RETRIEVE` and `QUEUE ADD_AND_RETRIEVE`, so both use identical exclusivity,
+    /// heartbeat and missing payload semantics. The budget is checked by the caller.
+    fn try_claim_queue_item(
+        queue_schema: &QueueItemRocksTable,
+        queue_payload_schema: &QueueItemPayloadRocksTable,
+        batch_pipe: &mut BatchPipe,
+        id_row: IdRow<QueueItem>,
+        caller_process_id: &Option<String>,
+        pending: u64,
+        mut active: Vec<String>,
+    ) -> Result<QueueRetrieveResponse, CubeError> {
+        if id_row.get_row().get_status() != &QueueItemStatus::Pending {
+            return Ok(QueueRetrieveResponse::LockFailed { pending, active });
+        }
+
+        if id_row.get_row().get_exclusive() {
+            match (id_row.get_row().get_process_id(), caller_process_id) {
+                (Some(_), None) => {
+                    return Err(CubeError::user(
+                        "Claiming an exclusive queue item requires a process_id in the connection context (x-process-id header)".to_string(),
+                    ))
+                }
+                (None, Some(_)) => {
+                    log::warn!(
+                        "Incorrect queue_item with exclusive flag, empty process_id, id: {:?}",
+                        caller_process_id
+                    );
+
+                    return Ok(QueueRetrieveResponse::NotFound { pending, active });
+                }
+                (Some(item_process_id), Some(caller_id)) => {
+                    if item_process_id != caller_id {
+                        return Ok(QueueRetrieveResponse::ExclusiveAccessFailed {
+                            pending,
+                            active,
+                        });
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        let mut new = id_row.get_row().clone();
+        new.status = QueueItemStatus::Active;
+        // It's important to insert heartbeat, because
+        // without that created datetime will be used for orphaned filtering
+        new.update_heartbeat();
+
+        let res = queue_schema.update(id_row.get_id(), new, id_row.get_row(), batch_pipe)?;
+        let payload = if let Some(r) = queue_payload_schema.get_row(res.get_id())? {
+            r.into_row().value
+        } else {
+            error!(
+                "Unable to find payload for queue item, id = {}",
+                res.get_id()
+            );
+
+            queue_schema.delete_row(res, batch_pipe)?;
+
+            return Ok(QueueRetrieveResponse::NotFound { pending, active });
+        };
+
+        active.push(res.get_row().get_key().clone());
+
+        Ok(QueueRetrieveResponse::Success {
+            id: res.get_id(),
+            payload,
+            item: res.into_row(),
+            pending: pending.saturating_sub(1),
+            active,
+        })
+    }
+
+    fn touch_queue_item<'a>(
+        db_ref: &DbTableRef<'a>,
+        queue_schema: &QueueItemRocksTable<'a>,
+        batch_pipe: &mut BatchPipe<'a>,
+        id_row: IdRow<QueueItem>,
+        orphaned: u32,
+    ) -> Result<IdRow<QueueItem>, CubeError> {
+        let mut item = id_row.get_row().clone();
+        let Some(expire_moved) = item.touch_orphaned(orphaned) else {
+            return Ok(id_row);
+        };
+
+        if expire_moved {
+            // The payload is evicted on its own expiry, so it must outlive the item it belongs to
+            let queue_payload_schema = QueueItemPayloadRocksTable::new(db_ref.clone());
+            if let Some(payload_row) = queue_payload_schema.get_row(id_row.get_id())? {
+                let mut payload = payload_row.get_row().clone();
+                payload.set_expire(item.get_expire().clone());
+                queue_payload_schema.update(
+                    payload_row.get_id(),
+                    payload,
+                    payload_row.get_row(),
+                    batch_pipe,
+                )?;
+            }
+        }
+
+        queue_schema.update(id_row.get_id(), item, id_row.get_row(), batch_pipe)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, DeepSizeOf)]
@@ -699,13 +920,6 @@ pub enum QueueKey {
 }
 
 impl QueueKey {
-    pub(crate) fn is_path(&self) -> bool {
-        match self {
-            QueueKey::ByPath(_) => true,
-            _ => false,
-        }
-    }
-
     pub(crate) fn is_id(&self) -> bool {
         match self {
             QueueKey::ById(_) => true,
@@ -735,6 +949,72 @@ pub struct QueueAddPayload {
     pub process_id: Option<String>,
     pub exclusive: bool,
     pub external_id: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
+pub struct QueueAddAndRetrievePayload {
+    pub path: String,
+    pub value: String,
+    pub priority: i64,
+    pub orphaned: Option<u32>,
+    pub process_id: Option<String>,
+    pub exclusive: bool,
+    pub external_id: Option<String>,
+    /// The same budget as `QUEUE RETRIEVE CONCURRENCY` uses
+    pub concurrency: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
+pub struct QueueAddAndRetrieveResponse {
+    pub id: u64,
+    pub added: bool,
+    pub pending: u64,
+    /// Keys of the active items in the prefix after this operation
+    pub active: Vec<String>,
+    /// `Some` only when the item was claimed (moved to the active status) by this call
+    pub payload: Option<String>,
+    pub extra: Option<String>,
+}
+
+impl QueueAddAndRetrieveResponse {
+    pub fn from_claim(id: u64, claim: QueueRetrieveResponse) -> Self {
+        let (payload, extra, pending, active) = match claim {
+            QueueRetrieveResponse::Success {
+                item,
+                payload,
+                pending,
+                active,
+                ..
+            } => (Some(payload), item.extra, pending, active),
+            QueueRetrieveResponse::LockFailed { pending, active }
+            | QueueRetrieveResponse::NotEnoughConcurrency { pending, active }
+            | QueueRetrieveResponse::NotFound { pending, active }
+            | QueueRetrieveResponse::ExclusiveAccessFailed { pending, active } => {
+                (None, None, pending, active)
+            }
+        };
+
+        Self {
+            id,
+            // An existing item is never added twice, it's unique by path
+            added: false,
+            pending,
+            active,
+            payload,
+            extra,
+        }
+    }
+
+    pub fn into_queue_add_and_retrieve_row(self) -> Row {
+        Row::new(vec![
+            TableValue::String(self.id.to_string()),
+            TableValue::Boolean(self.added),
+            TableValue::Int(self.pending as i64),
+            active_keys_to_value(self.active),
+            self.payload.map_or(TableValue::Null, TableValue::String),
+            self.extra.map_or(TableValue::Null, TableValue::String),
+        ])
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -865,8 +1145,12 @@ pub trait CacheStore: DIService + Send + Sync {
         item: CacheItem,
         update_if_not_exists: bool,
     ) -> Result<bool, CubeError>;
-    async fn cache_truncate(&self) -> Result<(), CubeError>;
-    async fn cache_delete(&self, key: String) -> Result<(), CubeError>;
+    async fn cache_clear(&self) -> Result<(), CubeError>;
+    // Wipe the whole cachestore keyspace with a low-level RocksDB range delete.
+    async fn truncate(&self) -> Result<(), CubeError>;
+    /// `ByPrefix` matches the same keys as `cache_keys`, not every key that
+    /// starts with the prefix.
+    async fn cache_delete(&self, identifier: CacheRemoveKey) -> Result<u64, CubeError>;
     async fn cache_get(&self, key: String) -> Result<Option<IdRow<CacheItem>>, CubeError>;
     async fn cache_keys(&self, prefix: String) -> Result<Vec<IdRow<CacheItem>>, CubeError>;
     async fn cache_incr(&self, key: String) -> Result<IdRow<CacheItem>, CubeError>;
@@ -879,7 +1163,11 @@ pub trait CacheStore: DIService + Send + Sync {
     ) -> Result<Vec<IdRow<QueueResult>>, CubeError>;
     async fn queue_results_multi_delete(&self, ids: Vec<u64>) -> Result<(), CubeError>;
     async fn queue_add(&self, payload: QueueAddPayload) -> Result<QueueAddResponse, CubeError>;
-    async fn queue_truncate(&self) -> Result<(), CubeError>;
+    async fn queue_add_and_retrieve(
+        &self,
+        payload: QueueAddAndRetrievePayload,
+    ) -> Result<QueueAddAndRetrieveResponse, CubeError>;
+    async fn queue_clear(&self) -> Result<(), CubeError>;
     async fn queue_to_cancel(
         &self,
         prefix: String,
@@ -928,6 +1216,9 @@ pub trait CacheStore: DIService + Send + Sync {
     async fn persist(&self) -> Result<(), CubeError>;
     async fn healthcheck(&self) -> Result<(), CubeError>;
     async fn rocksdb_properties(&self) -> Result<Vec<RocksPropertyRow>, CubeError>;
+    // Wipe all cachestore state (cache + queue) and persist a fresh snapshot, updating the
+    // remote cachestore-current pointer so a poisoned snapshot is not re-hydrated on reload
+    async fn wipe(&self) -> Result<(), CubeError>;
 }
 
 #[async_trait]
@@ -989,12 +1280,12 @@ impl CacheStore for RocksCacheStore {
         Ok(result)
     }
 
-    async fn cache_truncate(&self) -> Result<(), CubeError> {
+    async fn cache_clear(&self) -> Result<(), CubeError> {
         let block = self.cache_eviction_manager.truncation_block().await;
 
         let result = self
             .store
-            .write_operation("cache_truncate", move |db_ref, batch_pipe| {
+            .write_operation("cache_clear", move |db_ref, batch_pipe| {
                 let cache_schema = CacheItemRocksTable::new(db_ref);
                 cache_schema.truncate(batch_pipe)?;
 
@@ -1008,34 +1299,30 @@ impl CacheStore for RocksCacheStore {
         result
     }
 
-    async fn cache_delete(&self, key: String) -> Result<(), CubeError> {
-        let result = self
-            .store
-            .write_operation("cache_delete", move |db_ref, batch_pipe| {
-                let cache_schema = CacheItemRocksTable::new(db_ref.clone());
-                let index_key = CacheItemIndexKey::ByPath(key);
-                let row_opt = cache_schema
-                    .get_single_opt_row_by_index(&index_key, &CacheItemRocksIndex::ByPath)?;
+    async fn truncate(&self) -> Result<(), CubeError> {
+        let block = self.cache_eviction_manager.truncation_block().await;
 
-                if let Some(row) = row_opt {
-                    let row_id = row.id;
-                    let raw_size = row.get_row().get_value().len();
+        let mut result = self.store.truncate().await;
 
-                    cache_schema.delete_row(row, batch_pipe)?;
-
-                    Ok(Some((row_id, raw_size)))
-                } else {
-                    Ok(None)
-                }
-            })
-            .await?;
-
-        if let Some((row_id, raw_size)) = result {
-            self.cache_eviction_manager
-                .notify_delete(row_id, raw_size as u64)?;
+        // Re-seed migration metadata so the emptied store is usable again. Fold
+        // any re-seed error into `result` rather than early-returning with `?`,
+        // so the eviction manager is always notified and the block released even
+        // on failure (mirrors `cache_clear`); otherwise waiters could get stuck.
+        if result.is_ok() {
+            result = self.check_all_indexes().await;
         }
 
-        Ok(())
+        self.cache_eviction_manager.notify_truncate_end().await?;
+        drop(block);
+
+        result
+    }
+
+    async fn cache_delete(&self, identifier: CacheRemoveKey) -> Result<u64, CubeError> {
+        match identifier {
+            CacheRemoveKey::Key(key) => self.cache_delete_by_key(key).await,
+            CacheRemoveKey::ByPrefix(prefix) => self.cache_delete_by_prefix(prefix).await,
+        }
     }
 
     async fn cache_get(&self, key: String) -> Result<Option<IdRow<CacheItem>>, CubeError> {
@@ -1154,23 +1441,6 @@ impl CacheStore for RocksCacheStore {
     }
 
     async fn queue_add(&self, payload: QueueAddPayload) -> Result<QueueAddResponse, CubeError> {
-        if let Some(ref id) = payload.process_id {
-            if id.len() > QUEUE_ITEM_PROCESS_ID_MAX_LEN {
-                return Err(CubeError::user(format!(
-                    "process_id exceeds maximum allowed length of {} characters",
-                    QUEUE_ITEM_PROCESS_ID_MAX_LEN
-                )));
-            }
-        }
-        if let Some(ref id) = payload.external_id {
-            if id.len() > QUEUE_ITEM_EXTERNAL_ID_MAX_LEN {
-                return Err(CubeError::user(format!(
-                    "external_id exceeds maximum allowed length of {} characters",
-                    QUEUE_ITEM_EXTERNAL_ID_MAX_LEN
-                )));
-            }
-        }
-
         self.write_operation_queue("queue_add", move |db_ref, batch_pipe| {
             let queue_schema = QueueItemRocksTable::new(db_ref.clone());
             let pending = queue_schema.count_rows_by_index(
@@ -1186,7 +1456,12 @@ impl CacheStore for RocksCacheStore {
                 .get_single_opt_row_by_index(&index_key, &QueueItemRocksIndex::ByPath)?;
 
             let (id, added) = if let Some(row) = id_row_opt {
-                (row.id, false)
+                let id = row.get_id();
+                if let Some(orphaned) = payload.orphaned {
+                    Self::touch_queue_item(&db_ref, &queue_schema, batch_pipe, row, orphaned)?;
+                }
+
+                (id, false)
             } else {
                 let queue_item_row = queue_schema.insert(
                     QueueItem::new(
@@ -1223,8 +1498,122 @@ impl CacheStore for RocksCacheStore {
         .await
     }
 
-    async fn queue_truncate(&self) -> Result<(), CubeError> {
-        self.write_operation_queue("queue_truncate", move |db_ref, batch_pipe| {
+    async fn queue_add_and_retrieve(
+        &self,
+        payload: QueueAddAndRetrievePayload,
+    ) -> Result<QueueAddAndRetrieveResponse, CubeError> {
+        if payload.exclusive && payload.process_id.is_none() {
+            return Err(CubeError::user(
+                "An exclusive queue item requires a process_id".to_string(),
+            ));
+        }
+
+        self.write_operation_queue("queue_add_and_retrieve", move |db_ref, batch_pipe| {
+            let queue_schema = QueueItemRocksTable::new(db_ref.clone());
+            let (pending, mut active) = Self::queue_prefix_counters(&queue_schema, &payload.path)?;
+
+            let index_key = QueueItemIndexKey::ByPath(payload.path.clone());
+            let id_row_opt = queue_schema
+                .get_single_opt_row_by_index(&index_key, &QueueItemRocksIndex::ByPath)?;
+
+            // An item which is already pending is not a part of its own backlog
+            let backlog = match &id_row_opt {
+                Some(id_row) if id_row.get_row().get_status() == &QueueItemStatus::Pending => {
+                    pending.saturating_sub(1)
+                }
+                _ => pending,
+            };
+
+            // Claiming the item being added ignores priority, it's harmless exactly while a
+            // slot is left over for every pending item too, so nothing can be jumped over.
+            // A deeper backlog is left to QUEUE PENDING + reconcile, which pick by priority.
+            let claim = (active.len() as u64) + backlog < (payload.concurrency as u64);
+
+            if let Some(id_row) = id_row_opt {
+                let id = id_row.get_id();
+                // The claim below updates the touched row, so it has to start from it
+                let id_row = if let Some(orphaned) = payload.orphaned {
+                    Self::touch_queue_item(&db_ref, &queue_schema, batch_pipe, id_row, orphaned)?
+                } else {
+                    id_row
+                };
+                let claim_result = if claim {
+                    let queue_payload_schema = QueueItemPayloadRocksTable::new(db_ref.clone());
+
+                    Self::try_claim_queue_item(
+                        &queue_schema,
+                        &queue_payload_schema,
+                        batch_pipe,
+                        id_row,
+                        &payload.process_id,
+                        pending,
+                        active,
+                    )?
+                } else {
+                    QueueRetrieveResponse::NotEnoughConcurrency { pending, active }
+                };
+
+                return Ok(QueueAddAndRetrieveResponse::from_claim(id, claim_result));
+            }
+
+            // Inserting a claimed item as active saves an update of the just written row
+            // (and its secondary indexes) inside the same batch
+            let mut item = QueueItem::new(
+                payload.path,
+                if claim {
+                    QueueItemStatus::Active
+                } else {
+                    QueueItem::status_default()
+                },
+                payload.priority,
+                payload.orphaned,
+                payload.process_id,
+                payload.exclusive,
+                payload.external_id,
+            );
+            if claim {
+                // It's important to insert heartbeat, because
+                // without that created datetime will be used for orphaned filtering
+                item.update_heartbeat();
+            }
+
+            let queue_item_row = queue_schema.insert(item, batch_pipe)?;
+
+            let queue_payload_schema = QueueItemPayloadRocksTable::new(db_ref.clone());
+            let queue_payload_row = queue_payload_schema.insert_with_pk(
+                queue_item_row.id,
+                QueueItemPayload::new(
+                    payload.value,
+                    queue_item_row.row.get_created().clone(),
+                    queue_item_row.row.get_expire().clone(),
+                ),
+                batch_pipe,
+            )?;
+
+            // The value can be huge, take it back from the inserted row instead of cloning
+            let claimed_payload = if claim {
+                active.push(queue_item_row.row.get_key().clone());
+
+                Some(queue_payload_row.into_row().value)
+            } else {
+                None
+            };
+
+            Ok(QueueAddAndRetrieveResponse {
+                id: queue_item_row.id,
+                added: true,
+                // A claimed item is inserted as active, it was never counted as pending
+                pending: if claim { pending } else { pending + 1 },
+                active,
+                payload: claimed_payload,
+                extra: None,
+            })
+        })
+        .await
+    }
+
+    async fn queue_clear(&self) -> Result<(), CubeError> {
+        self.write_operation_queue("queue_clear", move |db_ref, batch_pipe| {
             let queue_item_schema = QueueItemRocksTable::new(db_ref.clone());
             queue_item_schema.truncate(batch_pipe)?;
 
@@ -1404,22 +1793,7 @@ impl CacheStore for RocksCacheStore {
     ) -> Result<QueueRetrieveResponse, CubeError> {
         self.write_operation_queue("queue_retrieve_by_path", move |db_ref, batch_pipe| {
             let queue_schema = QueueItemRocksTable::new(db_ref.clone());
-            let prefix = QueueItem::parse_path(path.clone())
-                .0
-                .unwrap_or("".to_string());
-            let mut pending = queue_schema.count_rows_by_index(
-                &QueueItemIndexKey::ByPrefixAndStatus(prefix.clone(), QueueItemStatus::Pending),
-                &QueueItemRocksIndex::ByPrefixAndStatus,
-            )?;
-
-            let mut active: Vec<String> = queue_schema
-                .get_rows_by_index(
-                    &QueueItemIndexKey::ByPrefixAndStatus(prefix, QueueItemStatus::Active),
-                    &QueueItemRocksIndex::ByPrefixAndStatus,
-                )?
-                .into_iter()
-                .map(|item| item.into_row().key)
-                .collect();
+            let (pending, active) = Self::queue_prefix_counters(&queue_schema, &path)?;
             if active.len() >= (allow_concurrency as usize) {
                 return Ok(QueueRetrieveResponse::NotEnoughConcurrency { pending, active });
             }
@@ -1434,66 +1808,17 @@ impl CacheStore for RocksCacheStore {
                 return Ok(QueueRetrieveResponse::NotFound { pending, active });
             };
 
-            if id_row.get_row().get_status() == &QueueItemStatus::Pending {
-                if id_row.get_row().get_exclusive() {
-                    match (id_row.get_row().get_process_id(), &caller_process_id) {
-                        (Some(_), None) => return Err(CubeError::user(
-                            "QUEUE RETRIEVE requires a process_id in the connection context (x-process-id header)".to_string(),
-                        )),
-                        (None, Some(_)) => {
-                            log::warn!("Incorrect queue_item with exclusive flag, empty process_id, id: {:?}", caller_process_id);
+            let queue_payload_schema = QueueItemPayloadRocksTable::new(db_ref.clone());
 
-                            return Ok(QueueRetrieveResponse::NotFound { pending, active })
-                        }
-                        (Some(item_process_id), Some(caller_id)) => if item_process_id == caller_id {
-                            // OK, caller matches the exclusive item owner
-                        } else {
-                            return Ok(QueueRetrieveResponse::ExclusiveAccessFailed {
-                                pending,
-                                active,
-                            })
-                        },
-                        (None, None) => {
-                            // No process_id on item and no caller — allow retrieval
-                        }
-                    }
-                }
-
-                let mut new = id_row.get_row().clone();
-                new.status = QueueItemStatus::Active;
-                // It's important to insert heartbeat, because
-                // without that created datetime will be used for orphaned filtering
-                new.update_heartbeat();
-
-                let queue_payload_schema = QueueItemPayloadRocksTable::new(db_ref.clone());
-
-                let res =
-                    queue_schema.update(id_row.get_id(), new, id_row.get_row(), batch_pipe)?;
-                let payload = if let Some(r) = queue_payload_schema.get_row(res.get_id())? {
-                    r.into_row().value
-                } else {
-                    error!(
-                        "Unable to find payload for queue item, id = {}",
-                        res.get_id()
-                    );
-
-                    queue_schema.delete_row(res, batch_pipe)?;
-
-                    return Ok(QueueRetrieveResponse::NotFound { pending, active });
-                };
-
-                active.push(res.get_row().get_key().clone());
-                pending -= 1;
-                Ok(QueueRetrieveResponse::Success {
-                    id: id_row.get_id(),
-                    payload,
-                    item: res.into_row(),
-                    pending,
-                    active,
-                })
-            } else {
-                Ok(QueueRetrieveResponse::LockFailed { pending, active })
-            }
+            Self::try_claim_queue_item(
+                &queue_schema,
+                &queue_payload_schema,
+                batch_pipe,
+                id_row,
+                &caller_process_id,
+                pending,
+                active,
+            )
         })
         .await
     }
@@ -1513,22 +1838,18 @@ impl CacheStore for RocksCacheStore {
                 queue_item_payload_tbl.try_delete(id, batch_pipe)?;
 
                 if let Some(result) = result {
-                    let queue_result = QueueResult::new(path.clone(), result, external_id);
+                    let queue_result = QueueResult::new(path, result, external_id);
                     let result_schema = QueueResultRocksTable::new(db_ref.clone());
                     // QueueResult is a result of QueueItem, it's why we can use row_id of QueueItem
-                    let result_row = result_schema.insert_with_pk(id, queue_result, batch_pipe)?;
+                    result_schema.insert_with_pk(id, queue_result, batch_pipe)?;
 
                     batch_pipe.add_event(MetaStoreEvent::AckQueueItem(QueueResultAckEvent {
                         id,
-                        path,
-                        result: QueueResultAckEventResult::WithResult {
-                            result: Arc::new(result_row.into_row().value),
-                        },
+                        result: QueueResultAckEventResult::WithResult,
                     }));
                 } else {
                     batch_pipe.add_event(MetaStoreEvent::AckQueueItem(QueueResultAckEvent {
                         id,
-                        path,
                         result: QueueResultAckEventResult::Empty {},
                     }));
                 }
@@ -1556,6 +1877,14 @@ impl CacheStore for RocksCacheStore {
         key: QueueKey,
         timeout: u64,
     ) -> Result<Option<QueueResultResponse>, CubeError> {
+        let QueueKey::ById(id) = key else {
+            return Err(CubeError::user(
+                "QUEUE RESULT_BLOCKING by path was removed and has not been used since Cube v0.33.7, \
+                 pass the queue id returned by QUEUE ADD"
+                    .to_string(),
+            ));
+        };
+
         // It's important to open listener at the beginning to protect race condition
         // it will fix the position (subscribe) of a broadcast channel
         let listener = self.get_listener().await;
@@ -1565,10 +1894,9 @@ impl CacheStore for RocksCacheStore {
             return Ok(store_in_result);
         }
 
-        let query_key_is_path = key.is_path();
         let fut = tokio::time::timeout(
             Duration::from_millis(timeout),
-            listener.wait_for_queue_ack_by_key(key),
+            listener.wait_for_queue_ack_by_id(id),
         );
 
         if let Ok(res) = fut.await {
@@ -1579,20 +1907,8 @@ impl CacheStore for RocksCacheStore {
                         id: ack_event.id,
                         external_id: None,
                     })),
-                    QueueResultAckEventResult::WithResult { result } => {
-                        if query_key_is_path {
-                            // Queue v1 behavior
-                            self.queue_result_delete_by_id(ack_event.id).await?;
-                        } else {
-                            // Queue v2 behavior
-                            self.queue_result_ready_to_delete(ack_event.id).await?;
-                        }
-
-                        Ok(Some(QueueResultResponse::Success {
-                            value: Some(result.to_string()),
-                            id: ack_event.id,
-                            external_id: None,
-                        }))
+                    QueueResultAckEventResult::WithResult => {
+                        self.queue_result_ready_to_delete(ack_event.id).await
                     }
                 },
                 Ok(None) => Ok(None),
@@ -1683,6 +1999,15 @@ impl CacheStore for RocksCacheStore {
     async fn rocksdb_properties(&self) -> Result<Vec<RocksPropertyRow>, CubeError> {
         self.store.rocksdb_properties()
     }
+
+    async fn wipe(&self) -> Result<(), CubeError> {
+        // Wiping requires dropping and reopening the RocksDB from scratch, which a bare inner
+        // store cannot do to itself (it cannot rebuild its own Arc / swap the state). The
+        // registered production impl is always LazyRocksCacheStore, which owns the teardown.
+        Err(CubeError::internal(
+            "cachestore wipe is only supported through LazyRocksCacheStore".to_string(),
+        ))
+    }
 }
 
 crate::di_service!(RocksCacheStore, [CacheStore]);
@@ -1704,11 +2029,15 @@ impl CacheStore for ClusterCacheStoreClient {
         panic!("CacheStore cannot be used on the worker node! cache_set was used.")
     }
 
-    async fn cache_truncate(&self) -> Result<(), CubeError> {
-        panic!("CacheStore cannot be used on the worker node! cache_truncate was used.")
+    async fn cache_clear(&self) -> Result<(), CubeError> {
+        panic!("CacheStore cannot be used on the worker node! cache_clear was used.")
     }
 
-    async fn cache_delete(&self, _key: String) -> Result<(), CubeError> {
+    async fn truncate(&self) -> Result<(), CubeError> {
+        panic!("CacheStore cannot be used on the worker node! truncate was used.")
+    }
+
+    async fn cache_delete(&self, _identifier: CacheRemoveKey) -> Result<u64, CubeError> {
         panic!("CacheStore cannot be used on the worker node! cache_delete was used.")
     }
 
@@ -1743,8 +2072,15 @@ impl CacheStore for ClusterCacheStoreClient {
         panic!("CacheStore cannot be used on the worker node! queue_add was used.")
     }
 
-    async fn queue_truncate(&self) -> Result<(), CubeError> {
-        panic!("CacheStore cannot be used on the worker node! queue_truncate was used.")
+    async fn queue_add_and_retrieve(
+        &self,
+        _payload: QueueAddAndRetrievePayload,
+    ) -> Result<QueueAddAndRetrieveResponse, CubeError> {
+        panic!("CacheStore cannot be used on the worker node! queue_add_and_retrieve was used.")
+    }
+
+    async fn queue_clear(&self) -> Result<(), CubeError> {
+        panic!("CacheStore cannot be used on the worker node! queue_clear was used.")
     }
 
     async fn queue_to_cancel(
@@ -1835,6 +2171,10 @@ impl CacheStore for ClusterCacheStoreClient {
     async fn rocksdb_properties(&self) -> Result<Vec<RocksPropertyRow>, CubeError> {
         panic!("CacheStore cannot be used on the worker node! rocksdb_properties was used.")
     }
+
+    async fn wipe(&self) -> Result<(), CubeError> {
+        panic!("CacheStore cannot be used on the worker node! wipe was used.")
+    }
 }
 
 crate::di_service!(ClusterCacheStoreClient, [CacheStore]);
@@ -1842,8 +2182,12 @@ crate::di_service!(ClusterCacheStoreClient, [CacheStore]);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cachestore::cache_eviction_manager::LFU_INIT_VAL;
     use crate::cachestore::{CacheEvictionPolicy, EvictionFinishedResult};
     use crate::config::{init_test_logger, ConfigObjImpl, CubeServices};
+    use crate::metastore::{
+        RocksSecondaryIndexValueTTLExtended, RocksSecondaryIndexValueVersionEncoder,
+    };
     use crate::CubeError;
 
     #[tokio::test]
@@ -1921,6 +2265,381 @@ mod tests {
         assert_eq!(row.expire.is_some(), true);
 
         RocksCacheStore::cleanup_test_cachestore("cache_set");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cache_delete() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "cache_delete",
+            Config::test("cachestore_delete"),
+        );
+
+        for path in ["a:1", "a:2", "a:b:1", "c:1", "c:2"] {
+            cachestore
+                .cache_set(
+                    CacheItem::new(path.to_string(), Some(60), "value".to_string()),
+                    false,
+                )
+                .await?;
+        }
+
+        let by_prefix = CacheRemoveKey::ByPrefix("a".to_string());
+        assert_eq!(cachestore.cache_delete(by_prefix.clone()).await?, 2);
+        assert_eq!(cachestore.cache_keys("a".to_string()).await?.len(), 0);
+        assert!(cachestore.cache_get("a:b:1".to_string()).await?.is_some());
+        assert_eq!(cachestore.cache_all(None).await?.len(), 3);
+        assert_eq!(cachestore.cache_delete(by_prefix).await?, 0);
+
+        let by_key = CacheRemoveKey::Key("c:1".to_string());
+        assert_eq!(cachestore.cache_delete(by_key.clone()).await?, 1);
+        assert!(cachestore.cache_get("c:1".to_string()).await?.is_none());
+        assert!(cachestore.cache_get("c:2".to_string()).await?.is_some());
+        assert_eq!(cachestore.cache_delete(by_key).await?, 0);
+
+        RocksCacheStore::cleanup_test_cachestore("cache_delete");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cache_delete_by_prefix_in_chunks() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let config = Config::test("cachestore_delete_chunks").update_config(|mut c| {
+            c.cachestore_cache_eviction_batch_size = 2;
+            c
+        });
+        let (_, cachestore) =
+            RocksCacheStore::prepare_test_cachestore("cache_delete_chunks", config);
+
+        for i in 0..5 {
+            cachestore
+                .cache_set(
+                    CacheItem::new(format!("a:{}", i), Some(60), "value".to_string()),
+                    false,
+                )
+                .await?;
+        }
+        cachestore
+            .cache_set(
+                CacheItem::new("b:1".to_string(), Some(60), "value".to_string()),
+                false,
+            )
+            .await?;
+
+        assert_eq!(
+            cachestore
+                .cache_delete(CacheRemoveKey::ByPrefix("a".to_string()))
+                .await?,
+            5
+        );
+        assert_eq!(cachestore.cache_all(None).await?.len(), 1);
+        assert_eq!(cachestore.cache_eviction_manager.get_stats_total_keys(), 1);
+
+        RocksCacheStore::cleanup_test_cachestore("cache_delete_chunks");
+
+        Ok(())
+    }
+
+    /// Lookups are tracked by a background task, wait until they reach the TTL buffer
+    async fn wait_for_ttl_buffer_hits(cachestore: &RocksCacheStore, row_id: u64, hits: u32) {
+        for _ in 0..100 {
+            if cachestore
+                .cache_eviction_manager
+                .get_ttl_buffer_hits(row_id)
+                .await
+                == Some(hits)
+            {
+                return;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        panic!(
+            "TTL buffer did not receive {} hits for row {}",
+            hits, row_id
+        );
+    }
+
+    async fn persist_and_read_extended(
+        cachestore: &RocksCacheStore,
+        row_id: u64,
+    ) -> Result<RocksSecondaryIndexValueTTLExtended, CubeError> {
+        cachestore.run_ttl_persist().await?;
+
+        cachestore
+            .store
+            .read_operation_out_of_queue("test_read_extended", move |db_ref| {
+                let cache_schema = CacheItemRocksTable::new(db_ref.clone());
+                for item in cache_schema.scan_index_values(&CacheItemRocksIndex::ByPath)? {
+                    let item = item?;
+                    if item.row_id == row_id {
+                        return Ok(item.extended.expect("must have extended info"));
+                    }
+                }
+
+                Err(CubeError::internal("row not found".to_string()))
+            })
+            .await
+    }
+
+    async fn cache_get_and_persist(
+        cachestore: &RocksCacheStore,
+        path: &str,
+        lookups: u32,
+    ) -> Result<RocksSecondaryIndexValueTTLExtended, CubeError> {
+        let mut row_id = 0;
+        for _ in 0..lookups {
+            row_id = cachestore
+                .cache_get(path.to_string())
+                .await?
+                .expect("must return row")
+                .get_id();
+        }
+
+        wait_for_ttl_buffer_hits(cachestore, row_id, lookups).await;
+        persist_and_read_extended(cachestore, row_id).await
+    }
+
+    #[tokio::test]
+    async fn test_cache_lfu_accumulates_across_persists() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        // log_factor=0 makes every hit increment the counter
+        let config = Config::test("cache_lfu_accumulates").update_config(|mut c| {
+            c.cachestore_cache_lfu_log_factor = 0;
+            c
+        });
+        let (_, cachestore) =
+            RocksCacheStore::prepare_test_cachestore("cache_lfu_accumulates", config);
+
+        let path = "prefix:lfu-key";
+        cachestore
+            .cache_set(
+                CacheItem::new(path.to_string(), Some(3600), "value".to_string()),
+                false,
+            )
+            .await?;
+
+        assert_eq!(
+            cache_get_and_persist(&cachestore, path, 5).await?.lfu,
+            LFU_INIT_VAL + 5
+        );
+        assert_eq!(
+            cache_get_and_persist(&cachestore, path, 3).await?.lfu,
+            LFU_INIT_VAL + 8
+        );
+
+        RocksCacheStore::cleanup_test_cachestore("cache_lfu_accumulates");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cache_lfu_does_not_decay_while_buffered() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let config = Config::test("cache_lfu_buffered_decay").update_config(|mut c| {
+            c.cachestore_cache_lfu_log_factor = 0;
+            c.cachestore_cache_lfu_decay_time = 60;
+            c
+        });
+        let (_, cachestore) =
+            RocksCacheStore::prepare_test_cachestore("cache_lfu_buffered_decay", config);
+
+        let path = "prefix:lfu-key";
+        cachestore
+            .cache_set(
+                CacheItem::new(path.to_string(), Some(3600), "value".to_string()),
+                false,
+            )
+            .await?;
+
+        assert_eq!(
+            cache_get_and_persist(&cachestore, path, 1).await?.lfu,
+            LFU_INIT_VAL + 1
+        );
+
+        // The key is hit right away and keeps being hit for 3 hours before the next persist
+        let row_id = cachestore
+            .cache_get(path.to_string())
+            .await?
+            .expect("must return row")
+            .get_id();
+        wait_for_ttl_buffer_hits(&cachestore, row_id, 1).await;
+        cachestore
+            .cache_eviction_manager
+            .set_ttl_buffer_last_access(
+                row_id,
+                (Utc::now() + chrono::Duration::hours(3)).encode_value_as_u32()?,
+            )
+            .await;
+
+        assert_eq!(
+            persist_and_read_extended(&cachestore, row_id).await?.lfu,
+            LFU_INIT_VAL + 2
+        );
+
+        RocksCacheStore::cleanup_test_cachestore("cache_lfu_buffered_decay");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cache_eviction_removes_expired_keys_from_ttl_buffer() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "cache_eviction_ttl_buffer",
+            Config::test("cache_eviction_ttl_buffer"),
+        );
+
+        let path = "prefix:expiring-key";
+        cachestore
+            .cache_set(
+                CacheItem::new(path.to_string(), Some(1), "value".to_string()),
+                false,
+            )
+            .await?;
+
+        let row_id = cachestore
+            .cache_get(path.to_string())
+            .await?
+            .expect("must return row")
+            .get_id();
+        wait_for_ttl_buffer_hits(&cachestore, row_id, 1).await;
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        // The first run loads stats and deletes expired keys
+        match cachestore.run_eviction().await? {
+            EvictionResult::InProgress(status) => panic!("unexpected status: {}", status),
+            EvictionResult::Finished(stats) => assert_eq!(stats.total_keys_removed, 1),
+        };
+
+        for _ in 0..100 {
+            if cachestore
+                .cache_eviction_manager
+                .get_ttl_buffer_hits(row_id)
+                .await
+                .is_none()
+            {
+                RocksCacheStore::cleanup_test_cachestore("cache_eviction_ttl_buffer");
+
+                return Ok(());
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        panic!("Evicted row {} was not removed from the TTL buffer", row_id);
+    }
+
+    #[tokio::test]
+    async fn test_cache_persist_keeps_raw_size_of_overwritten_value() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "cache_persist_raw_size",
+            Config::test("cache_persist_raw_size"),
+        );
+
+        let path = "prefix:raw-size-key";
+        cachestore
+            .cache_set(
+                CacheItem::new(path.to_string(), Some(3600), "a".repeat(100)),
+                false,
+            )
+            .await?;
+
+        let small = cache_get_and_persist(&cachestore, path, 1).await?;
+        assert_eq!(small.raw_size, CACHE_ITEM_SIZE_WITHOUT_VALUE + 100);
+
+        // A lookup is buffered, then the value is overwritten before the next persist
+        let row_id = cachestore
+            .cache_get(path.to_string())
+            .await?
+            .expect("must return row")
+            .get_id();
+        wait_for_ttl_buffer_hits(&cachestore, row_id, 1).await;
+
+        cachestore
+            .cache_set(
+                CacheItem::new(path.to_string(), Some(3600), "a".repeat(10_000)),
+                false,
+            )
+            .await?;
+
+        let overwritten = persist_and_read_extended(&cachestore, row_id).await?;
+        assert_eq!(overwritten.raw_size, CACHE_ITEM_SIZE_WITHOUT_VALUE + 10_000);
+
+        RocksCacheStore::cleanup_test_cachestore("cache_persist_raw_size");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_truncate() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "cachestore_truncate",
+            Config::test("cachestore_truncate"),
+        );
+
+        // Populate both the cache and the queue tables.
+        cachestore
+            .cache_set(
+                CacheItem::new("prefix:k1".to_string(), Some(60), "v1".to_string()),
+                false,
+            )
+            .await?;
+        cachestore
+            .cache_set(
+                CacheItem::new("prefix:k2".to_string(), Some(60), "v2".to_string()),
+                false,
+            )
+            .await?;
+        cachestore
+            .queue_add(QueueAddPayload {
+                path: "queue:p1".to_string(),
+                value: "qv1".to_string(),
+                priority: 0,
+                orphaned: None,
+                process_id: None,
+                exclusive: false,
+                external_id: None,
+            })
+            .await?;
+
+        assert_eq!(cachestore.cache_all(None).await?.len(), 2);
+        assert_eq!(cachestore.queue_all(None).await?.len(), 1);
+
+        // Low-level whole-store wipe (no per-row reads).
+        cachestore.truncate().await?;
+
+        assert_eq!(cachestore.cache_all(None).await?.len(), 0);
+        assert_eq!(cachestore.queue_all(None).await?.len(), 0);
+
+        // The emptied store must remain usable (migration metadata re-seeded,
+        // sequence counters reset).
+        assert_eq!(
+            cachestore
+                .cache_set(
+                    CacheItem::new("prefix:again".to_string(), Some(60), "v".to_string()),
+                    false
+                )
+                .await?,
+            true
+        );
+        assert_eq!(cachestore.cache_all(None).await?.len(), 1);
+
+        RocksCacheStore::cleanup_test_cachestore("cachestore_truncate");
 
         Ok(())
     }
@@ -2202,6 +2921,128 @@ mod tests {
         Ok(())
     }
 
+    /// Returns how many small and large keys survive the eviction.
+    async fn run_size_limit_eviction(
+        name: &str,
+        policy: CacheEvictionPolicy,
+        size_classes: Vec<u32>,
+    ) -> Result<(usize, usize), CubeError> {
+        init_test_logger().await;
+
+        let config = Config::test(name).update_config(|mut config| {
+            config.cachestore_cache_max_size = 1 << 20;
+            config.cachestore_cache_max_keys = 100_000;
+            // keep inserts from forcing an eviction, the test runs it explicitly
+            config.cachestore_cache_threshold_to_force_eviction = 100;
+            // evict exactly the overflow
+            config.cachestore_cache_eviction_below_threshold = 1;
+            config.cachestore_cache_policy = policy;
+            config.cachestore_cache_eviction_size_classes = size_classes;
+
+            config
+        });
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(name, config);
+
+        for i in 0..50 {
+            cachestore
+                .cache_set(
+                    CacheItem::new(format!("touch:{}", i), Some(3600), "1".to_string()),
+                    false,
+                )
+                .await?;
+        }
+
+        // LRU has a precision of one second
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        for i in 0..8 {
+            cachestore
+                .cache_set(
+                    CacheItem::new(format!("result:{}", i), Some(3600), "a".repeat(300 << 10)),
+                    false,
+                )
+                .await?;
+        }
+
+        // the first run loads stats, the second one evicts
+        for _ in 0..2 {
+            cachestore.run_eviction().await?;
+        }
+
+        let small = cachestore.cache_keys("touch:".to_string()).await?.len();
+        let large = cachestore.cache_keys("result:".to_string()).await?.len();
+
+        RocksCacheStore::cleanup_test_cachestore(name);
+
+        Ok((small, large))
+    }
+
+    #[tokio::test]
+    async fn test_size_limit_eviction_with_size_classes() -> Result<(), CubeError> {
+        let (small, large) = run_size_limit_eviction(
+            "test_size_limit_eviction_with_size_classes",
+            CacheEvictionPolicy::AllKeysLru,
+            vec![1 << 10],
+        )
+        .await?;
+
+        assert_eq!(small, 50);
+        assert_eq!(large, 3);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_size_limit_eviction_without_size_classes() -> Result<(), CubeError> {
+        let (small, large) = run_size_limit_eviction(
+            "test_size_limit_eviction_without_size_classes",
+            CacheEvictionPolicy::AllKeysLru,
+            vec![],
+        )
+        .await?;
+
+        // plain LRU drops the older small keys first, although together they free under 9 KB
+        assert_eq!(small, 0);
+        assert_eq!(large, 3);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_size_limit_eviction_sampled_with_size_classes() -> Result<(), CubeError> {
+        let (small_with, large_with) = run_size_limit_eviction(
+            "test_size_limit_eviction_sampled_with_size_classes",
+            CacheEvictionPolicy::SampledLru,
+            vec![1 << 10],
+        )
+        .await?;
+        let (small_without, large_without) = run_size_limit_eviction(
+            "test_size_limit_eviction_sampled_without_size_classes",
+            CacheEvictionPolicy::SampledLru,
+            vec![],
+        )
+        .await?;
+
+        // Sampling evicts one key per sample, so the order is best-effort. Both runs scan the
+        // same keys in the same order; with classes a sample gives up its large key instead
+        // of the older small one.
+        assert!(
+            small_with > small_without,
+            "small keys left: {} with classes, {} without",
+            small_with,
+            small_without
+        );
+        assert!(
+            large_with < large_without,
+            "large keys left: {} with classes, {} without",
+            large_with,
+            large_without
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn test_filter_to_cancel() {
         let now = Utc::now();
@@ -2424,49 +3265,272 @@ mod tests {
             assert!(res.unwrap().added);
         }
 
-        // external_id exceeding max length should fail
-        {
-            let long_id = "x".repeat(QUEUE_ITEM_EXTERNAL_ID_MAX_LEN + 1);
-            let res = cachestore
+        RocksCacheStore::cleanup_test_cachestore("test_queue_add_validations");
+
+        Ok(())
+    }
+
+    async fn assert_queue_item_status(
+        cachestore: &Arc<RocksCacheStore>,
+        key: &str,
+        status: QueueItemStatus,
+        with_heartbeat: bool,
+    ) -> Result<(), CubeError> {
+        let item = cachestore
+            .queue_all(None)
+            .await?
+            .into_iter()
+            .find(|row| row.item.get_row().get_key() == key)
+            .expect("queue item must exist");
+
+        assert_eq!(item.item.get_row().get_status(), &status, "key: {}", key);
+        assert_eq!(
+            item.item.get_row().get_heartbeat().is_some(),
+            with_heartbeat,
+            "heartbeat for key: {}",
+            key
+        );
+
+        Ok(())
+    }
+
+    fn queue_add_and_retrieve_payload(
+        path: &str,
+        value: &str,
+        concurrency: u32,
+    ) -> QueueAddAndRetrievePayload {
+        QueueAddAndRetrievePayload {
+            path: path.to_string(),
+            value: value.to_string(),
+            priority: 0,
+            orphaned: None,
+            process_id: None,
+            exclusive: false,
+            external_id: None,
+            concurrency,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_queue_add_and_retrieve() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_add_and_retrieve",
+            Config::test("test_queue_add_and_retrieve"),
+        );
+
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path1", "v1", 1))
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.payload, Some("v1".to_string()));
+        assert_eq!(res.extra, None);
+        assert_eq!(res.active, vec!["path1".to_string()]);
+        // A claimed item is inserted as active, it was never pending
+        assert_eq!(res.pending, 0);
+
+        assert_queue_item_status(&cachestore, "path1", QueueItemStatus::Active, true).await?;
+
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path2", "v2", 1))
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.payload, None);
+        assert_eq!(res.active, vec!["path1".to_string()]);
+        assert_eq!(res.pending, 1);
+
+        assert_queue_item_status(&cachestore, "path2", QueueItemStatus::Pending, false).await?;
+
+        // The stored value is returned, not the value of this call
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path2", "v2-dup", 2))
+            .await?;
+        assert!(!res.added);
+        assert_eq!(res.payload, Some("v2".to_string()));
+        assert_eq!(res.pending, 0);
+
+        let mut active = res.active;
+        active.sort();
+        assert_eq!(active, vec!["path1".to_string(), "path2".to_string()]);
+
+        assert_queue_item_status(&cachestore, "path2", QueueItemStatus::Active, true).await?;
+
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path1", "v1", 5))
+            .await?;
+        assert!(!res.added);
+        assert_eq!(res.payload, None);
+        assert_eq!(res.pending, 0);
+        assert_eq!(res.active.len(), 2);
+
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path3", "v3", 0))
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.payload, None);
+        assert_eq!(res.pending, 1);
+
+        assert_queue_item_status(&cachestore, "path3", QueueItemStatus::Pending, false).await?;
+
+        let res = cachestore
+            .queue_add(QueueAddPayload {
+                path: "prefix:path4".to_string(),
+                value: "v4".to_string(),
+                priority: 0,
+                orphaned: None,
+                process_id: None,
+                exclusive: false,
+                external_id: None,
+            })
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.pending, 2);
+
+        assert_queue_item_status(&cachestore, "path4", QueueItemStatus::Pending, false).await?;
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_add_and_retrieve");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_queue_add_and_retrieve_backlog() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_add_and_retrieve_backlog",
+            Config::test("test_queue_add_and_retrieve_backlog"),
+        );
+
+        for path in ["prefix:path1", "prefix:path2"] {
+            cachestore
                 .queue_add(QueueAddPayload {
-                    path: "prefix:path5".to_string(),
-                    value: "v5".to_string(),
+                    path: path.to_string(),
+                    value: "v".to_string(),
                     priority: 0,
                     orphaned: None,
                     process_id: None,
                     exclusive: false,
-                    external_id: Some(long_id),
-                })
-                .await;
-            assert!(res.is_err(), "external_id exceeding max length should fail");
-            assert!(res
-                .unwrap_err()
-                .to_string()
-                .contains("external_id exceeds maximum allowed length"));
-        }
-
-        // process_id exceeding max length should fail
-        {
-            let long_id = "x".repeat(QUEUE_ITEM_PROCESS_ID_MAX_LEN + 1);
-            let res = cachestore
-                .queue_add(QueueAddPayload {
-                    path: "prefix:path6".to_string(),
-                    value: "v6".to_string(),
-                    priority: 0,
-                    orphaned: None,
-                    process_id: Some(long_id),
-                    exclusive: false,
                     external_id: None,
                 })
-                .await;
-            assert!(res.is_err(), "process_id exceeding max length should fail");
-            assert!(res
-                .unwrap_err()
-                .to_string()
-                .contains("process_id exceeds maximum allowed length"));
+                .await?;
         }
 
-        RocksCacheStore::cleanup_test_cachestore("test_queue_add_validations");
+        // Every concurrency slot is free, but claiming would leave the 2 pending items
+        // a single slot to share, so the item takes its place in the backlog instead
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path3", "v3", 2))
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.payload, None);
+        assert_eq!(res.active, Vec::<String>::new());
+        assert_eq!(res.pending, 3);
+
+        assert_queue_item_status(&cachestore, "path3", QueueItemStatus::Pending, false).await?;
+
+        // A slot is left over for every one of the 3 pending items, nothing is jumped over
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path4", "v4", 4))
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.payload, Some("v4".to_string()));
+        assert_eq!(res.active, vec!["path4".to_string()]);
+        assert_eq!(res.pending, 3);
+
+        assert_queue_item_status(&cachestore, "path4", QueueItemStatus::Active, true).await?;
+
+        // The very same budget declines the next claim, the slot it took is now busy
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path5", "v5", 4))
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.payload, None);
+        assert_eq!(res.active, vec!["path4".to_string()]);
+        assert_eq!(res.pending, 4);
+
+        assert_queue_item_status(&cachestore, "path5", QueueItemStatus::Pending, false).await?;
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_add_and_retrieve_backlog");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_queue_add_and_retrieve_exclusive() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_add_and_retrieve_excl",
+            Config::test("test_queue_add_and_retrieve_excl"),
+        );
+
+        // The process_id of a brand new item is the process_id of the caller,
+        // the exclusive flag can never block the claim on insert
+        let res = cachestore
+            .queue_add_and_retrieve(QueueAddAndRetrievePayload {
+                process_id: Some("process-a".to_string()),
+                exclusive: true,
+                ..queue_add_and_retrieve_payload("prefix:path1", "v1", 1)
+            })
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.payload, Some("v1".to_string()));
+
+        let res = cachestore
+            .queue_add_and_retrieve(QueueAddAndRetrievePayload {
+                process_id: Some("process-a".to_string()),
+                exclusive: true,
+                ..queue_add_and_retrieve_payload("prefix:path2", "v2", 1)
+            })
+            .await?;
+        assert!(res.added);
+        assert_eq!(res.payload, None);
+
+        let res = cachestore
+            .queue_add_and_retrieve(QueueAddAndRetrievePayload {
+                process_id: Some("process-b".to_string()),
+                exclusive: true,
+                ..queue_add_and_retrieve_payload("prefix:path2", "v2", 5)
+            })
+            .await?;
+        assert!(!res.added);
+        assert_eq!(res.payload, None);
+        assert_queue_item_status(&cachestore, "path2", QueueItemStatus::Pending, false).await?;
+
+        // Reachable without the EXCLUSIVE keyword, because the item itself is exclusive
+        let res = cachestore
+            .queue_add_and_retrieve(queue_add_and_retrieve_payload("prefix:path2", "v2", 5))
+            .await;
+        assert!(res.is_err(), "expected an error, actual: {:?}", res);
+        assert!(res.unwrap_err().to_string().contains("process_id"));
+        assert_eq!(cachestore.queue_all(None).await?.len(), 2);
+        assert_queue_item_status(&cachestore, "path2", QueueItemStatus::Pending, false).await?;
+
+        let res = cachestore
+            .queue_add_and_retrieve(QueueAddAndRetrievePayload {
+                process_id: Some("process-a".to_string()),
+                exclusive: true,
+                ..queue_add_and_retrieve_payload("prefix:path2", "v2", 5)
+            })
+            .await?;
+        assert!(!res.added);
+        assert_eq!(res.payload, Some("v2".to_string()));
+        assert_queue_item_status(&cachestore, "path2", QueueItemStatus::Active, true).await?;
+
+        // An exclusive item without an owner would be inserted straight in the active
+        // status and could never be claimed back
+        let res = cachestore
+            .queue_add_and_retrieve(QueueAddAndRetrievePayload {
+                exclusive: true,
+                ..queue_add_and_retrieve_payload("prefix:path3", "v3", 5)
+            })
+            .await;
+        assert!(res.is_err(), "expected an error, actual: {:?}", res);
+        assert!(res.unwrap_err().to_string().contains("process_id"));
+        assert_eq!(cachestore.queue_all(None).await?.len(), 2);
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_add_and_retrieve_excl");
 
         Ok(())
     }
@@ -2571,6 +3635,352 @@ mod tests {
         assert!(res.unwrap().added);
 
         RocksCacheStore::cleanup_test_cachestore("test_queue_add_none_ext_rebuild");
+
+        Ok(())
+    }
+
+    fn queue_add_payload(path: &str) -> QueueAddPayload {
+        QueueAddPayload {
+            path: path.to_string(),
+            value: "payload".to_string(),
+            priority: 0,
+            orphaned: None,
+            process_id: None,
+            exclusive: false,
+            external_id: None,
+        }
+    }
+
+    fn queue_result_value(response: Option<QueueResultResponse>) -> Option<String> {
+        match response {
+            Some(QueueResultResponse::Success { value, .. }) => value,
+            None => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_queue_result_blocking_multiple_waiters() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_result_blocking_multiple_waiters",
+            Config::test("test_queue_result_blocking_multiple_waiters"),
+        );
+        // send() fails without a live receiver
+        let (sender, _receiver) = tokio::sync::broadcast::channel(16);
+        cachestore.add_listener(sender).await;
+
+        let id = cachestore
+            .queue_add(QueueAddPayload {
+                external_id: Some("ext-1".to_string()),
+                ..queue_add_payload("prefix:path1")
+            })
+            .await?
+            .id;
+
+        let waiter = || {
+            let cachestore = cachestore.clone();
+            tokio::spawn(async move {
+                cachestore
+                    .queue_result_blocking(QueueKey::ById(id), 5000)
+                    .await
+            })
+        };
+        let waiter_1 = waiter();
+        let waiter_2 = waiter();
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            cachestore
+                .queue_ack(QueueKey::ById(id), Some("result".to_string()))
+                .await?
+        );
+
+        for waiter in [waiter_1, waiter_2] {
+            assert_eq!(
+                waiter.await.unwrap()?,
+                Some(QueueResultResponse::Success {
+                    value: Some("result".to_string()),
+                    id,
+                    external_id: Some("ext-1".to_string()),
+                })
+            );
+        }
+
+        // Consumed by the waiters, but kept until GC
+        assert_eq!(
+            cachestore
+                .queue_result(QueueKey::ByPath("prefix:path1".to_string()), None)
+                .await?,
+            None
+        );
+        assert_eq!(
+            queue_result_value(cachestore.queue_result(QueueKey::ById(id), None).await?),
+            Some("result".to_string())
+        );
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_result_blocking_multiple_waiters");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_queue_result_blocking_by_path_removed() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_result_blocking_by_path_removed",
+            Config::test("test_queue_result_blocking_by_path_removed"),
+        );
+
+        let err = cachestore
+            .queue_result_blocking(QueueKey::ByPath("prefix:path1".to_string()), 1000)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("was removed"), "{}", err.message);
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_result_blocking_by_path_removed");
+
+        Ok(())
+    }
+
+    fn queue_add_orphaned_payload(path: &str, orphaned: Option<u32>) -> QueueAddPayload {
+        QueueAddPayload {
+            path: path.to_string(),
+            value: "v".to_string(),
+            priority: 0,
+            orphaned,
+            process_id: None,
+            exclusive: false,
+            external_id: None,
+        }
+    }
+
+    async fn queue_item_by_key(
+        cachestore: &Arc<RocksCacheStore>,
+        key: &str,
+    ) -> Result<IdRow<QueueItem>, CubeError> {
+        Ok(cachestore
+            .queue_all(None)
+            .await?
+            .into_iter()
+            .find(|row| row.item.get_row().get_key() == key)
+            .expect("queue item must exist")
+            .item)
+    }
+
+    #[test]
+    fn test_queue_item_expire_is_never_shorter_with_orphaned() {
+        let without = QueueItem::new(
+            "prefix:k".to_string(),
+            QueueItemStatus::Pending,
+            0,
+            None,
+            None,
+            false,
+            None,
+        );
+        let with = QueueItem::new(
+            "prefix:k".to_string(),
+            QueueItemStatus::Pending,
+            0,
+            Some(120),
+            None,
+            false,
+            None,
+        );
+
+        assert!(with.get_expire() >= without.get_expire());
+    }
+
+    #[test]
+    fn test_queue_item_touch_skips_while_deadline_is_far() {
+        let item = |orphaned: u32| {
+            QueueItem::new(
+                "prefix:k".to_string(),
+                QueueItemStatus::Pending,
+                0,
+                Some(orphaned),
+                None,
+                false,
+                None,
+            )
+        };
+
+        // A full timeout is still left: polling waiters must not rewrite the row on every add
+        assert_eq!(item(900).touch_orphaned(600), None);
+
+        // Less than a full timeout left: written, and at least a full timeout is left again
+        let mut due = item(590);
+        assert!(due.touch_orphaned(600).is_some());
+        assert!(due.get_orphaned().unwrap() >= chrono::Utc::now() + chrono::Duration::seconds(600));
+        // so the poll right after it is skipped
+        assert_eq!(due.touch_orphaned(600), None);
+    }
+
+    #[tokio::test]
+    async fn test_queue_add_touches_orphaned() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_add_touches_orphaned",
+            Config::test("test_queue_add_touches_orphaned"),
+        );
+
+        let res = cachestore
+            .queue_add(queue_add_orphaned_payload("prefix:touched", Some(0)))
+            .await?;
+        assert!(res.added);
+        // Seconds precision on disk, so let the zero deadline pass for sure
+        Delay::new(Duration::from_millis(1100)).await;
+
+        let to_cancel = cachestore
+            .queue_to_cancel("prefix".to_string(), Some(120_000), None)
+            .await?;
+        assert_eq!(to_cancel.len(), 1, "an item nobody waits for is orphaned");
+
+        // A waiter adding it again pushes the deadline forward instead of being ignored
+        let before = queue_item_by_key(&cachestore, "touched").await?;
+        let res = cachestore
+            .queue_add(queue_add_orphaned_payload("prefix:touched", Some(600)))
+            .await?;
+        assert!(!res.added);
+        assert_eq!(res.id, before.get_id());
+
+        let after = queue_item_by_key(&cachestore, "touched").await?;
+        let deadline = after
+            .get_row()
+            .get_orphaned()
+            .expect("touched item has a deadline");
+        assert!(deadline > chrono::Utc::now() + chrono::Duration::seconds(500));
+        assert!(*after.get_row().get_expire() >= deadline + chrono::Duration::hours(2));
+
+        let to_cancel = cachestore
+            .queue_to_cancel("prefix".to_string(), Some(120_000), None)
+            .await?;
+        assert!(to_cancel.is_empty(), "a touched item is not orphaned");
+
+        // A shorter timeout never pulls the deadline back
+        cachestore
+            .queue_add(queue_add_orphaned_payload("prefix:touched", Some(0)))
+            .await?;
+        let again = queue_item_by_key(&cachestore, "touched").await?;
+        assert_eq!(
+            again.get_row().get_orphaned(),
+            after.get_row().get_orphaned()
+        );
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_add_touches_orphaned");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_queue_add_without_orphaned_does_not_touch() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_add_without_orphaned_does_not_touch",
+            Config::test("test_queue_add_without_orphaned_does_not_touch"),
+        );
+
+        cachestore
+            .queue_add(queue_add_orphaned_payload("prefix:untouched", None))
+            .await?;
+        let before = queue_item_by_key(&cachestore, "untouched").await?;
+
+        cachestore
+            .queue_add(queue_add_orphaned_payload("prefix:untouched", None))
+            .await?;
+        let after = queue_item_by_key(&cachestore, "untouched").await?;
+        assert_eq!(before.get_row(), after.get_row());
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_add_without_orphaned_does_not_touch");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_queue_add_touch_extends_payload_expire() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_add_touch_extends_payload_expire",
+            Config::test("test_queue_add_touch_extends_payload_expire"),
+        );
+
+        let res = cachestore
+            .queue_add(queue_add_orphaned_payload("prefix:long_wait", Some(0)))
+            .await?;
+        let created_expire = queue_item_by_key(&cachestore, "long_wait")
+            .await?
+            .get_row()
+            .get_expire()
+            .clone();
+
+        // Past the item's own expiry, so both the item and its payload have to move
+        cachestore
+            .queue_add(queue_add_orphaned_payload(
+                "prefix:long_wait",
+                Some(5 * 60 * 60),
+            ))
+            .await?;
+
+        let item = queue_item_by_key(&cachestore, "long_wait").await?;
+        assert!(*item.get_row().get_expire() > created_expire);
+
+        let id = res.id;
+        let payload = cachestore
+            .read_operation_queue("test_payload_expire", move |db_ref| {
+                QueueItemPayloadRocksTable::new(db_ref).get_row(id)
+            })
+            .await?
+            .expect("payload must exist");
+        assert_eq!(payload.get_row().get_expire(), item.get_row().get_expire());
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_add_touch_extends_payload_expire");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_queue_add_and_retrieve_touches_then_claims() -> Result<(), CubeError> {
+        init_test_logger().await;
+
+        let (_, cachestore) = RocksCacheStore::prepare_test_cachestore(
+            "test_queue_add_and_retrieve_touches_then_claims",
+            Config::test("test_queue_add_and_retrieve_touches_then_claims"),
+        );
+
+        // Pending: no concurrency left for it
+        let res = cachestore
+            .queue_add_and_retrieve(QueueAddAndRetrievePayload {
+                orphaned: Some(0),
+                ..queue_add_and_retrieve_payload("prefix:claimed", "v", 0)
+            })
+            .await?;
+        assert!(res.added);
+        assert_queue_item_status(&cachestore, "claimed", QueueItemStatus::Pending, false).await?;
+
+        // Added again with room to run: touched and claimed in the same write
+        let res = cachestore
+            .queue_add_and_retrieve(QueueAddAndRetrievePayload {
+                orphaned: Some(600),
+                ..queue_add_and_retrieve_payload("prefix:claimed", "v", 1)
+            })
+            .await?;
+        assert!(!res.added);
+        assert_eq!(res.payload, Some("v".to_string()));
+
+        assert_queue_item_status(&cachestore, "claimed", QueueItemStatus::Active, true).await?;
+        let item = queue_item_by_key(&cachestore, "claimed").await?;
+        let deadline = item
+            .get_row()
+            .get_orphaned()
+            .expect("touched item has a deadline");
+        assert!(deadline > chrono::Utc::now() + chrono::Duration::seconds(500));
+
+        RocksCacheStore::cleanup_test_cachestore("test_queue_add_and_retrieve_touches_then_claims");
 
         Ok(())
     }

@@ -44,13 +44,21 @@ pub const UPPER_UPPER_BOUND: Boundary = Boundary {
 };
 
 impl PlanSqlTemplates {
-    pub fn try_new(driver_tools: Rc<dyn DriverTools>, external: bool) -> Result<Self, CubeError> {
-        let render = driver_tools.sql_templates()?;
-        Ok(Self {
+    pub fn new(
+        render: Rc<dyn SqlTemplatesRender>,
+        driver_tools: Rc<dyn DriverTools>,
+        external: bool,
+    ) -> Self {
+        Self {
             render,
             driver_tools,
             external,
-        })
+        }
+    }
+
+    pub fn try_new(driver_tools: Rc<dyn DriverTools>, external: bool) -> Result<Self, CubeError> {
+        let render = driver_tools.sql_templates()?;
+        Ok(Self::new(render, driver_tools, external))
     }
 
     pub fn convert_tz(&self, field: String) -> Result<String, CubeError> {
@@ -86,6 +94,10 @@ impl PlanSqlTemplates {
 
     pub fn timestamp_precision(&self) -> Result<u32, CubeError> {
         self.driver_tools.timestamp_precision()
+    }
+
+    pub fn should_reuse_params(&self) -> Result<bool, CubeError> {
+        self.driver_tools.should_reuse_params()
     }
 
     pub fn time_stamp_cast(&self, field: String) -> Result<String, CubeError> {
@@ -131,8 +143,8 @@ impl PlanSqlTemplates {
         self.driver_tools.hll_init(sql)
     }
 
-    pub fn hll_merge(&self, sql: String) -> Result<String, CubeError> {
-        self.driver_tools.hll_merge(sql)
+    pub fn hll_merge_only(&self, sql: String) -> Result<String, CubeError> {
+        self.driver_tools.hll_merge_only(sql)
     }
 
     pub fn hll_cardinality_merge(&self, sql: String) -> Result<String, CubeError> {
@@ -194,10 +206,15 @@ impl PlanSqlTemplates {
     pub fn quote_identifier(&self, column_name: &str) -> Result<String, CubeError> {
         let quote = self.render.get_template("quotes/identifiers")?;
         let escape = self.render.get_template("quotes/escape")?;
+        let column_name = if escape.starts_with('\\') {
+            column_name.replace('\\', "\\\\")
+        } else {
+            column_name.to_string()
+        };
         Ok(format!(
             "{}{}{}",
             quote,
-            column_name.replace(quote, escape),
+            column_name.replace(quote.as_str(), escape),
             quote
         ))
     }
@@ -236,6 +253,24 @@ impl PlanSqlTemplates {
         self.render.render_template(
             "expressions/is_null",
             context! { expr => expr, negate => negate },
+        )
+    }
+
+    pub fn window_function(
+        &self,
+        fun_call: &str,
+        partition_by_concat: &str,
+        order_by_concat: &str,
+        window_frame: &str,
+    ) -> Result<String, CubeError> {
+        self.render.render_template(
+            "expressions/window_function",
+            context! {
+                fun_call => fun_call,
+                partition_by_concat => partition_by_concat,
+                order_by_concat => order_by_concat,
+                window_frame => window_frame,
+            },
         )
     }
 
@@ -288,8 +323,21 @@ impl PlanSqlTemplates {
         )
     }
 
+    /// The type a cast has to name to produce a NULL of `sql_type`.
+    pub fn nullable_type(&self, sql_type: &str) -> Result<String, CubeError> {
+        if !self.render.contains_template("types/nullable") {
+            return Ok(sql_type.to_string());
+        }
+
+        self.render
+            .render_template("types/nullable", context! { data_type => sql_type })
+    }
+
     pub fn cast_to_string(&self, expr: &str) -> Result<String, CubeError> {
         let string_type = self.render.render_template("types/string", context! {})?;
+        // The keys this counts may hold NULLs, and a dialect whose types reject one would
+        // fail the whole query over a key it should simply not count
+        let string_type = self.nullable_type(&string_type)?;
         self.cast(expr, &string_type)
     }
 
@@ -324,6 +372,13 @@ impl PlanSqlTemplates {
     pub fn wrap_segment_select(&self, expr: String) -> Result<String, CubeError> {
         self.render
             .render_template("expressions/wrap_segment_select", context! { expr => expr })
+    }
+
+    pub fn wrap_boolean_dimension(&self, expr: String) -> Result<String, CubeError> {
+        self.render.render_template(
+            "expressions/wrap_boolean_dimension",
+            context! { expr => expr },
+        )
     }
 
     pub fn wrap_segment_filter(&self, expr: String) -> Result<String, CubeError> {
@@ -433,7 +488,8 @@ impl PlanSqlTemplates {
         group_by: Vec<TemplateGroupByColumn>,
         having: Option<String>,
         order_by: Vec<TemplateOrderByColumn>,
-        limit: Option<usize>,
+        // A number, or a param placeholder when the orchestrator substitutes the limit.
+        limit: Option<minijinja::Value>,
         offset: Option<usize>,
         distinct: bool,
         recursive: bool,
@@ -516,6 +572,19 @@ impl PlanSqlTemplates {
         ))
     }
 
+    /// The dialect opts into assembling multi-stage results with UNION ALL +
+    /// GROUP BY by giving the NULL that pads the union branches. It must unify
+    /// with a column of any type, so it is untyped where the dialect allows it.
+    pub fn supports_union_full_key_aggregate(&self) -> bool {
+        self.render
+            .contains_template("tesseract/full_key_aggregate_union_null")
+    }
+
+    pub fn full_key_aggregate_union_null(&self) -> Result<String, CubeError> {
+        self.render
+            .render_template("tesseract/full_key_aggregate_union_null", context! {})
+    }
+
     pub fn supports_full_join(&self) -> bool {
         self.render.contains_template("tesseract/join_types_full")
     }
@@ -561,10 +630,11 @@ impl PlanSqlTemplates {
         granularity: &str,
         granularity_offset: &Option<String>,
         minimal_time_unit: &str,
+        series_name: &str,
     ) -> Result<String, CubeError> {
         self.render.render_template(
             "statements/generated_time_series_select",
-            context! {date_from => date_from, date_to => date_to, start => start, end => end, granularity => granularity, granularity_offset => granularity_offset, minimal_time_unit => minimal_time_unit },
+            context! {date_from => date_from, date_to => date_to, start => start, end => end, granularity => granularity, granularity_offset => granularity_offset, minimal_time_unit => minimal_time_unit, series_name => series_name },
         )
     }
     pub fn generated_time_series_with_cte_range_source(
@@ -574,6 +644,7 @@ impl PlanSqlTemplates {
         max_name: &str,
         granularity: &str,
         minimal_time_unit: &str,
+        series_name: &str,
     ) -> Result<String, CubeError> {
         self.render.render_template(
             "statements/generated_time_series_with_cte_range_source",
@@ -583,6 +654,7 @@ impl PlanSqlTemplates {
                 max_name => max_name,
                 granularity => granularity,
                 minimal_time_unit => minimal_time_unit,
+                series_name => series_name,
             },
         )
     }
@@ -722,6 +794,36 @@ impl PlanSqlTemplates {
         )
     }
 
+    /// The dialect's own form of an IN list over a time member, for a dialect
+    /// that cannot compare one with a plain IN. `None` when the dialect has
+    /// none and the generic IN applies.
+    pub fn time_in_where(
+        &self,
+        column: String,
+        values: &[String],
+        is_null_check: bool,
+        negated: bool,
+    ) -> Result<Option<String>, CubeError> {
+        let template = if negated {
+            "filters/time_not_in"
+        } else {
+            "filters/time_in"
+        };
+        if !self.render.contains_template(template) {
+            return Ok(None);
+        }
+        self.render
+            .render_template(
+                template,
+                context! {
+                    is_null_check => self.additional_null_check(is_null_check, &column)?,
+                    values => values,
+                    column => column,
+                },
+            )
+            .map(Some)
+    }
+
     pub fn or_is_null_check(&self, column: String) -> Result<String, CubeError> {
         self.render.render_template(
             &"filters/or_is_null_check",
@@ -803,9 +905,56 @@ impl PlanSqlTemplates {
             .render_template(&"tesseract/bool_param_cast", context! { expr => expr })
     }
 
-    pub fn number_param_cast(&self, expr: &str) -> Result<String, CubeError> {
+    /// `is_integer` lets a dialect cast whole-number values to an integer type,
+    /// keeping them exact and comparable with integer columns without coercing the column.
+    pub fn number_param_cast(&self, expr: &str, is_integer: bool) -> Result<String, CubeError> {
+        self.render.render_template(
+            &"tesseract/number_param_cast",
+            context! { expr => expr, is_integer => is_integer },
+        )
+    }
+
+    pub fn time_in_list_column_cast(&self, expr: &str) -> Result<String, CubeError> {
+        self.render.render_template(
+            &"tesseract/time_in_list_column_cast",
+            context! { expr => expr },
+        )
+    }
+
+    pub fn time_in_list_param_cast(&self, expr: &str) -> Result<String, CubeError> {
+        self.render.render_template(
+            &"tesseract/time_in_list_param_cast",
+            context! { expr => expr },
+        )
+    }
+
+    /// A dialect that cannot compare a time member with a bare string value
+    /// parses the value; the rest compare it as it is.
+    pub fn time_param_cast(&self, expr: &str) -> Result<String, CubeError> {
+        const TEMPLATE_NAME: &str = "tesseract/time_param_cast";
+
+        if !self.render.contains_template(TEMPLATE_NAME) {
+            return Ok(expr.to_string());
+        }
         self.render
-            .render_template(&"tesseract/number_param_cast", context! { expr => expr })
+            .render_template(TEMPLATE_NAME, context! { expr => expr })
+    }
+
+    pub fn like_escape_char(&self) -> Result<Option<char>, CubeError> {
+        const TEMPLATE_NAME: &str = "filters/like_escape_char";
+
+        if !self.render.contains_template(TEMPLATE_NAME) {
+            return Ok(None);
+        }
+
+        let rendered = self.render.render_template(TEMPLATE_NAME, context! {})?;
+        let mut characters = rendered.chars();
+        match (characters.next(), characters.next()) {
+            (Some(character), None) => Ok(Some(character)),
+            _ => Err(CubeError::internal(format!(
+                "{TEMPLATE_NAME} must render exactly one character"
+            ))),
+        }
     }
 
     pub fn additional_null_check(&self, need: bool, column: &String) -> Result<String, CubeError> {
@@ -879,6 +1028,41 @@ mod tests {
         let render = MockSqlTemplatesRender::try_new(t).unwrap();
         let driver_tools = Rc::new(MockDriverTools::with_sql_templates(render));
         PlanSqlTemplates::try_new(driver_tools, false).unwrap()
+    }
+
+    #[test]
+    fn test_quote_identifier_doubles_the_quote() {
+        let templates =
+            plan_templates_with(vec![("quotes/identifiers", "`"), ("quotes/escape", "``")]);
+
+        assert_eq!(templates.quote_identifier("a`b\\").unwrap(), "`a``b\\`");
+    }
+
+    #[test]
+    fn test_quote_identifier_escapes_backslashes_before_a_backslash_escaped_quote() {
+        let templates =
+            plan_templates_with(vec![("quotes/identifiers", "`"), ("quotes/escape", "\\`")]);
+
+        assert_eq!(templates.quote_identifier("a`b").unwrap(), "`a\\`b`");
+        assert_eq!(templates.quote_identifier("a\\`b").unwrap(), "`a\\\\\\`b`");
+        assert_eq!(templates.quote_identifier("a\\").unwrap(), "`a\\\\`");
+    }
+
+    #[test]
+    fn test_nullable_type_is_the_type_itself_where_the_dialect_names_nothing() {
+        let templates = plan_templates_with(vec![]);
+
+        assert_eq!(templates.nullable_type("integer").unwrap(), "integer");
+    }
+
+    #[test]
+    fn test_nullable_type_is_the_form_the_dialect_names() {
+        let templates = plan_templates_with(vec![("types/nullable", "Nullable({{ data_type }})")]);
+
+        assert_eq!(
+            templates.nullable_type("integer").unwrap(),
+            "Nullable(integer)"
+        );
     }
 
     #[test]

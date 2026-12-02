@@ -16,21 +16,24 @@ on:
       - 'rust/cube/**'
       - 'rust/cubesql/**'
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     name: Check fmt/clippy
     container:
-      image: cubejs/rust-cross:x86_64-unknown-linux-gnu-31072025
+      image: cubejs/rust-cross:x86_64-unknown-linux-gnu-08092026
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.100.0
           # override: true # this is by default on
           rustflags: ""
           components: rustfmt, clippy
@@ -64,7 +67,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # pulls all commits (needed for codecov)
           fetch-depth: 2
@@ -95,15 +98,22 @@ jobs:
           CUBESQL_SQL_PUSH_DOWN: true
           CUBESQL_REWRITE_CACHE: true
           CUBESQL_REWRITE_TIMEOUT: 60
+          # Keeps the node limit guard tests as tight as before the default was raised
+          CUBESQL_REWRITE_MAX_NODES: 10000
         run: |
           cd rust/cubesql
           # See https://github.com/taiki-e/cargo-llvm-cov/blob/main/README.md#get-coverage-of-external-tests
           # shellcheck source=/dev/null
           source <(cargo llvm-cov show-env --export-prefix)
+          # Without these the e2e suite skips itself (e2e/tests/postgres.rs), so its snapshots
+          # would be reported as unreferenced; secrets are not available to fork/Dependabot PRs.
+          if [ -z "$CUBESQL_TESTING_CUBE_TOKEN" ] || [ -z "$CUBESQL_TESTING_CUBE_URL" ]; then
+            rm -rf cubesql/e2e/tests/snapshots
+          fi
           cargo insta test --all-features --workspace --unreferenced reject
           cargo llvm-cov report --lcov --output-path lcov.info
       - name: Upload code coverage
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./rust/cubesql/lcov.info
@@ -137,15 +147,15 @@ jobs:
             target: "aarch64-unknown-linux-gnu"
       fail-fast: false
     container:
-      image: cubejs/rust-cross:${{ matrix.target }}-31072025${{ matrix.python-version != 'fallback' && format('-python-{0}', matrix.python-version) || '' }}
+      image: cubejs/rust-cross:${{ matrix.target }}-08092026${{ matrix.python-version != 'fallback' && format('-python-{0}', matrix.python-version) || '' }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.100.0
           # override: true # this is by default on
           rustflags: ""
           components: rustfmt
@@ -157,25 +167,23 @@ jobs:
           key: cubesql-${{ matrix.target }}
           shared-key: cubesql-${{ matrix.target }}
       - name: Install Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
       - name: Install Yarn
         run: npm install -g yarn
-      - name: Set Yarn version
-        run: yarn policies set-version v1.22.22
       - name: Get yarn cache directory path
         id: yarn-cache-dir-path
-        run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
+        run: echo "dir=$(yarn config get cacheFolder)" >> "$GITHUB_OUTPUT"
       - name: Restore yarn cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
-          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
+          key: ${{ runner.os }}-yarn4-${{ hashFiles('**/yarn.lock') }}
           restore-keys: |
-            ${{ runner.os }}-yarn-
+            ${{ runner.os }}-yarn4-
       - name: Yarn install
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         env:
           CUBESTORE_SKIP_POST_INSTALL: true
         with:
@@ -183,7 +191,7 @@ jobs:
           retry_on: error
           retry_wait_seconds: 15
           timeout_minutes: 20
-          command: yarn install --frozen-lockfile
+          command: yarn install --immutable
       - name: Lerna tsc
         run: yarn tsc
       - name: Build native (fallback)
@@ -194,9 +202,7 @@ jobs:
         run: yarn run native:build-debug
       - name: Setup cross compilation
         if: (matrix.target == 'aarch64-unknown-linux-gnu')
-        uses: allenevans/set-env@v4.0.0
-        with:
-          PYO3_CROSS_PYTHON_VERSION: ${{ matrix.python-version }}
+        run: echo "PYO3_CROSS_PYTHON_VERSION=${{ matrix.python-version }}" >> "$GITHUB_ENV"
       - name: Build native (with Python)
         if: (matrix.python-version != 'fallback')
         env:
@@ -249,45 +255,43 @@ jobs:
             os-version: macos-15-intel
             python-version: "fallback"
           - target: aarch64-apple-darwin
-            os-version: macos-14
+            os-version: macos-15
             python-version: "fallback"
       fail-fast: false
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.100.0
           # override: true # this is by default on
           rustflags: ""
           components: rustfmt
           target: ${{ matrix.target }}
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         if: (matrix.python-version != 'fallback')
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
-      - name: Set Yarn version
-        run: yarn policies set-version v1.22.22
       - name: Get yarn cache directory path
         id: yarn-cache-dir-path
-        run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
+        run: echo "dir=$(yarn config get cacheFolder)" >> "$GITHUB_OUTPUT"
         shell: bash
       - name: Restore yarn cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
-          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
+          key: ${{ runner.os }}-yarn4-${{ hashFiles('**/yarn.lock') }}
           restore-keys: |
-            ${{ runner.os }}-yarn-
+            ${{ runner.os }}-yarn4-
       - name: Yarn install
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         env:
           CUBESTORE_SKIP_POST_INSTALL: true
         with:
@@ -295,7 +299,7 @@ jobs:
           retry_on: error
           retry_wait_seconds: 15
           timeout_minutes: 20
-          command: yarn install --frozen-lockfile
+          command: yarn install --immutable
       - name: Lerna tsc
         run: yarn tsc
       - name: Build native (fallback)
@@ -335,41 +339,39 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Disable rustup update (issue workaround for Windows)
         run: rustup set auto-self-update disable
         shell: bash
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.100.0
           # override: true # this is by default on
           rustflags: ""
           components: rustfmt
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         if: (matrix.python-version != 'fallback')
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
-      - name: Set Yarn version
-        run: yarn policies set-version v1.22.22
       - name: Get yarn cache directory path
         id: yarn-cache-dir-path
-        run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
+        run: echo "dir=$(yarn config get cacheFolder)" >> "$GITHUB_OUTPUT"
         shell: bash
       - name: Restore yarn cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
-          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
+          key: ${{ runner.os }}-yarn4-${{ hashFiles('**/yarn.lock') }}
           restore-keys: |
-            ${{ runner.os }}-yarn-
+            ${{ runner.os }}-yarn4-
       - name: Yarn install
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         env:
           CUBESTORE_SKIP_POST_INSTALL: true
         with:
@@ -377,7 +379,7 @@ jobs:
           retry_on: error
           retry_wait_seconds: 15
           timeout_minutes: 20
-          command: yarn install --frozen-lockfile
+          command: yarn install --immutable
       - name: Lerna tsc
         run: yarn tsc
       - name: Build native (fallback)

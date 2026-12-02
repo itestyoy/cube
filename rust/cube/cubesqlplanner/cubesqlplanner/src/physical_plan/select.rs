@@ -1,10 +1,12 @@
 use super::{Cte, Expr, From, OrderBy, Schema};
 use crate::physical_plan::VisitorContext;
 use crate::planner::filter::Filter;
+use crate::planner::row_limit::MAX_SOURCE_ROW_LIMIT;
 use crate::planner::sql_templates::PlanSqlTemplates;
 use crate::planner::sql_templates::{
     TemplateGroupByColumn, TemplateOrderByColumn, TemplateProjectionColumn,
 };
+use crate::planner::RowLimit;
 use cubenativeutils::CubeError;
 use std::rc::Rc;
 
@@ -24,7 +26,11 @@ impl AliasedExpr {
         templates: &PlanSqlTemplates,
         context: Rc<VisitorContext>,
     ) -> Result<TemplateProjectionColumn, CubeError> {
-        let expr = self.expr.to_sql(templates, context)?;
+        let mut expr = self.expr.to_sql(templates, context)?;
+        // Only the projection is wrapped: a wrapped column in a filter defeats index pruning
+        if self.expr.is_boolean_dimension() {
+            expr = templates.wrap_boolean_dimension(expr)?;
+        }
         let aliased = templates.column_aliased(&expr, &self.alias)?;
         Ok(TemplateProjectionColumn {
             expr,
@@ -45,7 +51,7 @@ pub struct Select {
     pub(super) context: Rc<VisitorContext>,
     pub(super) ctes: Vec<Rc<Cte>>,
     pub(super) is_distinct: bool,
-    pub(super) limit: Option<usize>,
+    pub(super) limit: Option<RowLimit>,
     pub(super) offset: Option<usize>,
     pub(super) schema: Rc<Schema>,
 }
@@ -134,6 +140,15 @@ impl Select {
 
         let from = self.from.to_sql(templates, self.context.clone())?;
 
+        let limit = self.limit.map(|limit| match limit {
+            RowLimit::Value(value) => minijinja::Value::from(value),
+            RowLimit::MaxSourceRowLimit => minijinja::Value::from(
+                self.context
+                    .query_tools()
+                    .allocate_param(MAX_SOURCE_ROW_LIMIT),
+            ),
+        });
+
         let result = templates.select(
             ctes,
             &from,
@@ -142,7 +157,7 @@ impl Select {
             group_by,
             having,
             order_by,
-            self.limit,
+            limit,
             self.offset,
             self.is_distinct,
             recursive,

@@ -70,21 +70,12 @@ class AuroraServerlessMySqlDriver extends BaseDriver {
     return this.dataApi.query('SELECT 1');
   }
 
-  positionBindings(sql) {
-    let questionCount = -1;
-    return sql.replace(/\\?\?/g, (match) => {
-      if (match === '\\?') {
-        return '?';
-      }
-
-      questionCount += 1;
-      return `:b${questionCount}`;
-    });
+  // Has to match the placeholders of `MysqlAuroraServerlessQuery`: `query` binds by these names.
+  param(paramIndex) {
+    return `:b${paramIndex}`;
   }
 
-  async query(query, values) {
-    const sql = this.positionBindings(query);
-
+  namedParameters(values) {
     const parameters = {};
 
     if (values) {
@@ -93,9 +84,13 @@ class AuroraServerlessMySqlDriver extends BaseDriver {
       }
     }
 
+    return parameters;
+  }
+
+  async query(query, values) {
     const result = await this.dataApi.query({
-      sql,
-      parameters
+      sql: query,
+      parameters: this.namedParameters(values)
     });
 
     return result.records;
@@ -130,10 +125,14 @@ class AuroraServerlessMySqlDriver extends BaseDriver {
     const tableName = crypto.randomBytes(10).toString('hex');
 
     const transaction = this.dataApi.transaction()
-      .query(`CREATE TEMPORARY TABLE \`${this.config.database}\`.t_${tableName} AS ${query} LIMIT 0`, values)
+      .query(`CREATE TEMPORARY TABLE \`${this.config.database}\`.t_${tableName} AS ${query} LIMIT 0`, this.namedParameters(values))
       .query(`DESCRIBE \`${this.config.database}\`.t_${tableName}`)
       .query(`DROP TEMPORARY TABLE \`${this.config.database}\`.t_${tableName}`)
-      .rollback((error) => { if (error) throw new Error(error); });
+      .rollback((error) => {
+        if (error) {
+          throw new Error(error);
+        }
+      });
 
     const results = await transaction.commit();
     const columns = results[1].records;
@@ -166,8 +165,10 @@ class AuroraServerlessMySqlDriver extends BaseDriver {
       throw new Error(`${this.constructor} driver supports only rows upload`);
     }
     await this.createTable(table, columns);
+
     try {
       const batchSize = 1000; // TODO make dynamic?
+
       for (let j = 0; j < Math.ceil(tableData.rows.length / batchSize); j++) {
         const currentBatchSize = Math.min(tableData.rows.length - j * batchSize, batchSize);
         const indexArray = Array.from({ length: currentBatchSize }, (v, i) => i);
@@ -197,3 +198,4 @@ class AuroraServerlessMySqlDriver extends BaseDriver {
 }
 
 module.exports = AuroraServerlessMySqlDriver;
+module.exports.AuroraServerlessMySqlDriver = AuroraServerlessMySqlDriver;

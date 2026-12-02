@@ -8,6 +8,9 @@
       "path": "packages/cubejs-client-ws-transport"
     },
     {
+      "path": "packages/cubejs-client-react"
+    },
+    {
       "path": "packages/cubejs-backend-shared"
     },
     {
@@ -45,6 +48,9 @@
     },
     {
       "path": "packages/cubejs-testing"
+    },
+    {
+      "path": "packages/cubejs-testing/cypress"
     },
     {
       "path": "packages/cubejs-druid-driver"
@@ -122,10 +128,10 @@
       "path": "packages/cubejs-testing-drivers"
     },
     {
-      "path": "packages/cubejs-cli"
+      "path": "packages/cubejs-dbt-schema-extension"
     },
     {
-      "path": "packages/cubejs-dbt-schema-extension"
+      "path": "packages/cubejs-model-schema"
     }
   ]
 }

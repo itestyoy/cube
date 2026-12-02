@@ -3,7 +3,6 @@ import { parse } from '@babel/parser';
 import babelGenerator from '@babel/generator';
 import babelTraverse from '@babel/traverse';
 
-import { NativeInstance } from '@cubejs-backend/native';
 import { ValidationTranspiler } from './ValidationTranspiler';
 import { ImportExportTranspiler } from './ImportExportTranspiler';
 import { CubeCheckDuplicatePropTranspiler } from './CubeCheckDuplicatePropTranspiler';
@@ -12,6 +11,8 @@ import { ErrorReporter } from '../ErrorReporter';
 import { LightweightSymbolResolver } from './LightweightSymbolResolver';
 import { LightweightNodeCubeDictionary } from './LightweightNodeCubeDictionary';
 import { IIFETranspiler } from './IIFETranspiler';
+import { MemoKeyTranspiler } from './MemoKeyTranspiler';
+import { TranspilerInterface } from './transpiler.interface';
 import { YamlCompiler } from '../YamlCompiler';
 
 type TransferContent = {
@@ -25,17 +26,22 @@ type TransferContent = {
 const cubeDictionary = new LightweightNodeCubeDictionary();
 const cubeSymbols = new LightweightSymbolResolver();
 const errorsReport = new ErrorReporter(null, []);
-const yamlCompiler = new YamlCompiler(cubeSymbols, cubeDictionary, new NativeInstance(), cubeSymbols);
+const yamlCompiler = new YamlCompiler(cubeSymbols, cubeDictionary, cubeSymbols);
 
-const transpilers = {
+const transpilers: Record<string, TranspilerInterface> = {
   ValidationTranspiler: new ValidationTranspiler(),
   ImportExportTranspiler: new ImportExportTranspiler(),
   CubeCheckDuplicatePropTranspiler: new CubeCheckDuplicatePropTranspiler(),
   CubePropContextTranspiler: new CubePropContextTranspiler(cubeSymbols, cubeDictionary, cubeSymbols),
+  MemoKeyTranspiler: new MemoKeyTranspiler(),
   IIFETranspiler: new IIFETranspiler(),
 };
 
+// The reporter accumulates across calls, so each file gets only the errors and warnings it added
 const transpileJs = (data: TransferContent) => {
+  const errorsBefore = errorsReport.getErrors().length;
+  const warningsBefore = errorsReport.getWarnings().length;
+
   cubeDictionary.setCubeNames(data.cubeNames);
   cubeSymbols.setSymbols(data.cubeSymbols);
 
@@ -62,12 +68,15 @@ const transpileJs = (data: TransferContent) => {
 
   return {
     content,
-    errors: errorsReport.getErrors(),
-    warnings: errorsReport.getWarnings()
+    errors: errorsReport.getErrors().slice(errorsBefore),
+    warnings: errorsReport.getWarnings().slice(warningsBefore)
   };
 };
 
 const transpileYaml = (data: TransferContent) => {
+  const errorsBefore = errorsReport.getErrors().length;
+  const warningsBefore = errorsReport.getWarnings().length;
+
   cubeDictionary.setCubeNames(data.cubeNames);
   cubeSymbols.setSymbols(data.cubeSymbols);
 
@@ -77,12 +86,26 @@ const transpileYaml = (data: TransferContent) => {
 
   return {
     content: transpiledFile?.content || '',
-    errors: errorsReport.getErrors(),
-    warnings: errorsReport.getWarnings()
+    errors: errorsReport.getErrors().slice(errorsBefore),
+    warnings: errorsReport.getWarnings().slice(warningsBefore)
   };
 };
 
+type BulkTransferContent = Omit<TransferContent, 'fileName' | 'content'> & {
+  files: { fileName: string; content: string }[];
+};
+
+// A file that throws gets null: the caller retries it alone to report the error as the per-file call does
+const transpileJsBulk = ({ files, ...shared }: BulkTransferContent) => files.map(({ fileName, content }) => {
+  try {
+    return transpileJs({ ...shared, fileName, content });
+  } catch {
+    return null;
+  }
+});
+
 workerpool.worker({
   transpileJs,
+  transpileJsBulk,
   transpileYaml,
 });

@@ -22,6 +22,7 @@ export const transpiledFieldsPatterns: Array<RegExp> = [
   /^(measures|dimensions)\.[_a-zA-Z][_a-zA-Z0-9]*\.filter\.(exclude|keepOnly|keep_only)$/,
   /^measures\.[_a-zA-Z][_a-zA-Z0-9]*\.grain\.(exclude|keepOnly|keep_only|include)$/,
   /^(measures|dimensions)\.[_a-zA-Z][_a-zA-Z0-9]*\.case\.switch$/,
+  /^measures\.[_a-zA-Z][_a-zA-Z0-9]*\.case\.when\.[0-9]+\.context$/,
   /^dimensions\.[_a-zA-Z][_a-zA-Z0-9]*\.(reduceBy|reduce_by|groupBy|group_by|addGroupBy|add_group_by|key)$/,
   /^(preAggregations|pre_aggregations)\.[_a-zA-Z][_a-zA-Z0-9]*\.indexes\.[_a-zA-Z][_a-zA-Z0-9]*\.columns$/,
   /^(preAggregations|pre_aggregations)\.[_a-zA-Z][_a-zA-Z0-9]*\.(clusteredBy|clustered_by)$/,
@@ -37,7 +38,8 @@ export const transpiledFieldsPatterns: Array<RegExp> = [
   /^excludes$/,
   /^hierarchies\.[_a-zA-Z][_a-zA-Z0-9]*\.levels$/,
   /^cubes\.[0-9]+\.(joinPath|join_path)$/,
-  /^folders\.[0-9]+\.includes\.[0-9]+\.(joinPath|join_path)$/,
+  // A folder's `includes` may hold nested folders, so `join_path` resolves at any depth
+  /^folders\.[0-9]+\.(includes\.[0-9]+\.)+(joinPath|join_path)$/,
   /^(accessPolicy|access_policy)\.[0-9]+\.(rowLevel|row_level)\.filters\.[0-9]+.*\.member$/,
   /^(accessPolicy|access_policy)\.[0-9]+\.(rowLevel|row_level)\.filters\.[0-9]+.*\.values$/,
   /^(accessPolicy|access_policy)\.[0-9]+\.conditions.[0-9]+\.if$/,
@@ -47,6 +49,7 @@ export const transpiledFieldsPatterns: Array<RegExp> = [
   /^(measures|dimensions)\.[_a-zA-Z][_a-zA-Z0-9]*\.mask\.sql$/,
   /^dimensions\.[_a-zA-Z][_a-zA-Z0-9]*\.links\.[0-9]+\.url$/,
   /^dimensions\.[_a-zA-Z][_a-zA-Z0-9]*\.links\.[0-9]+\.params\.[0-9]+\.value$/,
+  /^measures\.[_a-zA-Z][_a-zA-Z0-9]*\.format\.sql$/,
 ];
 
 export const transpiledFields: Set<String> = new Set<String>();
@@ -135,13 +138,17 @@ export class CubePropContextTranspiler implements TranspilerInterface {
    * how nested folders preserve their structure.
    */
   protected viewGroupReferencesVisitor(): TraverseObject {
-    const resolveSymbol = n => this.viewCompiler.resolveSymbol(null, n) ||
+    const resolveSymbol = (n: string) => this.viewCompiler.resolveSymbol(null, n) ||
       this.cubeSymbols.resolveSymbol(null, n) ||
       this.cubeSymbols.isCurrentCube(n);
 
     const keyName = (node: t.ObjectProperty): string | undefined => {
-      if (node.key.type === 'Identifier') return node.key.name;
-      if (node.key.type === 'StringLiteral') return node.key.value;
+      if (node.key.type === 'Identifier') {
+        return node.key.name;
+      }
+      if (node.key.type === 'StringLiteral') {
+        return node.key.value;
+      }
       return undefined;
     };
 
@@ -149,6 +156,7 @@ export class CubePropContextTranspiler implements TranspilerInterface {
       if (!valuePath.isArrayExpression()) {
         return;
       }
+
       for (const element of valuePath.get('elements')) {
         if (element.isObjectExpression()) {
           // Nested view group: recurse into its own `includes` only.
@@ -184,7 +192,7 @@ export class CubePropContextTranspiler implements TranspilerInterface {
   }
 
   protected sqlAndReferencesFieldVisitor(cubeName: string | null | undefined): TraverseObject {
-    const resolveSymbol = n => this.viewCompiler.resolveSymbol(cubeName, n) ||
+    const resolveSymbol = (n: string) => this.viewCompiler.resolveSymbol(cubeName, n) ||
       this.cubeSymbols.resolveSymbol(cubeName, n) ||
       this.cubeSymbols.isCurrentCube(n);
 
@@ -202,6 +210,7 @@ export class CubePropContextTranspiler implements TranspilerInterface {
         if ((path.node.key.type === 'Identifier' && transpiledFields.has(path.node.key.name)) ||
           (path.node.key.type === 'StringLiteral' && transpiledFields.has(path.node.key.value))) {
           const fullPath = CubePropContextTranspiler.fullPath(path);
+
           // eslint-disable-next-line no-restricted-syntax
           for (const p of transpiledFieldsPatterns) {
             if (fullPath.match(p)) {
@@ -265,7 +274,9 @@ export class CubePropContextTranspiler implements TranspilerInterface {
         // @ts-ignore
         fp = `${pp?.parentPath?.node?.key?.value || '0'}.${fp}`;
         pp = pp?.parentPath?.parentPath;
-      } else break;
+      } else {
+        break;
+      }
     }
 
     return fp;
@@ -289,7 +300,11 @@ export class CubePropContextTranspiler implements TranspilerInterface {
     if (path.node.type === 'Identifier') {
       CubePropContextTranspiler.transformCubeCloudShorthandIdentifier(path as NodePath<t.Identifier>, identifiers, isAccessPolicy, resolveSymbol);
       if (path.node.type === 'Identifier') {
-        CubePropContextTranspiler.matchAndTransformIdentifier(path, resolveSymbol, identifiers);
+        CubePropContextTranspiler.matchAndTransformIdentifier(
+          path as NodePath<t.Identifier>,
+          resolveSymbol,
+          identifiers
+        );
       }
     }
 
@@ -306,7 +321,7 @@ export class CubePropContextTranspiler implements TranspilerInterface {
     return R.uniq(identifiers);
   }
 
-  protected static matchAndTransformIdentifier(path, resolveSymbol: SymbolResolver, identifiers: string[]) {
+  protected static matchAndTransformIdentifier(path: NodePath<t.Identifier>, resolveSymbol: SymbolResolver, identifiers: string[]) {
     if (
       (!path.parent ||
         (path.parent.type !== 'MemberExpression' || path.parent.type === 'MemberExpression' && path.key !== 'property')

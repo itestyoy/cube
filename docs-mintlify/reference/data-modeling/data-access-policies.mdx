@@ -283,6 +283,18 @@ You can either provide a list of allowed members with the `includes` parameter,
 or a list of disallowed members with the `excludes` parameter. There's also the
 _all members_ shorthand for both of these paramaters: `includes: "*"`, `excludes: "*"`.
 
+<Warning>
+
+When `member_level` is defined, it must set at least one of `includes` or
+`excludes`. An empty `member_level` is equivalent to `includes: "*"` and grants
+access to all members, so it has to be spelled out explicitly. Note that a
+member granted by `member_level` is unmasked on every row the policy grants, so
+a member that must always be masked with [`member_masking`](#member_masking)
+has to be left out of `member_level` — use `excludes` for it. (A policy with
+`row_level` filters masks a granted member outside those rows.)
+
+</Warning>
+
 In the following example, member-level access is configured this way:
 
 | Group | Access |
@@ -518,6 +530,11 @@ REST (JSON) API][ref-rest-query-filters] queries, allowing to use the same set o
 You can also use `and` and `or` parameters to combine multiple filters into
 [boolean logical operators][ref-rest-boolean-ops].
 
+Values are checked the same way as in queries: a value compared with a `number`
+member, including one that comes from `userAttributes` or `securityContext`,
+must be a [decimal number][ref-rest-number-values]. For example, `"007"` is
+rejected.
+
 Note that access policies also respect [row-level security][ref-rls] restrictions
 configured via the `query_rewrite` configuration option. See [row-level access][ref-dap-rls] to
 learn more about policy evaluation.
@@ -579,4 +596,5 @@ cube(`orders`, {
 [ref-mask-dim]: /reference/data-modeling/dimensions#mask
 [ref-rest-query-filters]: /reference/core-data-apis/rest-api/query-format#filters-format
 [ref-rest-query-ops]: /reference/core-data-apis/rest-api/query-format#filters-operators
+[ref-rest-number-values]: /reference/core-data-apis/rest-api/query-format#number-values
 [ref-rest-boolean-ops]: /reference/core-data-apis/rest-api/query-format#boolean-logical-operators

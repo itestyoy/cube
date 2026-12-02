@@ -15,6 +15,7 @@ use crate::cluster::{Cluster, ClusterImpl, ClusterMetaStoreClient};
 use crate::config::injection::{DIService, Injector};
 use crate::config::processing_loop::ProcessingLoop;
 use crate::http::HttpServer;
+use crate::import::host_filter::LocationHostFilter;
 use crate::import::limits::ConcurrencyLimits;
 use crate::import::{ImportService, ImportServiceImpl, LocationsValidator, LocationsValidatorImpl};
 use crate::metastore::{
@@ -49,12 +50,15 @@ use crate::telemetry::{
 };
 use crate::util::memory::{MemoryHandler, MemoryHandlerImpl};
 use crate::CubeError;
+use chrono::Utc;
 use cuberockstore::rocksdb::{Options, DB};
 use datafusion::cube_ext;
 use futures::future::join_all;
 use log::Level;
 use log::{debug, error};
 use mockall::automock;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
 use simple_logger::SimpleLogger;
 use std::fmt::Display;
 use std::future::Future;
@@ -66,6 +70,17 @@ use std::{env, fs};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Duration, Instant};
+
+const LOST_IN_MEMORY_CHUNKS_CLEANUP_ATTEMPTS: usize = 40;
+const LOST_IN_MEMORY_CHUNKS_CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(15);
+// Also refreshes the held in-memory chunk gauge, so a restarted process overwrites the value its
+// previous incarnation left in the metrics exporter.
+const IN_MEMORY_CHUNK_STATES_INTERVAL: Duration = Duration::from_secs(60);
+
+// Spreads the workers' lookups on the main node instead of keeping them aligned from boot.
+fn jittered(interval: Duration) -> Duration {
+    interval.mul_f64(rand::thread_rng().gen_range(0.8..1.2))
+}
 
 #[derive(Clone)]
 pub struct CubeServices {
@@ -106,6 +121,7 @@ impl CubeServices {
     }
 
     async fn spawn_processing_loops(&self) -> Result<Vec<LoopHandle>, CubeError> {
+        let started_at = Utc::now();
         let mut futures = Vec::new();
 
         let cluster = self.cluster.clone();
@@ -135,11 +151,7 @@ impl CubeServices {
 
             let rocks_cache_store = self.rocks_cache_store.clone().unwrap();
             futures.push(cube_ext::spawn(async move {
-                let loops = rocks_cache_store.spawn_processing_loops().await;
-
-                Self::wait_loops(loops).await?;
-
-                Ok(())
+                rocks_cache_store.run_processing_loops().await
             }));
 
             let cluster = self.cluster.clone();
@@ -192,6 +204,61 @@ impl CubeServices {
                 Ok(())
             }))
         }
+        if self
+            .injector
+            .has_service_typed::<dyn CompactionService>()
+            .await
+        {
+            let compaction_service = self
+                .injector
+                .get_service_typed::<dyn CompactionService>()
+                .await;
+            let node = self.cluster.server_name().to_string();
+            let stop_token = self.cluster.stop_token();
+            // In-memory chunks don't survive a restart, but the metastore still lists them as
+            // active. Retried because a worker can start before the metastore node is reachable.
+            cube_ext::spawn(async move {
+                for _ in 0..LOST_IN_MEMORY_CHUNKS_CLEANUP_ATTEMPTS {
+                    let cleanup = compaction_service
+                        .deactivate_lost_in_memory_chunks(node.clone(), started_at);
+                    tokio::select! {
+                        _ = stop_token.cancelled() => return,
+                        res = cleanup => match res {
+                            Ok(()) => return,
+                            Err(e) => log::error!("Error deactivating lost in-memory chunks: {}", e),
+                        }
+                    }
+                    tokio::select! {
+                        _ = stop_token.cancelled() => return,
+                        _ = tokio::time::sleep(LOST_IN_MEMORY_CHUNKS_CLEANUP_RETRY_DELAY) => {}
+                    }
+                }
+            });
+        }
+
+        if self
+            .injector
+            .has_service_typed::<dyn ChunkDataStore>()
+            .await
+        {
+            let chunk_store = self
+                .injector
+                .get_service_typed::<dyn ChunkDataStore>()
+                .await;
+            let stop_token = self.cluster.stop_token();
+            cube_ext::spawn(async move {
+                loop {
+                    if let Err(e) = chunk_store.report_memory_chunk_states().await {
+                        log::error!("Error reporting in-memory chunk states: {}", e);
+                    }
+                    tokio::select! {
+                        _ = stop_token.cancelled() => return,
+                        _ = tokio::time::sleep(jittered(IN_MEMORY_CHUNK_STATES_INTERVAL)) => {}
+                    }
+                }
+            });
+        }
+
         futures.push(cube_ext::spawn(async move {
             start_track_event_loop().await;
             Ok(())
@@ -429,6 +496,19 @@ pub trait ConfigObj: DIService {
     /// leaving the row-count split as the only trigger.
     fn wal_split_size_threshold_bytes(&self) -> Option<u64>;
 
+    /// Maximum number of logical plans built at the same time: `auto` by default, which is
+    /// `max(4, 2 x cores)`. `0` disables the limit.
+    fn max_concurrent_query_plans(&self) -> usize;
+
+    /// Maximum number of queries waiting for a planning slot. Over that, a query is rejected
+    /// instead of queued. `0` disables the limit.
+    fn max_queued_query_plans(&self) -> usize;
+
+    /// Nesting a query plan may reach: plan nodes, expression nodes and the roots of subqueries
+    /// carried in expressions all count, because the protobuf encoding nests them the same way.
+    /// Decoding recurses per level, so this bounds the stack a plan costs to move between nodes.
+    fn max_query_plan_depth(&self) -> usize;
+
     fn select_worker_pool_size(&self) -> usize;
 
     fn select_worker_idle_timeout(&self) -> u64;
@@ -453,6 +533,18 @@ pub trait ConfigObj: DIService {
 
     fn import_job_timeout(&self) -> u64;
 
+    /// Whether `CREATE TABLE ... LOCATION` may read a local filesystem path.
+    /// `temp://` import locations are always allowed regardless of this setting.
+    fn location_allow_local_fs(&self) -> bool;
+
+    /// Hosts `http(s)://` import locations may point to: `host`, `host:port`, a pattern like
+    /// `*.example.com` or a subnet. `*` (the default) allows every host, empty allows none.
+    fn location_allow_hosts(&self) -> &Vec<String>;
+
+    /// Whether `http(s)://` import locations are refused non-public IP addresses (also after
+    /// DNS resolution) that `location_allow_hosts` does not list as a subnet or IP.
+    fn location_deny_private_ips(&self) -> bool;
+
     fn meta_store_snapshot_interval(&self) -> u64;
 
     fn meta_store_log_upload_interval(&self) -> u64;
@@ -462,6 +554,8 @@ pub trait ConfigObj: DIService {
     fn gc_loop_interval(&self) -> u64;
 
     fn stale_stream_timeout(&self) -> u64;
+
+    fn streaming_lag_timeout_ms(&self) -> u64;
 
     fn select_workers(&self) -> &Vec<String>;
 
@@ -507,6 +601,8 @@ pub trait ConfigObj: DIService {
 
     fn cachestore_cache_eviction_proactive_ttl_threshold(&self) -> u32;
 
+    fn cachestore_cache_eviction_size_classes(&self) -> &[u32];
+
     fn cachestore_cache_ttl_notify_channel(&self) -> usize;
 
     fn cachestore_cache_ttl_buffer_max_size(&self) -> usize;
@@ -535,9 +631,9 @@ pub trait ConfigObj: DIService {
 
     fn enable_topk(&self) -> bool;
 
-    /// When enabled, a TableImportCSV job is placed on the worker with the fewest in-flight
-    /// CSV imports (load-aware), instead of by stateless hash of (table_id, location). Off by
-    /// default (hash placement); kept as a flag for rollout/rollback.
+    /// When enabled (default), a TableImportCSV job is placed on the worker with the fewest
+    /// in-flight CSV imports (load-aware). When disabled, placement is the stateless hash of
+    /// (table_id, location), which ignores in-flight load.
     fn load_aware_import_placement_enabled(&self) -> bool;
 
     /// Time budget for a single batch repartition job. The job yields its runner
@@ -562,14 +658,18 @@ pub trait ConfigObj: DIService {
     /// Off by default; when disabled, chunks are sent whole and filtered only in the subprocess.
     fn prefilter_in_memory_chunks_enabled(&self) -> bool;
 
-    /// When enabled, a merge group's chunk parquets (PerPartition / Range strategies) are
-    /// downloaded concurrently before building the merge inputs, instead of one at a time.
+    /// When enabled, a scan reads each partition's in-memory chunks through one plan node that
+    /// merges them at execution, instead of one merge input per chunk. Off by default.
+    fn merge_in_memory_chunks_enabled(&self) -> bool;
+
+    /// When enabled (default), a merge group's chunk parquets (PerPartition / Range strategies)
+    /// are downloaded concurrently before building the merge inputs, instead of one at a time.
     /// The group is already bounded by repartition_merge_max_input_files and the download
-    /// pool by download_concurrency, so no extra budget is needed. Off by default.
+    /// pool by download_concurrency, so no extra budget is needed.
     fn repartition_concurrent_download(&self) -> bool;
 
     /// Which repartition strategy to use for an inactive parent's persisted chunks.
-    /// Defaults to PerChunk.
+    /// Defaults to Range.
     fn repartition_strategy(&self) -> RepartitionStrategy;
 
     /// Cap on the number of chunks merged together in one Merge group / RepartitionRange.
@@ -587,20 +687,36 @@ pub trait ConfigObj: DIService {
     fn repartition_check_overlapping_children(&self) -> bool;
     /// Factor `f` controlling when the worker-side partial hash aggregate trims its output to the
     /// top-k groups. Trimming happens only when the number of local groups exceeds `f * k`, where
-    /// `k = limit + offset`. `0` disables the optimization.
+    /// `k = limit + offset`. `0` disables the optimization; the default is `2`. Whether the trim
+    /// runs decides the shape of both halves of a split plan, so it rides in [`PlanningFlags`]; a
+    /// worker uses its own value only when the sender sent no flags.
     fn group_by_limit_factor(&self) -> usize;
 
     /// When the worker group-by-limit hash trim is active, controls where the worker's hash table
-    /// lives: `false` (default) coalesces the partial aggregate's input to one partition (one hash
-    /// table per worker, "over merge"); `true` keeps the raw multi-partition input so it runs per
-    /// partition ("under merge").
+    /// lives: `true` (default) keeps the raw multi-partition input so the aggregate runs per
+    /// partition ("under merge"); `false` coalesces the partial aggregate's input to one partition
+    /// (one hash table per worker, "over merge").
+    ///
+    /// Unlike [`ConfigObj::group_by_limit_factor`], this one stays node-local and is not part of
+    /// [`PlanningFlags`]: it only moves a partition coalesce below the partial aggregate, leaving
+    /// the subtree's schema and the partition count the router sees the same either way.
     fn group_by_limit_per_partition(&self) -> bool;
+
+    /// Push the query's `LIMIT` into the workers for `GROUP BY ... ORDER BY ... LIMIT`. Off makes
+    /// every worker emit all of its groups and leaves the cut to the router. Node-local and not in
+    /// [`PlanningFlags`]: the worker receives the router's plan, descriptor included.
+    fn limit_pushdown(&self) -> bool;
 
     /// Replace the sort-preserving merge feeding a grouped Linear (hash) aggregate with a plain
     /// partition coalesce (the hash aggregate ignores input order, so the per-row merge is wasted).
     fn coalesce_under_hash_aggregate(&self) -> bool;
 
-    /// Router-side merge strategy for distributed value-ordered top-k.
+    /// Rewrite `UNION ALL` before type coercion (`FlattenUnionRule`, `PruneUnionColumnsRule`).
+    /// Off leaves unions to the stock DataFusion rules.
+    fn union_planning_rewrites(&self) -> bool;
+
+    /// Router-side merge strategy for distributed value-ordered top-k. Defaults to FullMerge; the
+    /// router's value governs the whole query, see [`TopKAggregateStrategy`].
     fn topk_aggregate_strategy(&self) -> TopKAggregateStrategy;
 
     fn allow_decimal128(&self) -> bool;
@@ -626,6 +742,10 @@ pub trait ConfigObj: DIService {
     fn stream_replay_check_interval_secs(&self) -> u64;
 
     fn check_ws_orphaned_messages_interval_secs(&self) -> u64;
+
+    /// Concurrent websocket connections allowed per authenticated user.
+    /// 0 disables the limit.
+    fn max_ws_connections_per_user(&self) -> usize;
 
     fn drop_ws_processing_messages_after_secs(&self) -> u64;
 
@@ -668,6 +788,8 @@ pub trait ConfigObj: DIService {
 
     fn remote_files_cleanup_batch_size(&self) -> u64;
 
+    fn remote_files_cleanup_delete_concurrency(&self) -> usize;
+
     fn create_table_max_retries(&self) -> u64;
 
     fn compaction_readiness_chunks_threshold(&self) -> Option<u64>;
@@ -699,6 +821,9 @@ pub struct ConfigObjImpl {
     pub data_dir: PathBuf,
     pub dump_dir: Option<PathBuf>,
     pub store_provider: FileStoreProvider,
+    pub max_concurrent_query_plans: usize,
+    pub max_queued_query_plans: usize,
+    pub max_query_plan_depth: usize,
     pub select_worker_pool_size: usize,
     pub select_worker_idle_timeout: u64,
     pub job_runners_count: usize,
@@ -717,6 +842,7 @@ pub struct ConfigObjImpl {
     pub meta_store_snapshot_interval: u64,
     pub gc_loop_interval: u64,
     pub stale_stream_timeout: u64,
+    pub streaming_lag_timeout_ms: u64,
     pub select_workers: Vec<String>,
     pub worker_bind_address: Option<String>,
     pub metastore_bind_address: Option<String>,
@@ -741,6 +867,7 @@ pub struct ConfigObjImpl {
     pub cachestore_cache_persist_batch_size: usize,
     pub cachestore_cache_eviction_proactive_size_threshold: u32,
     pub cachestore_cache_eviction_proactive_ttl_threshold: u32,
+    pub cachestore_cache_eviction_size_classes: Vec<u32>,
     pub cachestore_cache_ttl_notify_channel: usize,
     pub cachestore_cache_ttl_buffer_max_size: usize,
     pub cachestore_cache_lfu_log_factor: u8,
@@ -751,12 +878,16 @@ pub struct ConfigObjImpl {
     pub server_name: String,
     pub max_ingestion_data_frames: usize,
     pub upload_to_remote: bool,
+    pub location_allow_local_fs: bool,
+    pub location_allow_hosts: Vec<String>,
+    pub location_deny_private_ips: bool,
     pub enable_topk: bool,
     pub load_aware_import_placement_enabled: bool,
     pub repartition_chunks_time_budget_secs: u64,
     pub push_partial_aggregate_below_merge_enabled: bool,
     pub compaction_split_by_total_file_size_enabled: bool,
     pub prefilter_in_memory_chunks_enabled: bool,
+    pub merge_in_memory_chunks_enabled: bool,
     pub repartition_concurrent_download: bool,
     pub repartition_strategy: RepartitionStrategy,
     pub repartition_merge_max_input_files: usize,
@@ -764,7 +895,9 @@ pub struct ConfigObjImpl {
     pub repartition_check_overlapping_children: bool,
     pub group_by_limit_factor: usize,
     pub group_by_limit_per_partition: bool,
+    pub limit_pushdown: bool,
     pub coalesce_under_hash_aggregate: bool,
+    pub union_planning_rewrites: bool,
     pub topk_aggregate_strategy: TopKAggregateStrategy,
     pub allow_decimal128: bool,
     pub enable_remove_orphaned_remote_files: bool,
@@ -778,6 +911,7 @@ pub struct ConfigObjImpl {
     pub metadata_cache_time_to_idle_secs: u64,
     pub stream_replay_check_interval_secs: u64,
     pub check_ws_orphaned_messages_interval_secs: u64,
+    pub max_ws_connections_per_user: usize,
     pub drop_ws_processing_messages_after_secs: u64,
     pub drop_ws_complete_messages_after_secs: u64,
     pub skip_kafka_parsing_errors: bool,
@@ -799,6 +933,7 @@ pub struct ConfigObjImpl {
     pub local_files_cleanup_delay_secs: u64,
     pub remote_files_cleanup_delay_secs: u64,
     pub remote_files_cleanup_batch_size: u64,
+    pub remote_files_cleanup_delete_concurrency: usize,
     pub create_table_max_retries: u64,
     pub compaction_readiness_chunks_threshold: Option<u64>,
     pub max_joined_partitions: usize,
@@ -877,6 +1012,18 @@ impl ConfigObj for ConfigObjImpl {
         self.wal_split_size_threshold_bytes
     }
 
+    fn max_concurrent_query_plans(&self) -> usize {
+        self.max_concurrent_query_plans
+    }
+
+    fn max_queued_query_plans(&self) -> usize {
+        self.max_queued_query_plans
+    }
+
+    fn max_query_plan_depth(&self) -> usize {
+        self.max_query_plan_depth
+    }
+
     fn select_worker_pool_size(&self) -> usize {
         self.select_worker_pool_size
     }
@@ -925,6 +1072,18 @@ impl ConfigObj for ConfigObjImpl {
         self.import_job_timeout
     }
 
+    fn location_allow_local_fs(&self) -> bool {
+        self.location_allow_local_fs
+    }
+
+    fn location_allow_hosts(&self) -> &Vec<String> {
+        &self.location_allow_hosts
+    }
+
+    fn location_deny_private_ips(&self) -> bool {
+        self.location_deny_private_ips
+    }
+
     fn meta_store_snapshot_interval(&self) -> u64 {
         self.meta_store_snapshot_interval
     }
@@ -943,6 +1102,10 @@ impl ConfigObj for ConfigObjImpl {
 
     fn stale_stream_timeout(&self) -> u64 {
         self.stale_stream_timeout
+    }
+
+    fn streaming_lag_timeout_ms(&self) -> u64 {
+        self.streaming_lag_timeout_ms
     }
 
     fn select_workers(&self) -> &Vec<String> {
@@ -1092,6 +1255,9 @@ impl ConfigObj for ConfigObjImpl {
     fn prefilter_in_memory_chunks_enabled(&self) -> bool {
         self.prefilter_in_memory_chunks_enabled
     }
+    fn merge_in_memory_chunks_enabled(&self) -> bool {
+        self.merge_in_memory_chunks_enabled
+    }
     fn repartition_concurrent_download(&self) -> bool {
         self.repartition_concurrent_download
     }
@@ -1116,8 +1282,16 @@ impl ConfigObj for ConfigObjImpl {
         self.group_by_limit_per_partition
     }
 
+    fn limit_pushdown(&self) -> bool {
+        self.limit_pushdown
+    }
+
     fn coalesce_under_hash_aggregate(&self) -> bool {
         self.coalesce_under_hash_aggregate
+    }
+
+    fn union_planning_rewrites(&self) -> bool {
+        self.union_planning_rewrites
     }
 
     fn topk_aggregate_strategy(&self) -> TopKAggregateStrategy {
@@ -1165,6 +1339,10 @@ impl ConfigObj for ConfigObjImpl {
 
     fn check_ws_orphaned_messages_interval_secs(&self) -> u64 {
         self.check_ws_orphaned_messages_interval_secs
+    }
+
+    fn max_ws_connections_per_user(&self) -> usize {
+        self.max_ws_connections_per_user
     }
 
     fn drop_ws_processing_messages_after_secs(&self) -> u64 {
@@ -1255,6 +1433,10 @@ impl ConfigObj for ConfigObjImpl {
         self.remote_files_cleanup_batch_size
     }
 
+    fn remote_files_cleanup_delete_concurrency(&self) -> usize {
+        self.remote_files_cleanup_delete_concurrency
+    }
+
     fn create_table_max_retries(&self) -> u64 {
         self.create_table_max_retries
     }
@@ -1277,6 +1459,10 @@ impl ConfigObj for ConfigObjImpl {
 
     fn cachestore_cache_eviction_proactive_size_threshold(&self) -> u32 {
         self.cachestore_cache_eviction_proactive_size_threshold
+    }
+
+    fn cachestore_cache_eviction_size_classes(&self) -> &[u32] {
+        &self.cachestore_cache_eviction_size_classes
     }
 }
 
@@ -1301,40 +1487,90 @@ pub async fn init_test_logger() {
 
 /// Router-side merge strategy for distributed value-ordered top-k (`SELECT ... GROUP BY x ORDER BY
 /// agg(...) LIMIT k`). Selected by `CUBESTORE_TOPK_STRATEGY`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Both halves of a split plan must be planned from the same value, or the router combines a worker
+/// stream whose ordering it does not have and returns wrong rows instead of failing. So it rides in
+/// [`PlanningFlags`], and a worker uses its own value only when the sender sent no flags.
+///
+/// The wire names are the env names and must survive a variant rename. No catch-all variant: an
+/// unknown strategy fails the message deserialize, which the receiver logs and the sender sees as a
+/// dropped connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TopKAggregateStrategy {
-    /// Original streaming NRA merge with per-row state (default).
+    /// Original streaming NRA merge with per-row state.
+    #[serde(rename = "streaming")]
     Streaming,
     /// Same streaming NRA merge (keeps early termination, bounded router memory), but vectorized.
+    #[serde(rename = "vectorized_streaming")]
     VectorizedStreaming,
-    /// ClickHouse-style full re-aggregation on the router + fetch-limited sort. Drops early
-    /// termination, so the router materializes every distinct group.
+    /// ClickHouse-style full re-aggregation on the router + fetch-limited sort (default). Drops
+    /// early termination, so the router materializes every distinct group.
+    #[serde(rename = "full_merge")]
     FullMerge,
 }
 
 /// Parses [`TopKAggregateStrategy`] from an env var. Lenient: an unset or unrecognized value falls
-/// back to the default (`Streaming`) with a warning rather than panicking -- a malformed perf toggle
+/// back to the default (`FullMerge`) with a warning rather than panicking -- a malformed perf toggle
 /// must never take a node down.
 fn env_topk_strategy(name: &str) -> TopKAggregateStrategy {
     match env::var(name) {
-        Err(_) => TopKAggregateStrategy::Streaming,
+        Err(_) => TopKAggregateStrategy::FullMerge,
         Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "" | "streaming" | "default" | "v1" => TopKAggregateStrategy::Streaming,
+            "streaming" | "v1" => TopKAggregateStrategy::Streaming,
             "vectorized" | "vectorized_streaming" | "v2" => {
                 TopKAggregateStrategy::VectorizedStreaming
             }
-            "full_merge" | "full-merge" | "fullmerge" => TopKAggregateStrategy::FullMerge,
+            "" | "default" | "full_merge" | "full-merge" | "fullmerge" => {
+                TopKAggregateStrategy::FullMerge
+            }
             other => {
                 log::warn!(
-                    "unknown {} value '{}', using default (streaming)",
+                    "unknown {} value '{}', using default (full_merge)",
                     name,
                     other
                 );
-                TopKAggregateStrategy::Streaming
+                TopKAggregateStrategy::FullMerge
             }
         },
     }
 }
+
+/// The oversubscription is deliberate: planning also waits on the metastore, and undershooting
+/// costs throughput several times over while overshooting only costs memory.
+fn auto_max_concurrent_query_plans() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|c| c.get())
+        .unwrap_or(4);
+    std::cmp::max(4, 2 * cores)
+}
+
+/// `auto` (the default) sizes the limit by the cores available to the process, an explicit number
+/// overrides it and `0` turns the throttling off.
+fn max_concurrent_query_plans_from_env() -> usize {
+    const NAME: &str = "CUBESTORE_MAX_CONCURRENT_QUERY_PLANS";
+    let value = match env::var(NAME) {
+        Ok(value) => value,
+        Err(_) => return auto_max_concurrent_query_plans(),
+    };
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("auto") {
+        return auto_max_concurrent_query_plans();
+    }
+    value.parse().unwrap_or_else(|e: std::num::ParseIntError| {
+        log::warn!(
+            "Ignoring environment variable '{}' with '{}' value: {}; using auto",
+            NAME,
+            value,
+            e
+        );
+        auto_max_concurrent_query_plans()
+    })
+}
+
+/// Chosen against the smaller of the two stacks a plan is decoded on, the select worker's
+/// (`CUBESTORE_SELECT_WORKER_STACK_SIZE`), with room to spare. Raising one without the other
+/// trades a reportable error for the stack overflow the budget exists to prevent.
+pub const DEFAULT_MAX_QUERY_PLAN_DEPTH: usize = 150;
 
 fn env_bool(name: &str, default: bool) -> bool {
     env::var(name)
@@ -1347,11 +1583,33 @@ fn env_bool(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-/// Lenient boolean env read for opt-in toggles: only `1`/`true` enable it, anything else (including a
-/// typo) is treated as off. Unlike [`env_bool`] it never panics -- a malformed value on a
-/// performance flag must not take a node down on startup.
-fn env_flag(name: &str) -> bool {
-    env::var(name).map_or(false, |v| v == "true" || v == "1")
+/// Recognizes the usual boolean spellings in either case; `None` for anything else, including an
+/// empty value.
+fn parse_flag(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Lenient boolean env read for toggles: falls back to `default` with a warning on a value
+/// [`parse_flag`] does not recognize. Unlike [`env_bool`] it never panics -- a malformed value on a
+/// performance flag must not take a node down on startup, and for a flag that is on by default the
+/// value an operator writes to turn it off is the one path that must work.
+fn env_flag(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Err(_) => default,
+        Ok(v) => parse_flag(&v).unwrap_or_else(|| {
+            log::warn!(
+                "Ignoring {} value '{}', using default ({})",
+                name,
+                v,
+                default
+            );
+            default
+        }),
+    }
 }
 
 pub fn env_parse<T>(name: &str, default: T) -> T
@@ -1362,15 +1620,34 @@ where
     env_optparse(name).unwrap_or(default)
 }
 
+/// Lenient read for a budget that has to be at least one. `0` reads as "no limit" to most
+/// operators but would be the tightest possible setting, so it is rejected like a malformed
+/// value: warn and keep the default rather than enforce something nobody asked for.
+pub fn env_parse_positive_lenient(name: &str, default: usize) -> usize {
+    match env_parse_lenient(name, default) {
+        0 => {
+            log::warn!(
+                "Ignoring environment variable '{}' with '0' value: it must be at least 1; \
+                 using default {}",
+                name,
+                default
+            );
+            default
+        }
+        value => value,
+    }
+}
+
 /// Lenient numeric env read for opt-in performance toggles: an unparseable value logs a warning and
 /// falls back to the default instead of panicking, so a typo can't take a node down on startup.
+/// Surrounding whitespace is ignored, which a value coming from YAML easily carries.
 pub fn env_parse_lenient<T>(name: &str, default: T) -> T
 where
     T: FromStr,
     T::Err: Display,
 {
     match env::var(name) {
-        Ok(v) => match v.parse::<T>() {
+        Ok(v) => match v.trim().parse::<T>() {
             Ok(n) => n,
             Err(e) => {
                 log::warn!(
@@ -1517,6 +1794,71 @@ pub fn env_parse_optional_size(
     Some(n)
 }
 
+/// Blank items are skipped, so an empty value is an empty list.
+fn parse_list<T>(
+    v: &str,
+    parse_item: impl Fn(&str) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    v.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(parse_item)
+        .collect()
+}
+
+pub fn env_parse_list<T>(
+    name: &str,
+    default: Vec<T>,
+    parse_item: impl Fn(&str) -> Result<T, String>,
+) -> Vec<T> {
+    match env::var(name).ok() {
+        None => default,
+        Some(v) => parse_list(&v, parse_item).unwrap_or_else(|e| {
+            panic!(
+                "could not parse environment variable '{}' with '{}' value: {}",
+                name, v, e
+            )
+        }),
+    }
+}
+
+/// Human-readable byte size, e.g. `256KiB`.
+fn parse_size_value<T: TryFrom<u64>>(v: &str) -> Result<T, String> {
+    let n = parse_size::parse_size(v).map_err(|e| e.to_string())?;
+
+    T::try_from(n).map_err(|_| format!("'{}' is too large", v))
+}
+
+pub const CACHESTORE_CACHE_EVICTION_MAX_SIZE_CLASSES: usize = 4;
+
+/// Strictly increasing size class boundaries (`1KiB,256KiB`). An empty value disables classes.
+pub fn env_parse_size_classes(name: &str, default: Vec<u32>) -> Vec<u32> {
+    let classes = env_parse_list(name, default, parse_size_value::<u32>);
+    check_size_classes(name, &classes);
+
+    classes
+}
+
+fn check_size_classes(name: &str, classes: &[u32]) {
+    if classes.windows(2).any(|pair| pair[0] >= pair[1]) {
+        panic!(
+            "wrong configuration for environment variable '{}' with {:?} value: sizes must be strictly increasing",
+            name, classes
+        )
+    }
+
+    // N boundaries split keys into N + 1 classes
+    if classes.len() + 1 > CACHESTORE_CACHE_EVICTION_MAX_SIZE_CLASSES {
+        panic!(
+            "wrong configuration for environment variable '{}' with {:?} value: at most {} size classes ({} boundaries) are allowed",
+            name,
+            classes,
+            CACHESTORE_CACHE_EVICTION_MAX_SIZE_CLASSES,
+            CACHESTORE_CACHE_EVICTION_MAX_SIZE_CLASSES - 1
+        )
+    }
+}
+
 fn env_optparse<T>(name: &str) -> Option<T>
 where
     T: FromStr,
@@ -1532,20 +1874,20 @@ where
 }
 
 // Unlike env_optparse, an unparseable value is not fatal: it logs a warning and falls
-// back to per_chunk, so a typo in the strategy env never takes the process down.
+// back to range, so a typo in the strategy env never takes the process down.
 fn env_repartition_strategy() -> RepartitionStrategy {
     match env::var("CUBESTORE_REPARTITION_STRATEGY") {
         Ok(v) => match v.parse::<RepartitionStrategy>() {
             Ok(s) => s,
             Err(e) => {
                 log::warn!(
-                    "Ignoring CUBESTORE_REPARTITION_STRATEGY: {}; using per_chunk",
+                    "Ignoring CUBESTORE_REPARTITION_STRATEGY: {}; using range",
                     e
                 );
-                RepartitionStrategy::PerChunk
+                RepartitionStrategy::Range
             }
         },
-        Err(_) => RepartitionStrategy::PerChunk,
+        Err(_) => RepartitionStrategy::Range,
     }
 }
 
@@ -1702,6 +2044,12 @@ impl Config {
                         FileStoreProvider::Filesystem { remote_dir: None }
                     }
                 },
+                max_concurrent_query_plans: max_concurrent_query_plans_from_env(),
+                max_query_plan_depth: env_parse_positive_lenient(
+                    "CUBESTORE_MAX_QUERY_PLAN_DEPTH",
+                    DEFAULT_MAX_QUERY_PLAN_DEPTH,
+                ),
+                max_queued_query_plans: env_parse_lenient("CUBESTORE_MAX_QUEUED_QUERY_PLANS", 5000),
                 select_worker_pool_size: env_parse("CUBESTORE_SELECT_WORKERS", 4),
                 select_worker_idle_timeout: env_parse_duration(
                     "CUBESTORE_SELECT_WORKERS_IDLE_TIMEOUT",
@@ -1734,6 +2082,7 @@ impl Config {
                 meta_store_snapshot_interval: 300,
                 gc_loop_interval: 60,
                 stale_stream_timeout: env_parse("CUBESTORE_STALE_STREAM_TIMEOUT", 600),
+                streaming_lag_timeout_ms: env_parse("CUBESTORE_STREAMING_LAG_TIMEOUT_MS", 5000),
                 select_workers: env::var("CUBESTORE_WORKERS")
                     .ok()
                     .map(|v| v.split(",").map(|s| s.to_string()).collect())
@@ -1822,6 +2171,11 @@ impl Config {
                     Some(5 * 60),
                     Some(0),
                 ),
+                cachestore_cache_eviction_size_classes: env_parse_size_classes(
+                    "CUBESTORE_CACHE_EVICTION_SIZE_CLASSES",
+                    // Protects state (touch marks, refresh keys, locks), results keep plain LRU/LFU
+                    vec![1 << 10],
+                ),
                 cachestore_cache_ttl_notify_channel: env_parse(
                     "CUBESTORE_CACHE_TTL_NOTIFY_CHANNEL",
                     4_096,
@@ -1844,16 +2198,23 @@ impl Config {
                 .map(|v| v as u64),
                 job_runners_count: env_parse("CUBESTORE_JOB_RUNNERS", 4),
                 long_term_job_runners_count: env_parse("CUBESTORE_LONG_TERM_JOB_RUNNERS", 32),
-                csv_import_job_runners_count: env_parse("CUBESTORE_CSV_IMPORT_JOB_RUNNERS", 0),
+                csv_import_job_runners_count: env_parse("CUBESTORE_CSV_IMPORT_JOB_RUNNERS", 1),
                 connection_timeout: 60,
                 server_name: env::var("CUBESTORE_SERVER_NAME")
                     .ok()
                     .unwrap_or("localhost".to_string()),
                 upload_to_remote: !env::var("CUBESTORE_NO_UPLOAD").ok().is_some(),
+                location_allow_local_fs: env_bool("CUBESTORE_LOCATION_ALLOW_LOCAL_FS", false),
+                location_allow_hosts: env_parse_list(
+                    "CUBESTORE_LOCATION_ALLOW_HOSTS",
+                    vec!["*".to_string()],
+                    |h| LocationHostFilter::validate_entry(h).map_err(|e| e.message),
+                ),
+                location_deny_private_ips: env_bool("CUBESTORE_LOCATION_DENY_PRIVATE_IPS", false),
                 enable_topk: env_bool("CUBESTORE_ENABLE_TOPK", true),
-                load_aware_import_placement_enabled: env_bool(
+                load_aware_import_placement_enabled: env_flag(
                     "CUBESTORE_LOAD_AWARE_IMPORT_PLACEMENT",
-                    false,
+                    true,
                 ),
                 repartition_chunks_time_budget_secs: env_parse(
                     "CUBESTORE_REPARTITION_TIME_BUDGET_SECS",
@@ -1871,9 +2232,10 @@ impl Config {
                     "CUBESTORE_PREFILTER_IN_MEMORY_CHUNKS",
                     false,
                 ),
-                repartition_concurrent_download: env_bool(
+                merge_in_memory_chunks_enabled: env_flag("CUBESTORE_MERGE_IN_MEMORY_CHUNKS", false),
+                repartition_concurrent_download: env_flag(
                     "CUBESTORE_REPARTITION_CONCURRENT_DOWNLOAD",
-                    false,
+                    true,
                 ),
                 repartition_strategy: env_repartition_strategy(),
                 repartition_merge_max_input_files: env_parse(
@@ -1882,15 +2244,17 @@ impl Config {
                 ),
                 repartition_merge_max_rows: env_parse(
                     "CUBESTORE_REPARTITION_MERGE_MAX_ROWS",
-                    4_000_000,
+                    400_000,
                 ),
                 repartition_check_overlapping_children: env_bool(
                     "CUBESTORE_REPARTITION_CHECK_OVERLAPPING_CHILDREN",
                     false,
                 ),
-                group_by_limit_factor: env_parse_lenient("CUBESTORE_GROUP_BY_LIMIT_FACTOR", 0),
-                group_by_limit_per_partition: env_flag("CUBESTORE_GROUP_BY_LIMIT_PER_PARTITION"),
-                coalesce_under_hash_aggregate: env_flag("CUBESTORE_COALESCE_UNDER_HASH_AGGREGATE"),
+                group_by_limit_factor: env_parse_lenient("CUBESTORE_GROUP_BY_LIMIT_FACTOR", 2),
+                group_by_limit_per_partition: env_flag("CUBESTORE_GROUP_BY_LIMIT_PER_PARTITION", true),
+                limit_pushdown: env_flag("CUBESTORE_LIMIT_PUSHDOWN", true),
+                coalesce_under_hash_aggregate: env_flag("CUBESTORE_COALESCE_UNDER_HASH_AGGREGATE", false),
+                union_planning_rewrites: env_flag("CUBESTORE_UNION_PLANNING_REWRITES", true),
                 topk_aggregate_strategy: env_topk_strategy("CUBESTORE_TOPK_STRATEGY"),
                 allow_decimal128: env_bool("CUBESTORE_ALLOW_DECIMAL128", false),
                 enable_remove_orphaned_remote_files: env_bool(
@@ -1937,6 +2301,10 @@ impl Config {
                     "CUBESTORE_CHECK_WS_ORPHANED_MESSAGES_INTERVAL",
                     30,
                 ),
+                max_ws_connections_per_user: env_parse(
+                    "CUBESTORE_MAX_WS_CONNECTIONS_PER_USER",
+                    0,
+                ),
                 drop_ws_processing_messages_after_secs: env_parse(
                     "CUBESTORE_DROP_WS_PROCESSING_MESSAGES_AFTER",
                     60 * 60,
@@ -1979,7 +2347,7 @@ impl Config {
                     Some(60_000),
                     None,
                 ),
-                metastore_batch_rpc: env_parse("CUBESTORE_METASTORE_BATCH_RPC", false),
+                metastore_batch_rpc: env_flag("CUBESTORE_METASTORE_BATCH_RPC", true),
                 transport_max_message_size,
                 transport_max_frame_size: env_parse_size(
                     "CUBESTORE_TRANSPORT_MAX_FRAME_SIZE",
@@ -2012,6 +2380,12 @@ impl Config {
                 remote_files_cleanup_batch_size: env_parse(
                     "CUBESTORE_REMOTE_FILES_CLEANUP_BATCH_SIZE",
                     50000,
+                ),
+                // QueueRemoteFs runs deletes on its upload workers, so there the effective value is
+                // capped by CUBESTORE_MAX_ACTIVE_UPLOADS and deletes queue alongside uploads.
+                remote_files_cleanup_delete_concurrency: env_parse(
+                    "CUBESTORE_REMOTE_FILES_CLEANUP_DELETE_CONCURRENCY",
+                    1,
                 ),
                 create_table_max_retries: env_parse("CUBESTORE_CREATE_TABLE_MAX_RETRIES", 3),
                 compaction_readiness_chunks_threshold: env_optparse(
@@ -2086,6 +2460,9 @@ impl Config {
                 store_provider: FileStoreProvider::Filesystem {
                     remote_dir: Some(Self::test_remote_dir_path(directory, name)),
                 },
+                max_concurrent_query_plans: 8,
+                max_query_plan_depth: DEFAULT_MAX_QUERY_PLAN_DEPTH,
+                max_queued_query_plans: 5000,
                 select_worker_pool_size: 0,
                 select_worker_idle_timeout: 600,
                 job_runners_count: 4,
@@ -2099,6 +2476,7 @@ impl Config {
                 in_memory_not_used_timeout: 30,
                 import_job_timeout: 600,
                 stale_stream_timeout: 60,
+                streaming_lag_timeout_ms: 5000,
                 select_workers: Vec::new(),
                 worker_bind_address: None,
                 metastore_bind_address: None,
@@ -2123,6 +2501,7 @@ impl Config {
                 cachestore_cache_persist_batch_size: 200,
                 cachestore_cache_eviction_proactive_size_threshold: 4096,
                 cachestore_cache_eviction_proactive_ttl_threshold: 5,
+                cachestore_cache_eviction_size_classes: vec![1 << 10],
                 cachestore_cache_ttl_notify_channel: 4_096,
                 cachestore_cache_ttl_buffer_max_size: 16_384,
                 cachestore_cache_lfu_log_factor: 10,
@@ -2135,23 +2514,30 @@ impl Config {
                 connection_timeout: 60,
                 server_name: "localhost".to_string(),
                 upload_to_remote: true,
+                // Tests import CSV files straight from disk.
+                location_allow_local_fs: true,
+                location_allow_hosts: vec!["*".to_string()],
+                location_deny_private_ips: false,
                 enable_topk: true,
-                load_aware_import_placement_enabled: false,
+                load_aware_import_placement_enabled: true,
                 repartition_chunks_time_budget_secs: 60,
                 push_partial_aggregate_below_merge_enabled: true,
                 compaction_split_by_total_file_size_enabled: false,
                 // Production default is off; kept on in tests so prefilter_chunks_shared_scan
                 // and the rest of the suite keep exercising the worker-side trim path.
                 prefilter_in_memory_chunks_enabled: true,
-                repartition_concurrent_download: false,
-                repartition_strategy: RepartitionStrategy::PerChunk,
+                merge_in_memory_chunks_enabled: false,
+                repartition_concurrent_download: true,
+                repartition_strategy: RepartitionStrategy::Range,
                 repartition_merge_max_input_files: 50,
-                repartition_merge_max_rows: 4_000_000,
+                repartition_merge_max_rows: 400_000,
                 repartition_check_overlapping_children: false,
                 group_by_limit_factor: 2,
-                group_by_limit_per_partition: false,
+                group_by_limit_per_partition: true,
+                limit_pushdown: true,
                 coalesce_under_hash_aggregate: false,
-                topk_aggregate_strategy: TopKAggregateStrategy::Streaming,
+                union_planning_rewrites: true,
+                topk_aggregate_strategy: TopKAggregateStrategy::FullMerge,
                 allow_decimal128: false,
                 enable_remove_orphaned_remote_files: false,
                 enable_startup_warmup: true,
@@ -2168,6 +2554,7 @@ impl Config {
                 gc_loop_interval: 60,
                 stream_replay_check_interval_secs: 60,
                 check_ws_orphaned_messages_interval_secs: 1,
+                max_ws_connections_per_user: 0,
                 drop_ws_processing_messages_after_secs: 60,
                 drop_ws_complete_messages_after_secs: 10,
                 skip_kafka_parsing_errors: false,
@@ -2180,7 +2567,7 @@ impl Config {
                 max_disk_space_per_worker: 0,
                 disk_space_cache_duration_secs: 0,
                 disk_space_compute_lock_timeout_ms: 1000,
-                metastore_batch_rpc: false,
+                metastore_batch_rpc: true,
                 transport_max_message_size: 64 << 20,
                 transport_max_frame_size: 16 << 20,
                 local_files_cleanup_interval_secs: 600,
@@ -2189,6 +2576,7 @@ impl Config {
                 local_files_cleanup_delay_secs: 600,
                 remote_files_cleanup_delay_secs: 3600,
                 remote_files_cleanup_batch_size: 50000,
+                remote_files_cleanup_delete_concurrency: 1,
                 create_table_max_retries: 3,
                 compaction_readiness_chunks_threshold: None,
                 max_joined_partitions: 5,
@@ -2694,8 +3082,15 @@ impl Config {
             .await;
 
         self.injector
-            .register_typed::<dyn LocationsValidator, _, _, _>(async move |_| {
-                LocationsValidatorImpl::new()
+            .register_typed::<dyn LocationsValidator, _, _, _>(async move |i| {
+                let config = i.get_service_typed::<dyn ConfigObj>().await;
+                let host_filter = LocationHostFilter::new(
+                    config.location_allow_hosts(),
+                    config.location_deny_private_ips(),
+                )
+                .expect("Invalid import location host allowlist");
+                LocationsValidatorImpl::new(config.location_allow_local_fs(), host_filter)
+                    .expect("Unable to create import HTTP client")
             })
             .await;
 
@@ -2950,6 +3345,7 @@ impl Config {
                         Duration::from_secs(config.drop_ws_complete_messages_after_secs()),
                         config.transport_max_message_size(),
                         config.transport_max_frame_size(),
+                        config.max_ws_connections_per_user(),
                     )
                 })
                 .await;
@@ -3036,5 +3432,42 @@ mod tests {
             RepartitionStrategy::Range
         );
         assert!("nonsense".parse::<RepartitionStrategy>().is_err());
+    }
+
+    #[test]
+    fn parse_flag_spellings() {
+        for on in ["1", "true", "TRUE", "True", "yes", "on", " on "] {
+            assert_eq!(parse_flag(on), Some(true), "{}", on);
+        }
+        for off in ["0", "false", "FALSE", "no", "off", " off "] {
+            assert_eq!(parse_flag(off), Some(false), "{}", off);
+        }
+        // Unrecognized values leave the caller on its default rather than silently reading as off,
+        // which for an on-by-default toggle would turn it off behind the operator's back.
+        for unknown in ["", "  ", "enabled", "2", "-1", "nonsense"] {
+            assert_eq!(parse_flag(unknown), None, "{}", unknown);
+        }
+    }
+
+    #[test]
+    fn parse_list_of_sizes() {
+        let sizes = |v: &str| parse_list(v, parse_size_value::<u32>);
+
+        assert_eq!(sizes(""), Ok(vec![]));
+        assert_eq!(sizes("1KiB, 256KiB,"), Ok(vec![1 << 10, 256 << 10]));
+        assert!(sizes("1KiB,lots").is_err());
+        assert!(sizes("8GiB").is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 4 size classes")]
+    fn check_size_classes_too_many() {
+        check_size_classes("CUBESTORE_CACHE_EVICTION_SIZE_CLASSES", &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    #[should_panic(expected = "strictly increasing")]
+    fn check_size_classes_not_increasing() {
+        check_size_classes("CUBESTORE_CACHE_EVICTION_SIZE_CLASSES", &[256, 1]);
     }
 }

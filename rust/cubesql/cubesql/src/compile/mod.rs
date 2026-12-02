@@ -1,8 +1,10 @@
 use self::engine::CubeContext;
 
 pub mod builder;
+pub mod copy;
 pub mod engine;
 pub mod error;
+pub mod parameters;
 pub mod parser;
 pub mod plan;
 mod protocol;
@@ -12,6 +14,7 @@ pub mod rewrite;
 pub mod router;
 pub mod service;
 pub mod session;
+pub mod sql_filters;
 
 // Internal API
 mod date_parser;
@@ -39,14 +42,14 @@ mod tests {
         compile::{
             engine::df::scan::{CacheMode, MemberField},
             rewrite::rewriter::Rewriter,
-            test::{get_sixteen_char_member_cube, get_string_cube_meta},
+            test::{get_sixteen_char_member_cube, get_string_cube_meta, get_test_meta},
         },
         CubeError,
     };
     use chrono::{Datelike, Duration, Utc};
     use cubeclient::models::{
         V1LoadRequestQuery, V1LoadRequestQueryFilterItem, V1LoadRequestQueryTimeDimension,
-        V1LoadResponse, V1LoadResult, V1LoadResultAnnotation,
+        V1LoadResponse, V1LoadResult, V1LoadResultAnnotation, V1LoadResultDataColumnar,
     };
     use datafusion::{arrow::datatypes::DataType, physical_plan::displayable};
     use itertools::Itertools;
@@ -58,7 +61,7 @@ mod tests {
     use crate::compile::test::{
         convert_select_to_query_plan, convert_select_to_query_plan_customized,
         convert_select_to_query_plan_with_meta, execute_queries_with_flags, execute_query,
-        init_testing_logger, LogicalPlanTestUtils, TestContext,
+        init_testing_logger, member_expression_sql, LogicalPlanTestUtils, TestContext,
     };
 
     #[tokio::test]
@@ -378,7 +381,7 @@ mod tests {
         }
         init_testing_logger();
 
-        let supported_orders = vec![
+        let supported_orders = [
             // test_order_alias_for_dimension_default
             (
                 "SELECT taxful_total_price as total_price FROM KibanaSampleDataEcommerce ORDER BY total_price".to_string(),
@@ -974,6 +977,76 @@ mod tests {
                 ungrouped: Some(true),
                 ..Default::default()
             }
+        );
+    }
+
+    /// Tableau's measure-only query on a cube without `count`. `COUNT(1)` goes to Cube as an
+    /// ad-hoc measure for the HAVING, but WHERE must stay a member filter so that
+    /// `FILTER_PARAMS` see it, rather than become an SQL segment.
+    #[tokio::test]
+    async fn tableau_having_count_with_filter_on_cube_without_count() {
+        if !Rewriter::sql_push_down_enabled() {
+            return;
+        }
+        init_testing_logger();
+
+        let meta = get_test_meta()
+            .into_iter()
+            .map(|mut cube| {
+                cube.measures
+                    .retain(|measure| measure.name != "KibanaSampleDataEcommerce.count");
+                cube
+            })
+            .collect();
+        let query_plan = convert_select_to_query_plan_with_meta(
+            r#"
+            SELECT
+                AVG("KibanaSampleDataEcommerce"."avgPrice") AS "avg:avgPrice:ok",
+                SUM("KibanaSampleDataEcommerce"."sumPrice") AS "sum:sumPrice:ok"
+            FROM "public"."KibanaSampleDataEcommerce" "KibanaSampleDataEcommerce"
+            WHERE (
+                ("KibanaSampleDataEcommerce"."order_date" >= (TIMESTAMP '2024-08-01 00:00:00.000'))
+                AND ("KibanaSampleDataEcommerce"."order_date" < (TIMESTAMP '2024-09-01 00:00:00.000'))
+            )
+            HAVING (COUNT(1) > 0)
+            "#
+            .to_string(),
+            meta,
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let wrapped_sql = logical_plan.find_cube_scan_wrapped_sql();
+        let request = wrapped_sql.request;
+        assert_eq!(
+            member_expression_sql(&request.measures),
+            [
+                "${KibanaSampleDataEcommerce.avgPrice}",
+                "${KibanaSampleDataEcommerce.sumPrice}",
+                "COUNT(*)",
+            ]
+        );
+        assert!(member_expression_sql(&request.segments).is_empty());
+        assert_eq!(request.filters, None);
+        assert_eq!(
+            request.time_dimensions,
+            Some(vec![V1LoadRequestQueryTimeDimension {
+                dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
+                granularity: None,
+                date_range: Some(json!(vec![
+                    "2024-08-01T00:00:00.000Z",
+                    "2024-08-31T23:59:59.999Z"
+                ])),
+            }])
+        );
+        // No matching rows still means no rows: the HAVING runs over the ad-hoc count
+        let sql = wrapped_sql.wrapped_sql.sql;
+        assert!(
+            Regex::new(r#""count_[a-z0-9_]+" > 0"#)
+                .unwrap()
+                .is_match(&sql),
+            "HAVING is pushed down: {}",
+            sql
         );
     }
 
@@ -1600,6 +1673,7 @@ ORDER BY \"COUNT(count)\" DESC"
             DatabaseProtocol::PostgreSQL,
         ).await;
 
+        // Sunday-start week: Cube `week` granularity starts on Monday
         let logical_plan = query_plan.as_logical_plan();
         assert_eq!(
             logical_plan.find_cube_scan().request,
@@ -1609,7 +1683,7 @@ ORDER BY \"COUNT(count)\" DESC"
                 dimensions: Some(vec![]),
                 time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
                     dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                    granularity: Some("week".to_string()),
+                    granularity: Some("day".to_string()),
                     date_range: None,
                 }]),
                 order: Some(vec![]),
@@ -2183,33 +2257,44 @@ limit
         // );
 
         let logical_plan = query_plan.as_logical_plan();
+        let wrapped_sql = logical_plan.find_cube_scan_wrapped_sql();
+        let request = wrapped_sql.request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.sumPrice".to_string()]),
-                dimensions: Some(vec![]),
-                segments: Some(vec![]),
-                time_dimensions: Some(vec![
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("year".to_string()),
-                        date_range: Some(json!(vec![
-                            "2023-07-08T00:00:00.000Z".to_string(),
-                            "2023-10-07T23:59:59.999Z".to_string()
-                        ])),
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("month".to_string()),
-                        date_range: Some(json!(vec![
-                            "2023-07-08T00:00:00.000Z".to_string(),
-                            "2023-10-07T23:59:59.999Z".to_string()
-                        ])),
-                    }
-                ]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
+            member_expression_sql(&request.measures),
+            ["${KibanaSampleDataEcommerce.sumPrice}"]
+        );
+        let part = |part: &str| {
+            format!(
+                "CASE WHEN (LEFT(CAST(EXTRACT({part} FROM ${{KibanaSampleDataEcommerce.order_date}}) AS STRING), 4000) IS NOT NULL) \
+                 THEN LEFT(CAST(EXTRACT({part} FROM ${{KibanaSampleDataEcommerce.order_date}}) AS STRING), 4000) ELSE $0$ END"
+            )
+        };
+        assert_eq!(
+            member_expression_sql(&request.dimensions),
+            [format!("({} || ($1$ || {}))", part("year"), part("month"))]
+        );
+        assert!(member_expression_sql(&request.segments).is_empty());
+        assert_eq!(
+            request.time_dimensions,
+            Some(vec![V1LoadRequestQueryTimeDimension {
+                dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
+                granularity: None,
+                date_range: Some(json!(vec![
+                    "2023-07-08T00:00:00.000Z",
+                    "2023-10-07T23:59:59.999Z"
+                ])),
+            }])
+        );
+
+        // The grouping, the `a0 IS NOT NULL` filter and the ordered LIMIT all run at the
+        // data source. Leaving the sort to post processing would have ordered a result
+        // already truncated to the row limit, so the top 1001 would not be the true top
+        let sql = wrapped_sql.wrapped_sql.sql;
+        assert!(sql.contains("GROUP BY"), "grouping is pushed down: {}", sql);
+        assert!(
+            sql.contains("ORDER BY") && sql.contains("LIMIT 1001"),
+            "ordered limit is pushed down: {}",
+            sql
         );
     }
 
@@ -2605,7 +2690,7 @@ limit
 
     #[tokio::test]
     async fn test_select_aggregations() {
-        let variants = vec![
+        let variants = [
             (
                 "SELECT COUNT(*) FROM KibanaSampleDataEcommerce".to_string(),
                 V1LoadRequestQuery {
@@ -2787,7 +2872,7 @@ limit
 
     #[tokio::test]
     async fn test_group_by_date_trunc() {
-        let supported_granularities = vec![
+        let supported_granularities = [
             // all variants
             [
                 "DATE_TRUNC('second', order_date)".to_string(),
@@ -2900,7 +2985,7 @@ limit
     async fn test_where_filter_daterange() {
         init_testing_logger();
 
-        let to_check = vec![
+        let to_check = [
             // Filter push down to TD (day) - Superset
             (
                 "COUNT(*), DATE(order_date) AS __timestamp".to_string(),
@@ -2919,6 +3004,19 @@ limit
                 "COUNT(*), DATE(order_date) AS __timestamp".to_string(),
                 // Now replaced with exact date
                 "order_date >= date(date_add(date('2021-09-30 00:00:00.000000'), INTERVAL -30 day)) AND order_date < date('2021-09-07 00:00:00.000000')".to_string(),
+                Some(vec![V1LoadRequestQueryTimeDimension {
+                    dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
+                    granularity: Some("day".to_string()),
+                    date_range: Some(json!(vec![
+                        "2021-08-31T00:00:00.000Z".to_string(),
+                        "2021-09-06T23:59:59.999Z".to_string()
+                    ])),
+                }])
+            ),
+            // DATE_ADD with a date-only string argument
+            (
+                "COUNT(*), DATE(order_date) AS __timestamp".to_string(),
+                "order_date >= DATE_ADD('2021-09-30', INTERVAL '-30' DAY) AND order_date < '2021-09-07'".to_string(),
                 Some(vec![V1LoadRequestQueryTimeDimension {
                     dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
                     granularity: Some("day".to_string()),
@@ -3509,7 +3607,7 @@ limit
     #[tokio::test]
     #[ignore]
     async fn test_filter_error() {
-        let to_check = vec![
+        let to_check = [
             // Binary expr
             (
                 "order_date >= 'WRONG_DATE'".to_string(),
@@ -3571,7 +3669,7 @@ limit
 
     #[tokio::test]
     async fn test_where_filter_complex() {
-        let to_check = vec![
+        let to_check = [
             (
                 "customer_gender = 'FEMALE' AND customer_gender = 'MALE'".to_string(),
                 vec![
@@ -4004,6 +4102,126 @@ limit
 
         // TODO: Postgres surely does 5.123457.
         check_extract_epoch("5.123456789 seconds", "5.123456789").await;
+    }
+
+    #[tokio::test]
+    async fn test_count_null_and_aggregate_filter() {
+        assert_eq!(
+            execute_query(
+                "SELECT COUNT(NULL) AS c".to_string(),
+                DatabaseProtocol::PostgreSQL
+            )
+            .await
+            .unwrap(),
+            "+---+\n| c |\n+---+\n| 0 |\n+---+"
+        );
+        let err = execute_query(
+            "SELECT COUNT(*) FILTER (WHERE 1 = 0) AS c".to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("FILTER"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn test_count_null_over_cube() {
+        if !Rewriter::sql_push_down_enabled() {
+            return;
+        }
+        init_testing_logger();
+
+        let query_plan = convert_select_to_query_plan(
+            "SELECT customer_gender, COUNT(NULL) AS c FROM KibanaSampleDataEcommerce GROUP BY 1"
+                .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+        let sql = query_plan
+            .as_logical_plan()
+            .find_cube_scan_wrapped_sql()
+            .wrapped_sql
+            .sql;
+        assert!(sql.contains("COUNT(NULL)"), "{}", sql);
+        assert!(!sql.contains("KibanaSampleDataEcommerce.count}"), "{}", sql);
+    }
+
+    #[tokio::test]
+    async fn test_null_semantics_in_case_aggregates_and_joins() -> Result<(), CubeError> {
+        init_testing_logger();
+
+        let t = "(SELECT 1 AS a UNION ALL SELECT 2 UNION ALL SELECT NULL)";
+        let queries = [
+            (
+                "all_null_case_group_by",
+                format!(
+                    "SELECT CASE WHEN a > 5 THEN NULL END AS c, COUNT(*) AS n, \
+                    COUNT(CASE WHEN a > 5 THEN NULL END) AS cn FROM {t} t GROUP BY 1"
+                ),
+            ),
+            (
+                "untyped_null_in_list",
+                format!(
+                    "SELECT a, a IN (n, 1) AS i, a NOT IN (n, 1) AS ni FROM \
+                    (SELECT a, NULL AS n FROM {t} t) s ORDER BY a"
+                ),
+            ),
+            (
+                "untyped_null_distinct_min_max",
+                format!(
+                    "SELECT COUNT(DISTINCT n) AS cn, COUNT(DISTINCT a) AS ca, MIN(n) AS mi, \
+                    MAX(n) AS ma FROM (SELECT a, NULL AS n FROM {t} t) s"
+                ),
+            ),
+            (
+                "case_constant_and_null_when",
+                format!(
+                    "SELECT a, CASE WHEN a = 1 THEN 'x' WHEN 1 = 1 THEN 'y' END AS c1, \
+                    CASE a WHEN 1 THEN 4 WHEN 1 THEN 5 ELSE 6 END AS c2, \
+                    CASE WHEN NULL THEN 1 ELSE 2 END AS c3, \
+                    CASE WHEN a = 2 THEN 1 WHEN NULL THEN 2 WHEN true THEN 3 END AS c4 \
+                    FROM {t} t ORDER BY a"
+                ),
+            ),
+            (
+                "boolean_case_null_when",
+                "SELECT c1, CASE WHEN c1 = 'a' THEN true END AS no_else, \
+                CASE WHEN c1 = 'a' THEN false ELSE true END AS null_when_else \
+                FROM (SELECT 'a' AS c1 UNION ALL SELECT 'b' UNION ALL SELECT NULL) t ORDER BY c1"
+                    .to_string(),
+            ),
+            (
+                "outer_join_padded_columns_nullable",
+                "SELECT l.id, r.rid / r.rid AS q, CASE WHEN r.b THEN false ELSE true END AS c \
+                FROM (SELECT 1 AS id UNION ALL SELECT 2) l \
+                LEFT JOIN (SELECT 1 AS rid, true AS b) r ON l.id = r.rid ORDER BY l.id"
+                    .to_string(),
+            ),
+        ];
+        for (name, query) in queries {
+            insta::assert_snapshot!(
+                name,
+                execute_query(query, DatabaseProtocol::PostgreSQL).await?
+            );
+        }
+
+        // EXISTS over an input of several batches must check every outer row
+        let exists = execute_query(
+            "SELECT COUNT(*) AS n FROM (SELECT oid FROM pg_catalog.pg_namespace \
+            UNION ALL SELECT oid FROM pg_catalog.pg_class) x WHERE EXISTS \
+            (SELECT 1 FROM pg_catalog.pg_namespace n2 WHERE n2.oid = x.oid)"
+                .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await?;
+        let namespaces = execute_query(
+            "SELECT COUNT(*) AS n FROM pg_catalog.pg_namespace".to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await?;
+        assert_eq!(exists, namespaces);
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -5908,6 +6126,37 @@ ORDER BY
     }
 
     #[tokio::test]
+    async fn test_interval_sum_non_constant_timestamp() -> Result<(), CubeError> {
+        init_testing_logger();
+
+        // `CURRENT_TIMESTAMP` isn't constant folded, so the first offset returns an array
+        // and the next ones are evaluated as array + scalar.
+        insta::assert_snapshot!(
+            "interval_sum_non_constant_timestamp",
+            execute_query(
+                r#"
+                SELECT
+                    CURRENT_TIMESTAMP + INTERVAL '1 day' + INTERVAL '1 day'
+                        = CURRENT_TIMESTAMP + INTERVAL '2 day' AS plus,
+                    CURRENT_TIMESTAMP - INTERVAL '1 day' - INTERVAL '1 day'
+                        = CURRENT_TIMESTAMP - INTERVAL '2 day' AS minus,
+                    (
+                        DATE_TRUNC('day', CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Johannesburg')
+                        + (-6 || ' day')::INTERVAL
+                    ) + (7 || ' day')::INTERVAL
+                        = DATE_TRUNC('day', CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Johannesburg')
+                        + INTERVAL '1 day' AS looker_boundary
+                "#
+                .to_string(),
+                DatabaseProtocol::PostgreSQL
+            )
+            .await?
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_like_escape_symbol() -> Result<(), CubeError> {
         insta::assert_snapshot!(
             "like_escape_symbol",
@@ -6039,10 +6288,9 @@ ORDER BY
             meta.clone(),
             get_test_session(DatabaseProtocol::PostgreSQL, meta.clone()).await,
         ).await;
-        match create_query {
-            Err(CompilationError::Unsupported(msg, _)) => assert_eq!(msg, "Unsupported query type: CREATE LOCAL TEMPORARY TABLE \"#Tableau_91262_83C81E14-EFF9-4FBD-AA5C-A9D7F5634757_2_Connect_C\" (\"COL\" INTEGER) ON COMMIT PRESERVE ROWS"),
-            _ => panic!("CREATE TABLE should throw CompilationError::Unsupported"),
-        };
+        // A temporary table with column definitions is created empty, to be filled
+        // by COPY ... FROM STDIN
+        assert!(create_query.is_ok());
 
         let select_into_query = convert_sql_to_cube_query(
             &"
@@ -6259,21 +6507,11 @@ ORDER BY
         .await;
 
         let logical_plan = query_plan.as_logical_plan();
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                segments: Some(vec![]),
-                dimensions: Some(vec![]),
-                time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
-                    dimension: "KibanaSampleDataEcommerce.order_date".to_owned(),
-                    granularity: Some("month".to_string()),
-                    date_range: None,
-                }]),
-                order: Some(vec![]),
-                ungrouped: Some(true),
-                ..Default::default()
-            }
+            member_expression_sql(&request.dimensions),
+            ["EXTRACT(month FROM ${KibanaSampleDataEcommerce.order_date})",]
         );
 
         Ok(())
@@ -6327,20 +6565,14 @@ ORDER BY
         .await;
 
         let logical_plan = query_plan.as_logical_plan();
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.count".to_string(),]),
-                segments: Some(vec![]),
-                dimensions: Some(vec![]),
-                time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
-                    dimension: "KibanaSampleDataEcommerce.order_date".to_owned(),
-                    granularity: Some("day".to_string()),
-                    date_range: None,
-                }]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
+            member_expression_sql(&request.measures),
+            ["${KibanaSampleDataEcommerce.count}",]
+        );
+        assert_eq!(
+            member_expression_sql(&request.dimensions),
+            ["CAST(EXTRACT(doy FROM ${KibanaSampleDataEcommerce.order_date}) AS INTEGER)",]
         );
 
         Ok(())
@@ -6428,43 +6660,22 @@ ORDER BY
             ..Default::default()
         };
 
-        context
-            .add_cube_load_mock(
-                expected_cube_scan.clone(),
-                simple_load_response(vec![
-                    json!({
-                        "MultiTypeCube.dim_date0.month": "2024-01-01T00:00:00",
-                        "MultiTypeCube.count": "3",
-                    }),
-                    json!({
-                        "MultiTypeCube.dim_date0.month": "2024-02-01T00:00:00",
-                        "MultiTypeCube.count": "2",
-                    }),
-                    json!({
-                        "MultiTypeCube.dim_date0.month": "2024-03-01T00:00:00",
-                        "MultiTypeCube.count": "1",
-                    }),
-                    json!({
-                        "MultiTypeCube.dim_date0.month": "2024-04-01T00:00:00",
-                        "MultiTypeCube.count": "10",
-                    }),
-                ]),
-            )
-            .await;
+        let logical_plan = context
+            .convert_sql_to_cube_query(query)
+            .await
+            .unwrap()
+            .as_logical_plan();
 
-        assert_eq!(
-            context
-                .convert_sql_to_cube_query(&query)
-                .await
-                .unwrap()
-                .as_logical_plan()
-                .find_cube_scan()
-                .request,
-            expected_cube_scan
+        assert_eq!(logical_plan.find_cube_scan().request, expected_cube_scan);
+
+        // The sort would order a truncated read of an unlimited Cube query, so the quarter
+        // grouping runs at the data source instead of in post processing
+        let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
+        assert!(
+            sql.contains("DATE_TRUNC(") && sql.contains("MIN("),
+            "months are grouped by quarter at the data source: {}",
+            sql
         );
-
-        // Expect that query is executable, and properly groups months by quarter
-        insta::assert_snapshot!(context.execute_query(query).await.unwrap());
     }
 
     #[tokio::test]
@@ -6519,20 +6730,14 @@ ORDER BY
         .await;
 
         let logical_plan = query_plan.as_logical_plan();
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.count".to_string(),]),
-                segments: Some(vec![]),
-                dimensions: Some(vec![]),
-                time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
-                    dimension: "KibanaSampleDataEcommerce.order_date".to_owned(),
-                    granularity: Some("day".to_string()),
-                    date_range: None,
-                }]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
+            member_expression_sql(&request.measures),
+            ["${KibanaSampleDataEcommerce.count}",]
+        );
+        assert_eq!(
+            member_expression_sql(&request.dimensions),
+            ["(CAST(EXTRACT(dow FROM ${KibanaSampleDataEcommerce.order_date}) AS INTEGER) + 1)",]
         );
 
         Ok(())
@@ -7637,18 +7842,17 @@ ORDER BY "source"."str0" ASC
             DatabaseProtocol::PostgreSQL
         ).await.as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.count".to_string()]),
-                dimensions: Some(vec![
-                    "KibanaSampleDataEcommerce.taxful_total_price".to_string()
-                ]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.measures),
+            ["${KibanaSampleDataEcommerce.count}",]
+        );
+        assert_eq!(
+            member_expression_sql(&request.dimensions),
+            [
+                "((FLOOR(((${KibanaSampleDataEcommerce.taxful_total_price} - 1.1) / 0.025)) * 0.025) + 1.1)",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -7850,20 +8054,16 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.minPrice".to_string()]),
-                dimensions: Some(vec![]),
-                segments: Some(vec![]),
-                time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
-                    dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                    granularity: Some("week".to_string()),
-                    date_range: None,
-                },]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
+            member_expression_sql(&request.measures),
+            ["${KibanaSampleDataEcommerce.minPrice}",]
+        );
+        assert_eq!(
+            member_expression_sql(&request.dimensions),
+            [
+                "CEIL((CAST(EXTRACT(doy FROM CAST(${KibanaSampleDataEcommerce.order_date.week} AS TIMESTAMP)) AS INTEGER) / 7))",
+            ]
         );
     }
 
@@ -7998,6 +8198,104 @@ ORDER BY "source"."str0" ASC
                 }
             )
         }
+    }
+
+    /// A BETWEEN bound holding the panicking `current_timestamp` stand-in is
+    /// left to the rewrite, even under arithmetic; any other is still folded.
+    #[tokio::test]
+    async fn test_between_current_timestamp_bound() {
+        init_testing_logger();
+
+        for bound in [
+            "current_timestamp()",
+            "CURRENT_TIMESTAMP",
+            "localtimestamp",
+            "current_timestamp() - INTERVAL '1 day'",
+            "CURRENT_TIMESTAMP::date",
+            "CAST(LOCALTIMESTAMP AS DATE) - INTERVAL '1 day'",
+            // Any other function is still normalized as before
+            "DATEADD('day', -1, '2025-02-01')",
+        ] {
+            let logical_plan = convert_select_to_query_plan(
+                format!(
+                    "SELECT COUNT(*) FROM KibanaSampleDataEcommerce \
+                     WHERE order_date BETWEEN '2025-01-01' AND {bound}"
+                ),
+                DatabaseProtocol::PostgreSQL,
+            )
+            .await
+            .as_logical_plan();
+
+            let request = logical_plan.find_cube_scan().request;
+            let range = request
+                .time_dimensions
+                .iter()
+                .flatten()
+                .find(|td| td.dimension == "KibanaSampleDataEcommerce.order_date")
+                .and_then(|td| td.date_range.clone())
+                .unwrap_or_else(|| panic!("no date range for {}: {:?}", bound, request));
+            assert_eq!(range[0], json!("2025-01-01"), "lower bound for {bound}");
+            if bound.starts_with("DATEADD") {
+                assert_eq!(
+                    range[1],
+                    json!("2025-01-31T00:00:00.000Z"),
+                    "folded upper bound"
+                );
+            }
+        }
+    }
+
+    /// A `current_timestamp` stand-in cast to a date is not folded as a
+    /// comparison operand or an IN item either. The comparison becomes a
+    /// filter; the IN item has none to become and is refused, not a panic.
+    #[tokio::test]
+    async fn test_current_timestamp_date_operand() {
+        init_testing_logger();
+
+        for predicate in [
+            "order_date > CURRENT_TIMESTAMP::date",
+            "order_date > localtimestamp::date",
+        ] {
+            let logical_plan = convert_select_to_query_plan(
+                format!("SELECT COUNT(*) FROM KibanaSampleDataEcommerce WHERE {predicate}"),
+                DatabaseProtocol::PostgreSQL,
+            )
+            .await
+            .as_logical_plan();
+            let filters = logical_plan
+                .find_cube_scan()
+                .request
+                .filters
+                .unwrap_or_default();
+            assert!(
+                filters.iter().any(|filter| filter.member.as_deref()
+                    == Some("KibanaSampleDataEcommerce.order_date")
+                    && filter.operator.as_deref() == Some("afterDate")),
+                "{}: {:?}",
+                predicate,
+                filters
+            );
+        }
+
+        let result = TestContext::new(DatabaseProtocol::PostgreSQL)
+            .await
+            .convert_sql_to_cube_query(
+                "SELECT COUNT(*) FROM KibanaSampleDataEcommerce \
+                 WHERE order_date IN (CURRENT_TIMESTAMP::date)",
+            )
+            .await;
+        assert!(result.is_err());
+
+        // Arithmetic over the stand-in takes the mixed-type fallback, which
+        // must keep its cast without folding it
+        let result = TestContext::new(DatabaseProtocol::PostgreSQL)
+            .await
+            .convert_sql_to_cube_query(
+                "SELECT COUNT(*) FROM KibanaSampleDataEcommerce \
+                 WHERE order_date - CURRENT_TIMESTAMP::date > INTERVAL '1 day'",
+            )
+            .await;
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 
     #[tokio::test]
@@ -9145,23 +9443,35 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        // QuickSight's $RANK_1 is a window function over an unlimited query, so the whole
+        // statement is pushed to the data source rather than ranking a row-capped result
+        let wrapped_sql = logical_plan.find_cube_scan_wrapped_sql();
+        let sql = wrapped_sql.wrapped_sql.sql;
+        assert!(
+            sql.contains("DENSE_RANK() OVER (ORDER BY"),
+            "generated SQL: {}",
+            sql
+        );
+        let request = wrapped_sql.request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.count".to_string()]),
-                dimensions: Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                filters: Some(vec![V1LoadRequestQueryFilterItem {
-                    member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
-                    operator: Some("startsWith".to_string()),
-                    values: Some(vec!["f".to_string()]),
-                    or: None,
-                    and: None,
-                }]),
-                ..Default::default()
-            }
-        )
+            request.measures,
+            Some(vec!["KibanaSampleDataEcommerce.count".to_string()])
+        );
+        assert_eq!(
+            request.dimensions,
+            Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()])
+        );
+        assert_eq!(request.segments, Some(vec![]));
+        assert_eq!(
+            request.filters,
+            Some(vec![V1LoadRequestQueryFilterItem {
+                member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
+                operator: Some("startsWith".to_string()),
+                values: Some(vec!["f".to_string()]),
+                or: None,
+                and: None,
+            }])
+        );
     }
 
     #[tokio::test]
@@ -9184,23 +9494,35 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        // QuickSight's $RANK_1 is a window function over an unlimited query, so the whole
+        // statement is pushed to the data source rather than ranking a row-capped result
+        let wrapped_sql = logical_plan.find_cube_scan_wrapped_sql();
+        let sql = wrapped_sql.wrapped_sql.sql;
+        assert!(
+            sql.contains("DENSE_RANK() OVER (ORDER BY"),
+            "generated SQL: {}",
+            sql
+        );
+        let request = wrapped_sql.request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.count".to_string()]),
-                dimensions: Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                filters: Some(vec![V1LoadRequestQueryFilterItem {
-                    member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
-                    operator: Some("endsWith".to_string()),
-                    values: Some(vec!["le".to_string()]),
-                    or: None,
-                    and: None,
-                }]),
-                ..Default::default()
-            }
-        )
+            request.measures,
+            Some(vec!["KibanaSampleDataEcommerce.count".to_string()])
+        );
+        assert_eq!(
+            request.dimensions,
+            Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()])
+        );
+        assert_eq!(request.segments, Some(vec![]));
+        assert_eq!(
+            request.filters,
+            Some(vec![V1LoadRequestQueryFilterItem {
+                member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
+                operator: Some("endsWith".to_string()),
+                values: Some(vec!["le".to_string()]),
+                or: None,
+                and: None,
+            }])
+        );
     }
 
     #[tokio::test]
@@ -9227,23 +9549,37 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        // QuickSight's $RANK_1 is a window function over an unlimited query, so the whole
+        // statement is pushed to the data source rather than ranking a row-capped result
+        let wrapped_sql = logical_plan.find_cube_scan_wrapped_sql();
+        let sql = wrapped_sql.wrapped_sql.sql;
+        assert!(
+            sql.contains("DENSE_RANK() OVER (ORDER BY"),
+            "generated SQL: {}",
+            sql
+        );
+        let request = wrapped_sql.request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.count".to_string()]),
-                dimensions: Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                filters: Some(vec![V1LoadRequestQueryFilterItem {
-                    member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
-                    operator: Some("contains".to_string()),
-                    values: Some(vec!["al".to_string()]),
-                    or: None,
-                    and: None,
-                }]),
-                ..Default::default()
-            }
-        )
+            request.measures,
+            Some(vec!["KibanaSampleDataEcommerce.count".to_string()])
+        );
+        assert_eq!(
+            request.dimensions,
+            Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()])
+        );
+        // The strpos(...) shape is still recognised as a member filter, so it survives the
+        // push down as one
+        assert_eq!(request.segments, Some(vec![]));
+        assert_eq!(
+            request.filters,
+            Some(vec![V1LoadRequestQueryFilterItem {
+                member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
+                operator: Some("contains".to_string()),
+                values: Some(vec!["al".to_string()]),
+                or: None,
+                and: None,
+            }])
+        );
     }
 
     #[tokio::test]
@@ -9271,32 +9607,44 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        // QuickSight's $RANK_1 is a window function over an unlimited query, so the whole
+        // statement is pushed to the data source rather than ranking a row-capped result
+        let wrapped_sql = logical_plan.find_cube_scan_wrapped_sql();
+        let sql = wrapped_sql.wrapped_sql.sql;
+        assert!(
+            sql.contains("DENSE_RANK() OVER (ORDER BY"),
+            "generated SQL: {}",
+            sql
+        );
+        let request = wrapped_sql.request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.count".to_string()]),
-                dimensions: Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                filters: Some(vec![
-                    V1LoadRequestQueryFilterItem {
-                        member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
-                        operator: Some("notContains".to_string()),
-                        values: Some(vec!["al".to_string()]),
-                        or: None,
-                        and: None,
-                    },
-                    V1LoadRequestQueryFilterItem {
-                        member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
-                        operator: Some("set".to_string()),
-                        values: None,
-                        or: None,
-                        and: None,
-                    },
-                ]),
-                ..Default::default()
-            }
-        )
+            request.measures,
+            Some(vec!["KibanaSampleDataEcommerce.count".to_string()])
+        );
+        assert_eq!(
+            request.dimensions,
+            Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()])
+        );
+        assert_eq!(request.segments, Some(vec![]));
+        assert_eq!(
+            request.filters,
+            Some(vec![
+                V1LoadRequestQueryFilterItem {
+                    member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
+                    operator: Some("notContains".to_string()),
+                    values: Some(vec!["al".to_string()]),
+                    or: None,
+                    and: None,
+                },
+                V1LoadRequestQueryFilterItem {
+                    member: Some("KibanaSampleDataEcommerce.customer_gender".to_string()),
+                    operator: Some("set".to_string()),
+                    values: None,
+                    or: None,
+                    and: None,
+                },
+            ])
+        );
     }
 
     #[tokio::test]
@@ -12065,21 +12413,12 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec![]),
-                segments: Some(vec![]),
-                time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
-                    dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                    granularity: Some("day".to_string()),
-                    date_range: None
-                }]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.dimensions),
+            ["(EXTRACT(day FROM ${KibanaSampleDataEcommerce.order_date}) = 15)",]
+        );
     }
 
     #[tokio::test]
@@ -12106,21 +12445,15 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.count".to_string()]),
-                dimensions: Some(vec![]),
-                segments: Some(vec![]),
-                time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
-                    dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                    granularity: Some("month".to_string()),
-                    date_range: None
-                }]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.measures),
+            ["${KibanaSampleDataEcommerce.count}",]
+        );
+        assert_eq!(
+            member_expression_sql(&request.dimensions),
+            ["(((EXTRACT(month FROM ${KibanaSampleDataEcommerce.order_date}) - 1) % 3) + 1)",]
+        );
     }
 
     #[tokio::test]
@@ -12140,28 +12473,14 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec![]),
-                segments: Some(vec![]),
-                time_dimensions: Some(vec![
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("month".to_string()),
-                        date_range: None
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.last_mod".to_string(),
-                        granularity: Some("month".to_string()),
-                        date_range: None
-                    },
-                ]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.dimensions),
+            [
+                "(EXTRACT(month FROM ${KibanaSampleDataEcommerce.order_date}) < (EXTRACT(month FROM ${KibanaSampleDataEcommerce.last_mod}) + 1))",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -12184,15 +12503,13 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
+            member_expression_sql(&request.dimensions),
+            [
+                "((LOWER(${KibanaSampleDataEcommerce.customer_gender}) = $0$) OR (LOWER(${KibanaSampleDataEcommerce.customer_gender}) = $1$))",
+            ]
         );
 
         let logical_plan = convert_select_to_query_plan(
@@ -12211,18 +12528,13 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec![
-                    "KibanaSampleDataEcommerce.customer_gender".to_string(),
-                    "KibanaSampleDataEcommerce.notes".to_string(),
-                ]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
+            member_expression_sql(&request.dimensions),
+            [
+                "((LOWER(${KibanaSampleDataEcommerce.customer_gender}) = $0$) OR (LOWER(${KibanaSampleDataEcommerce.notes}) = $1$))",
+            ]
         );
 
         if !Rewriter::sql_push_down_enabled() {
@@ -12307,18 +12619,12 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec![
-                    "KibanaSampleDataEcommerce.taxful_total_price".to_string()
-                ]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.dimensions),
+            ["(${KibanaSampleDataEcommerce.taxful_total_price} > 10)",]
+        );
     }
 
     #[tokio::test]
@@ -12950,16 +13256,16 @@ ORDER BY "source"."str0" ASC
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec!["KibanaSampleDataEcommerce.customer_gender".to_string()]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.dimensions),
+            [
+                "${KibanaSampleDataEcommerce.customer_gender}",
+                "LEFT(${KibanaSampleDataEcommerce.customer_gender}, 2)",
+                "RIGHT(${KibanaSampleDataEcommerce.customer_gender}, 2)",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -13586,9 +13892,10 @@ ORDER BY "source"."str0" ASC
         context
             .add_cube_load_mock(
                 expected_cube_scan.clone(),
-                simple_load_response(vec![
-                    json!({"MultiTypeCube.dim_date0": "2024-12-31T01:02:03.500"}),
-                ]),
+                simple_load_response(
+                    vec!["MultiTypeCube.dim_date0"],
+                    vec![vec![json!("2024-12-31T01:02:03.500")]],
+                ),
             )
             .await;
 
@@ -13668,9 +13975,10 @@ ORDER BY "source"."str0" ASC
             context
                 .add_cube_load_mock(
                     expected_cube_scan.clone(),
-                    simple_load_response(vec![
-                        json!({format!("MultiTypeCube.dim_date0.{expected_granularity}"): base_date}),
-                    ]),
+                    simple_load_response(
+                        vec![format!("MultiTypeCube.dim_date0.{expected_granularity}")],
+                        vec![vec![json!(base_date)]],
+                    ),
                 )
                 .await;
 
@@ -13714,9 +14022,10 @@ ORDER BY "source"."str0" ASC
         context
             .add_cube_load_mock(
                 expected_cube_scan.clone(),
-                simple_load_response(vec![
-                    json!({"MultiTypeCube.dim_date0": "2024-12-31T01:02:03.500"}),
-                ]),
+                simple_load_response(
+                    vec!["MultiTypeCube.dim_date0"],
+                    vec![vec![json!("2024-12-31T01:02:03.500")]],
+                ),
             )
             .await;
 
@@ -13795,9 +14104,10 @@ ORDER BY "source"."str0" ASC
             context
                 .add_cube_load_mock(
                     expected_cube_scan.clone(),
-                    simple_load_response(vec![
-                        json!({format!("MultiTypeCube.dim_date0.{expected_granularity}"): base_date}),
-                    ]),
+                    simple_load_response(
+                        vec![format!("MultiTypeCube.dim_date0.{expected_granularity}")],
+                        vec![vec![json!(base_date)]],
+                    ),
                 )
                 .await;
 
@@ -13829,36 +14139,14 @@ ORDER BY "source"."str0" ASC
 
         let context = TestContext::new(DatabaseProtocol::PostgreSQL).await;
 
-        // Expected scan is same for every query
-        let expected_cube_scan = V1LoadRequestQuery {
-            measures: Some(vec![]),
-            segments: Some(vec![]),
-            dimensions: Some(vec!["MultiTypeCube.dim_str0".to_string()]),
-            order: Some(vec![]),
-            ..Default::default()
-        };
-
-        context
-            .add_cube_load_mock(
-                expected_cube_scan.clone(),
-                simple_load_response(vec![
-                    json!({"MultiTypeCube.dim_str0": "foo"}),
-                    json!({"MultiTypeCube.dim_str0": null}),
-                    json!({"MultiTypeCube.dim_str0": "(none)"}),
-                    json!({"MultiTypeCube.dim_str0": "abcd"}),
-                    json!({"MultiTypeCube.dim_str0": "ab__cd"}),
-                ]),
-            )
-            .await;
-
         let exprs = [
-            ("coalesce", "COALESCE(dim_str0, '(none)')"),
-            ("nullif", "NULLIF(dim_str0, '(none)')"),
-            ("left", "LEFT(dim_str0, 2)"),
-            ("right", "RIGHT(dim_str0, 2)"),
+            ("COALESCE", "COALESCE(dim_str0, '(none)')"),
+            ("NULLIF", "NULLIF(dim_str0, '(none)')"),
+            ("LEFT", "LEFT(dim_str0, 2)"),
+            ("RIGHT", "RIGHT(dim_str0, 2)"),
         ];
 
-        for (name, expr) in exprs {
+        for (fun, expr) in exprs {
             // language=PostgreSQL
             let query = format!(
                 r#"
@@ -13869,21 +14157,30 @@ ORDER BY "source"."str0" ASC
             "#
             );
 
-            assert_eq!(
-                context
-                    .convert_sql_to_cube_query(&query)
-                    .await
-                    .unwrap()
-                    .as_logical_plan()
-                    .find_cube_scan()
-                    .request,
-                expected_cube_scan
-            );
+            // The sort would order a truncated read of an unlimited Cube query, so the
+            // whole query is pushed down instead
+            let request = context
+                .convert_sql_to_cube_query(&query)
+                .await
+                .unwrap()
+                .as_logical_plan()
+                .find_cube_scan_wrapped_sql()
+                .request;
 
-            // Expect no dublicates in result set
-            insta::assert_snapshot!(
-                format!("noninjective_{name}_from_dimension"),
-                context.execute_query(query).await.unwrap()
+            // Expect no duplicates in result set: the call is a dimension of the Cube
+            // query, so it is grouped by rather than projected over grouped rows
+            assert_eq!(request.measures, Some(vec![]));
+            let dimensions = request.dimensions.unwrap();
+            assert_eq!(
+                dimensions.len(),
+                1,
+                "single grouped dimension: {:?}",
+                dimensions
+            );
+            assert!(
+                dimensions[0].contains(fun) && dimensions[0].contains("MultiTypeCube.dim_str0"),
+                "{fun} of the dimension is grouped by: {}",
+                dimensions[0]
             );
         }
     }
@@ -13921,8 +14218,19 @@ ORDER BY "source"."str0" ASC
         V1LoadResultAnnotation::new(json!([]), json!([]), json!([]), json!([]))
     }
 
-    pub(crate) fn simple_load_response(data: Vec<serde_json::Value>) -> V1LoadResponse {
-        V1LoadResponse::new(vec![V1LoadResult::new(empty_annotation(), data)])
+    // Build a columnar `{ members, columns }` load response from the mock's members
+    // and one primitive array per member, matching the wire format the transport
+    // consumes.
+    pub(crate) fn simple_load_response<M: Into<String>>(
+        members: Vec<M>,
+        columns: Vec<Vec<serde_json::Value>>,
+    ) -> V1LoadResponse<V1LoadResultDataColumnar> {
+        let members = members.into_iter().map(Into::into).collect();
+
+        V1LoadResponse::new(vec![V1LoadResult::new(
+            empty_annotation(),
+            V1LoadResultDataColumnar::new(members, columns),
+        )])
     }
 
     #[tokio::test]
@@ -13960,11 +14268,69 @@ ORDER BY "source"."str0" ASC
         context
             .add_cube_load_mock(
                 expected_cube_scan,
-                simple_load_response(vec![json!({"MultiTypeCube.dim_str0": "foo"})]),
+                simple_load_response(vec!["MultiTypeCube.dim_str0"], vec![vec![json!("foo")]]),
             )
             .await;
 
         insta::assert_snapshot!(context.execute_query(query).await.unwrap());
+    }
+
+    /// `LIMIT 0` should reach the transport as `limit: 0` (and not as the default row
+    /// limit), and execute into an empty result
+    #[tokio::test]
+    async fn test_cube_scan_exec_limit_zero() {
+        init_testing_logger();
+
+        let context = TestContext::new(DatabaseProtocol::PostgreSQL).await;
+
+        // language=PostgreSQL
+        let query = r#"
+            SELECT dim_str0
+            FROM MultiTypeCube
+            GROUP BY 1
+            LIMIT 0
+        "#;
+
+        let expected_cube_scan = V1LoadRequestQuery {
+            measures: Some(vec![]),
+            segments: Some(vec![]),
+            dimensions: Some(vec!["MultiTypeCube.dim_str0".to_string()]),
+            order: Some(vec![]),
+            limit: Some(0),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            context
+                .convert_sql_to_cube_query(query)
+                .await
+                .unwrap()
+                .as_logical_plan()
+                .find_cube_scan()
+                .request,
+            expected_cube_scan,
+        );
+
+        // Mock is matched by the exact request, so execution would fail here if anything
+        // downstream replaced `limit: 0` with a default limit
+        context
+            .add_cube_load_mock(
+                expected_cube_scan,
+                simple_load_response(vec!["MultiTypeCube.dim_str0"], vec![vec![]]),
+            )
+            .await;
+
+        let result = context.execute_query(query).await.unwrap();
+        assert_eq!(
+            result.trim(),
+            [
+                "+----------+",
+                "| dim_str0 |",
+                "+----------+",
+                "+----------+",
+            ]
+            .join("\n")
+        );
     }
 
     #[tokio::test]
@@ -14551,31 +14917,19 @@ ORDER BY "source"."str0" ASC
 
         let logical_plan = query_plan.as_logical_plan();
 
-        let request = logical_plan.find_cube_scan().request;
-
-        // The rewriter should recognize the complex quarter expression and
-        // simplify it to DATE_TRUNC('quarter', col) via the
-        // thoughtspot-pg-quarter-start-to-date-trunc rule, which then gets
-        // recognized as a quarter time dimension.
+        // Only the filter is pushed down here, so the scan reads raw rows and the
+        // aggregate above it still runs in post processing. The rewriter recognizes the
+        // complex quarter expression and simplifies it to DATE_TRUNC('quarter', col) via
+        // the thoughtspot-pg-quarter-start-to-date-trunc rule.
+        let request = logical_plan.find_cube_scan_wrapped_sql_deep().request;
         assert_eq!(
-            request,
-            V1LoadRequestQuery {
-                measures: Some(vec!["KibanaSampleDataEcommerce.sumPrice".to_string(),]),
-                dimensions: Some(vec![
-                    "KibanaSampleDataEcommerce.order_date".to_string(),
-                    "KibanaSampleDataEcommerce.customer_gender".to_string(),
-                ]),
-                segments: Some(vec![]),
-                time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
-                    dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                    granularity: Some("quarter".to_string()),
-                    date_range: None,
-                },]),
-                order: Some(vec![]),
-                ungrouped: Some(true),
-                ..Default::default()
-            }
+            member_expression_sql(&request.segments),
+            [
+                "((DATEDIFF(day, CAST(${KibanaSampleDataEcommerce.order_date.quarter} AS DATE), \
+                 CAST(${KibanaSampleDataEcommerce.order_date} AS DATE)) + 1) <= 45)",
+            ]
         );
+        assert_eq!(request.ungrouped, Some(true));
     }
 
     #[tokio::test]
@@ -15054,17 +15408,14 @@ ORDER BY "source"."str0" ASC
         )
         .await;
 
+        let request = query_plan
+            .as_logical_plan()
+            .find_cube_scan_wrapped_sql()
+            .request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            query_plan.as_logical_plan().find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec![
-                    "KibanaSampleDataEcommerce.taxful_total_price".to_string()
-                ]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
+            member_expression_sql(&request.dimensions),
+            ["-(${KibanaSampleDataEcommerce.taxful_total_price})",]
         );
     }
 
@@ -15099,6 +15450,64 @@ ORDER BY "source"."str0" ASC
             .wrapped_sql
             .sql
             .contains("NOT ("));
+    }
+
+    #[tokio::test]
+    async fn test_width_bucket_push_down() {
+        if !Rewriter::sql_push_down_enabled() {
+            return;
+        }
+        init_testing_logger();
+
+        // The bucket count is an Int64 literal here, while Postgres types it as int4:
+        // the stub signature has to accept both, otherwise planning fails on coercion.
+        let query_plan = convert_select_to_query_plan(
+            "
+            SELECT WIDTH_BUCKET(k.taxful_total_price, -301, 2200, 36) AS b, COUNT(1)
+            FROM KibanaSampleDataEcommerce AS k
+            GROUP BY 1
+            "
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+
+        let physical_plan = query_plan.as_physical_plan().await.unwrap();
+        println!(
+            "Physical plan: {}",
+            displayable(physical_plan.as_ref()).indent()
+        );
+
+        let logical_plan = query_plan.as_logical_plan();
+        assert!(logical_plan
+            .find_cube_scan_wrapped_sql()
+            .wrapped_sql
+            .sql
+            .contains(
+                "WIDTH_BUCKET(${KibanaSampleDataEcommerce.taxful_total_price}, -301, 2200, 36)"
+            ));
+
+        // Same call with an Int32 bucket count, which matches the other arm of the
+        // stub signature. It has to render identically.
+        let query_plan = convert_select_to_query_plan(
+            "
+            SELECT WIDTH_BUCKET(k.taxful_total_price, -301, 2200, CAST(36 AS INT)) AS b, COUNT(1)
+            FROM KibanaSampleDataEcommerce AS k
+            GROUP BY 1
+            "
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+
+        assert!(query_plan
+            .as_logical_plan()
+            .find_cube_scan_wrapped_sql()
+            .wrapped_sql
+            .sql
+            .contains(
+                "WIDTH_BUCKET(${KibanaSampleDataEcommerce.taxful_total_price}, -301, 2200, 36)"
+            ));
     }
 
     #[tokio::test]
@@ -15416,6 +15825,106 @@ ORDER BY "source"."str0" ASC
         let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
         assert!(sql.contains("DATE_ADD("));
         assert!(sql.contains("INTERVAL '7 DAY'"));
+    }
+
+    #[tokio::test]
+    async fn test_int_division_template() {
+        init_testing_logger();
+
+        let int_division_templates = vec![(
+            "expressions/int_division".to_string(),
+            "CAST(TRUNC({{ left }} / {{ right }}) AS BIGINT)".to_string(),
+        )];
+
+        // Integer / integer division must be rendered through the
+        // expressions/int_division template to keep PostgreSQL integer division
+        // semantics on dialects where `/` is decimal or float division
+        let query_plan = convert_select_to_query_plan_customized(
+            "
+            SELECT customer_gender, COUNT(*) / NULLIF(COUNT(DISTINCT notes), 0) AS ratio
+            FROM KibanaSampleDataEcommerce
+            WHERE LOWER(customer_gender) = 'test'
+            GROUP BY 1
+            ORDER BY 2 DESC
+            LIMIT 100
+            "
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+            int_division_templates.clone(),
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
+        assert!(
+            sql.contains("CAST(TRUNC("),
+            "{}",
+            "int/int division must use expressions/int_division template, got: {sql}"
+        );
+
+        // Float division must stay on the plain binary expression template
+        let query_plan = convert_select_to_query_plan_customized(
+            "
+            SELECT customer_gender, SUM(taxful_total_price) / NULLIF(COUNT(DISTINCT notes), 0) AS ratio
+            FROM KibanaSampleDataEcommerce
+            WHERE LOWER(customer_gender) = 'test'
+            GROUP BY 1
+            ORDER BY 2 DESC
+            LIMIT 100
+            "
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+            int_division_templates,
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
+        assert!(
+            !sql.contains("CAST(TRUNC("),
+            "{}",
+            "float division must not use expressions/int_division template, got: {sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_timestamp_literal_from_date_only_string() {
+        if !Rewriter::sql_push_down_enabled() {
+            return;
+        }
+        init_testing_logger();
+
+        // MySQL-style timestamp_literal template: ISO-8601 'T'/'Z' markers are
+        // stripped with the replace filter. A date-only string cast to timestamp
+        // constant-folds, so the resulting constant must be rendered through the
+        // timestamp_literal template instead of being emitted bare
+        let templates = vec![(
+            "expressions/timestamp_literal".to_string(),
+            "TIMESTAMP('{{ value | replace(\"T\", \" \") | replace(\"Z\", \"\") }}')".to_string(),
+        )];
+
+        let query_plan = convert_select_to_query_plan_customized(
+            r#"
+            SELECT customer_gender
+            FROM KibanaSampleDataEcommerce
+            WHERE DATE_ADD(order_date, INTERVAL '2 DAY') < CAST('2021-01-01' AS TIMESTAMP)
+            GROUP BY 1
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+            templates,
+        )
+        .await;
+
+        let request = query_plan
+            .as_logical_plan()
+            .find_cube_scan_wrapped_sql()
+            .request;
+        let request_json = serde_json::to_string(&request).unwrap();
+        assert!(
+            request_json.contains("TIMESTAMP('2021-01-01 00:00:00.000')"),
+            "{}", "timestamp literal must render through the timestamp_literal template, got: {request_json}"
+        );
     }
 
     #[tokio::test]
@@ -16085,8 +16594,7 @@ LIMIT {{ limit }}{% endif %}"#.to_string(),
                     dimension: "KibanaSampleDataEcommerce.order_date".to_owned(),
                     granularity: Some("month".to_string()),
                     date_range: Some(json!(vec![
-                        // WHY NOT "2025-01-01T00:00:00.000Z".to_string(), ?
-                        "2025-01-01".to_string(),
+                        "2025-01-01T00:00:00.000Z".to_string(),
                         "2025-01-31T23:59:59.999Z".to_string()
                     ])),
                 }]),
@@ -16405,58 +16913,29 @@ LIMIT {{ limit }}{% endif %}"#.to_string(),
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec![]),
-                segments: Some(vec![]),
-                time_dimensions: Some(vec![
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("year".to_string()),
-                        date_range: None
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("quarter".to_string()),
-                        date_range: None
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("month".to_string()),
-                        date_range: None
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("week".to_string()),
-                        date_range: None
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("day".to_string()),
-                        date_range: None
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("hour".to_string()),
-                        date_range: None
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("minute".to_string()),
-                        date_range: None
-                    },
-                    V1LoadRequestQueryTimeDimension {
-                        dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                        granularity: Some("second".to_string()),
-                        date_range: None
-                    },
-                ]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.dimensions),
+            [
+                "${KibanaSampleDataEcommerce.order_date.year}",
+                "EXTRACT(year FROM ${KibanaSampleDataEcommerce.order_date})",
+                "${KibanaSampleDataEcommerce.order_date.quarter}",
+                "EXTRACT(quarter FROM ${KibanaSampleDataEcommerce.order_date})",
+                "${KibanaSampleDataEcommerce.order_date.month}",
+                "EXTRACT(month FROM ${KibanaSampleDataEcommerce.order_date})",
+                "${KibanaSampleDataEcommerce.order_date.week}",
+                "EXTRACT(week FROM ${KibanaSampleDataEcommerce.order_date})",
+                "${KibanaSampleDataEcommerce.order_date.day}",
+                "EXTRACT(day FROM ${KibanaSampleDataEcommerce.order_date})",
+                "${KibanaSampleDataEcommerce.order_date.hour}",
+                "EXTRACT(hour FROM ${KibanaSampleDataEcommerce.order_date})",
+                "${KibanaSampleDataEcommerce.order_date.minute}",
+                "EXTRACT(minute FROM ${KibanaSampleDataEcommerce.order_date})",
+                "${KibanaSampleDataEcommerce.order_date.second}",
+                "EXTRACT(second FROM ${KibanaSampleDataEcommerce.order_date})",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -16490,24 +16969,27 @@ LIMIT {{ limit }}{% endif %}"#.to_string(),
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert!(member_expression_sql(&request.measures).is_empty());
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec![]),
-                segments: Some(vec![]),
-                time_dimensions: Some(vec![V1LoadRequestQueryTimeDimension {
-                    dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
-                    granularity: Some("quarter".to_string()),
-                    date_range: Some(json!(vec![
-                        "2024-01-01T00:00:00.000Z".to_string(),
-                        "2024-12-31T23:59:59.999Z".to_string(),
-                    ])),
-                },]),
-                order: Some(vec![]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.dimensions),
+            [
+                "${KibanaSampleDataEcommerce.order_date.quarter}",
+                "EXTRACT(quarter FROM ${KibanaSampleDataEcommerce.order_date})",
+            ]
+        );
+        assert!(member_expression_sql(&request.segments).is_empty());
+        assert_eq!(
+            request.time_dimensions,
+            Some(vec![V1LoadRequestQueryTimeDimension {
+                dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
+                granularity: None,
+                date_range: Some(json!(vec![
+                    "2024-01-01T00:00:00.000Z",
+                    "2024-12-31T23:59:59.999Z"
+                ])),
+            }])
+        );
     }
 
     #[tokio::test]
@@ -17047,8 +17529,8 @@ LIMIT {{ limit }}{% endif %}"#.to_string(),
                     dimension: "KibanaSampleDataEcommerce.order_date".to_string(),
                     granularity: None,
                     date_range: Some(json!(vec![
-                        "2024-01-01".to_string(),
-                        "2024-02-29".to_string()
+                        "2024-01-01T00:00:00.000Z".to_string(),
+                        "2024-02-29T00:00:00.000Z".to_string()
                     ]))
                 }]),
                 order: Some(vec![]),
@@ -17292,6 +17774,26 @@ LIMIT {{ limit }}{% endif %}"#.to_string(),
     }
 
     #[tokio::test]
+    async fn test_array_agg_distinct() -> Result<(), CubeError> {
+        insta::assert_snapshot!(
+            "array_agg_distinct",
+            execute_query(
+                r#"
+                SELECT k, ARRAY_AGG(DISTINCT v) AS v
+                FROM (VALUES ('a', 1.5), ('a', 1.5), ('b', 2.0)) AS t(k, v)
+                GROUP BY k
+                ORDER BY k
+                "#
+                .to_string(),
+                DatabaseProtocol::PostgreSQL
+            )
+            .await?
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_format_function() -> Result<(), CubeError> {
         // Test: Basic usage with a single string
         let result = execute_query(
@@ -17394,6 +17896,203 @@ LIMIT {{ limit }}{% endif %}"#.to_string(),
         let logical_plan = query_plan.as_logical_plan();
         let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
         assert!(sql.contains("OVER (PARTITION BY"));
+
+        let physical_plan = query_plan.as_physical_plan().await.unwrap();
+        println!(
+            "Physical plan: {}",
+            displayable(physical_plan.as_ref()).indent()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sort_by_window_expr_sql_push_down() {
+        if !Rewriter::sql_push_down_enabled() {
+            return;
+        }
+        init_testing_logger();
+
+        let query_plan = convert_select_to_query_plan(
+            r#"
+            WITH monthly AS (
+                SELECT
+                    customer_gender,
+                    DATE_TRUNC('month', order_date) AS order_date_month,
+                    MEASURE(sumPrice) AS monthly_spend
+                FROM KibanaSampleDataEcommerce
+                GROUP BY 1, 2
+                LIMIT 5000
+            )
+            SELECT
+                customer_gender,
+                order_date_month,
+                monthly_spend,
+                SUM(monthly_spend) OVER (PARTITION BY customer_gender) AS ytd_total
+            FROM monthly
+            ORDER BY ytd_total DESC, customer_gender, order_date_month
+            LIMIT 5000
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
+        // ORDER BY must reference the window expression by its generated alias,
+        // not by the raw DataFusion expression name
+        assert!(!sql.contains("PARTITION BY [#"));
+        let window_alias = &regex::Regex::new(r#"OVER \(PARTITION BY [^)]+\) "([^"]+)""#)
+            .unwrap()
+            .captures(&sql)
+            .expect("window expression with alias must be present in generated SQL")[1];
+        assert!(sql.contains(&format!(r#"ORDER BY "{window_alias}" DESC"#)));
+
+        let physical_plan = query_plan.as_physical_plan().await.unwrap();
+        println!(
+            "Physical plan: {}",
+            displayable(physical_plan.as_ref()).indent()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sort_by_literal_aliases_sql_push_down() {
+        if !Rewriter::sql_push_down_enabled() {
+            return;
+        }
+        init_testing_logger();
+
+        let query_plan = convert_select_to_query_plan(
+            r#"
+            WITH with_rate AS (
+                SELECT
+                    customer_gender,
+                    notes,
+                    SUM(taxful_total_price) AS hourly_rate
+                FROM KibanaSampleDataEcommerce
+                GROUP BY 1, 2
+            )
+            SELECT
+                customer_gender,
+                19 AS hour_slot,
+                8 AS minute_slot,
+                SUM(hourly_rate) AS total_price
+            FROM with_rate
+            GROUP BY 1, 2, 3
+            ORDER BY hour_slot ASC, minute_slot DESC, customer_gender ASC
+            LIMIT 50000
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
+        let hour_slot_alias = &Regex::new(r#"\b19 "([^"]+)""#)
+            .unwrap()
+            .captures(&sql)
+            .unwrap_or_else(|| {
+                panic!(
+                    "aliased literal 19 must be present in generated SQL: {}",
+                    sql
+                )
+            })[1];
+        let minute_slot_alias = &Regex::new(r#"\b8 "([^"]+)""#)
+            .unwrap()
+            .captures(&sql)
+            .unwrap_or_else(|| {
+                panic!(
+                    "aliased literal 8 must be present in generated SQL: {}",
+                    sql
+                )
+            })[1];
+        let expected_order =
+            format!(r#"ORDER BY "{hour_slot_alias}" ASC, "{minute_slot_alias}" DESC"#);
+        assert!(
+            sql.contains(&expected_order),
+            "unexpected ORDER BY: {}",
+            sql
+        );
+        assert!(
+            sql.contains(r#", "with_rate"."customer_gender" ASC"#),
+            "ordinary sort expression must be preserved: {}",
+            sql
+        );
+
+        let physical_plan = query_plan.as_physical_plan().await.unwrap();
+        println!(
+            "Physical plan: {}",
+            displayable(physical_plan.as_ref()).indent()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sort_by_projected_literal_alias_sql_push_down() {
+        if !Rewriter::sql_push_down_enabled() {
+            return;
+        }
+        init_testing_logger();
+
+        let query_plan = convert_select_to_query_plan(
+            r#"
+            WITH with_rate AS (
+                SELECT
+                    customer_gender,
+                    SUM(taxful_total_price) AS hourly_rate
+                FROM KibanaSampleDataEcommerce
+                GROUP BY 1
+            )
+            SELECT customer_gender, 19 AS hour_slot, hourly_rate
+            FROM with_rate
+            ORDER BY hour_slot ASC, customer_gender ASC
+            LIMIT 100
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
+        assert!(
+            sql.contains(r#"ORDER BY "hour_slot" ASC, "with_rate"."customer_gender" ASC"#),
+            "literal sort expression must reference the projected alias: {}",
+            sql
+        );
+
+        let physical_plan = query_plan.as_physical_plan().await.unwrap();
+        println!(
+            "Physical plan: {}",
+            displayable(physical_plan.as_ref()).indent()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sort_by_projected_literal_alias_push_to_cube() {
+        if !Rewriter::sql_push_down_enabled() {
+            return;
+        }
+        init_testing_logger();
+
+        let query_plan = convert_select_to_query_plan(
+            r#"
+            SELECT customer_gender, 19 AS hour_slot, taxful_total_price
+            FROM KibanaSampleDataEcommerce
+            ORDER BY hour_slot ASC
+            LIMIT 100
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
+        assert_eq!(
+            request.order,
+            Some(vec![vec!["hour_slot".to_string(), "asc".to_string()]])
+        );
+        assert_eq!(request.limit, Some(100));
 
         let physical_plan = query_plan.as_physical_plan().await.unwrap();
         println!(
@@ -17610,21 +18309,27 @@ LIMIT {{ limit }}{% endif %}"#.to_string(),
         .await
         .as_logical_plan();
 
+        let request = logical_plan.find_cube_scan_wrapped_sql().request;
         assert_eq!(
-            logical_plan.find_cube_scan().request,
-            V1LoadRequestQuery {
-                measures: Some(vec![]),
-                dimensions: Some(vec!["Logs.id".to_string(),]),
-                segments: Some(vec![]),
-                order: Some(vec![]),
-                ungrouped: Some(true),
-                join_hints: Some(vec![
-                    vec!["KibanaSampleDataEcommerce".to_string(), "Logs".to_string()],
-                    vec!["KibanaSampleDataEcommerce".to_string(), "Logs".to_string()],
-                ]),
-                ..Default::default()
-            }
-        )
+            member_expression_sql(&request.dimensions),
+            ["${Logs.id}", "${Logs.id}"]
+        );
+        assert_eq!(
+            request.join_hints,
+            Some(vec![
+                vec!["KibanaSampleDataEcommerce".to_string(), "Logs".to_string()],
+                vec!["KibanaSampleDataEcommerce".to_string(), "Logs".to_string()],
+            ])
+        );
+        // Both sort keys are pushed into the Cube query, so the row limit applies to an
+        // ordered result and picks the same rows the client asked for
+        assert_eq!(
+            request.order,
+            Some(vec![
+                vec!["id".to_string(), "asc".to_string()],
+                vec!["id".to_string(), "asc".to_string()],
+            ])
+        );
     }
 
     #[tokio::test]
@@ -18913,6 +19618,161 @@ LIMIT {{ limit }}{% endif %}"#.to_string(),
         assert!(error.to_string().contains("required to be pushed down"));
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_union_with_different_column_counts_returns_error() {
+        init_testing_logger();
+
+        let error = execute_query(
+            "SELECT 1 UNION ALL SELECT 1, 2".to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await
+        .expect_err("Query should return an error");
+        assert!(error
+            .to_string()
+            .contains("UNION queries must have the same number of columns (left: 1, right: 2)"));
+    }
+
+    #[tokio::test]
+    async fn test_order_by_ungrouped_column_returns_error() {
+        init_testing_logger();
+
+        // ORDER BY expression references a column consumed by the Aggregate and not
+        // present in GROUP BY — the query is invalid and must be rejected during
+        // planning instead of producing unresolvable SQL for the data source
+        let error = TestContext::new(DatabaseProtocol::PostgreSQL)
+            .await
+            .convert_sql_to_cube_query(
+                r#"
+                SELECT
+                    CASE
+                        WHEN order_date >= '2024-06-01' THEN 'recent'
+                        ELSE 'older'
+                    END AS time_period,
+                    MEASURE(count) AS cnt
+                FROM KibanaSampleDataEcommerce
+                GROUP BY 1
+                ORDER BY CASE WHEN order_date >= '2024-06-01' THEN 1 ELSE 2 END
+                "#,
+            )
+            .await
+            .expect_err("query with ORDER BY over ungrouped column should not plan");
+
+        assert!(error
+            .to_string()
+            .contains("must appear in the GROUP BY clause or be used in an aggregate function"));
+    }
+
+    #[tokio::test]
+    async fn test_cte_order_by_unprojected_column() {
+        init_testing_logger();
+
+        // The CTE's ORDER BY references `cnt`, which is not in the CTE's projection;
+        // the sort column must be resolved through the CTE's aliased projection
+        // during DF post-processing planning
+        let query_plan = convert_select_to_query_plan(
+            // language=PostgreSQL
+            r#"
+            WITH t1 AS (
+                SELECT
+                    customer_gender,
+                    taxful_total_price AS price,
+                    MEASURE(count) AS cnt
+                FROM KibanaSampleDataEcommerce
+                GROUP BY 1, 2
+            ),
+            t2 AS (
+                SELECT customer_gender, price
+                FROM t1
+                ORDER BY customer_gender, cnt DESC
+            )
+            SELECT * FROM t2
+            LIMIT 100
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let request = logical_plan.find_cube_scan().request;
+        assert_eq!(
+            request.dimensions,
+            Some(vec![
+                "KibanaSampleDataEcommerce.customer_gender".to_string(),
+                "KibanaSampleDataEcommerce.taxful_total_price".to_string(),
+            ])
+        );
+        assert_eq!(
+            request.order,
+            Some(vec![
+                vec![
+                    "KibanaSampleDataEcommerce.customer_gender".to_string(),
+                    "asc".to_string(),
+                ],
+                vec![
+                    "KibanaSampleDataEcommerce.count".to_string(),
+                    "desc".to_string(),
+                ],
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_distinct_on_cte() {
+        init_testing_logger();
+
+        // DISTINCT ON was silently dropped during planning; it must dedupe,
+        // keeping the first row per group, in DF post-processing over the
+        // inner cube scan
+        let query_plan = convert_select_to_query_plan(
+            // language=PostgreSQL
+            r#"
+            WITH t1 AS (
+                SELECT
+                    customer_gender,
+                    taxful_total_price AS price,
+                    MEASURE(count) AS cnt
+                FROM KibanaSampleDataEcommerce
+                GROUP BY 1, 2
+            ),
+            t2 AS (
+                SELECT DISTINCT ON (customer_gender) customer_gender, cnt
+                FROM t1
+                ORDER BY customer_gender, cnt DESC
+            )
+            SELECT * FROM t2
+            LIMIT 100
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL,
+        )
+        .await;
+
+        let logical_plan = query_plan.as_logical_plan();
+        let request = logical_plan.find_cube_scan().request;
+        assert_eq!(
+            request.measures,
+            Some(vec!["KibanaSampleDataEcommerce.count".to_string()])
+        );
+        assert_eq!(
+            request.dimensions,
+            Some(vec![
+                "KibanaSampleDataEcommerce.customer_gender".to_string(),
+                "KibanaSampleDataEcommerce.taxful_total_price".to_string(),
+            ])
+        );
+        // The dedupe must be present; previously DISTINCT ON was silently dropped. The
+        // ranking window is pushed to the data source, so it shows up in the generated
+        // SQL rather than as a DataFusion node
+        let sql = logical_plan.find_cube_scan_wrapped_sql().wrapped_sql.sql;
+        assert!(
+            sql.contains("ROW_NUMBER() OVER (PARTITION BY"),
+            "generated SQL must contain the DISTINCT ON window: {}",
+            sql
+        );
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-empty-function */
 
-import { SchemaFileRepository, withTimeout } from '@cubejs-backend/shared';
+import { dropPreAggregationsSchemaPin, SchemaFileRepository, withTimeout } from '@cubejs-backend/shared';
 
 import {
   CreateOptions,
@@ -96,6 +96,14 @@ describe('index.test', () => {
     delete process.env.CUBEJS_ROLLUP_ONLY;
     delete process.env.CUBEJS_SCHEDULED_REFRESH;
     delete process.env.CUBEJS_SCHEDULED_REFRESH_TIMER;
+    delete process.env.CUBEJS_SCHEDULED_REFRESH_TIMER_INTERVAL_ONLY;
+    delete process.env.CUBEJS_LOG_REDACTION;
+
+    // The cores built here take the pin and are never shut down, so without this the
+    // first dev-mode one leaves `dev_pre_aggregations` set and every later case that
+    // resolves its own schema prints the conflict warning at it
+    dropPreAggregationsSchemaPin();
+    delete process.env.CUBEJS_PRE_AGGREGATIONS_SCHEMA;
 
     process.env.NODE_ENV = 'development';
     process.env.CUBEJS_API_SECRET = 'api-secret';
@@ -122,32 +130,57 @@ describe('index.test', () => {
     };
 
     expect(() => new CubejsServerCore(options))
-      .toThrowError(/"compilerCacheSize" must be greater than or equal to 0/);
+      .toThrowError(/"compilerCacheSize" must be greater than or equal to 1/);
   });
 
-  test('Should create instance of CubejsServerCore, orchestratorOptions as func', () => {
+  // 0 used to validate and then get silently replaced by the default through the
+  // `|| 250` guards, which reads like a way to disable the compiler cache but isn't.
+  test('Should throw error, compilerCacheSize of 0', () => {
+    const options = {
+      externalDbType: <DatabaseType>'mysql',
+      devServer: true,
+      compilerCacheSize: 0,
+    };
+
+    expect(() => new CubejsServerCore(options))
+      .toThrowError(/"compilerCacheSize" must be greater than or equal to 1/);
+  });
+
+  test('Should create instance of CubejsServerCore, orchestratorOptions as func', async () => {
     const options = {
       driverFactory: () => <any>({ type: 'mysql' }),
       orchestratorOptions: () => <any>{}
     };
 
-    expect(new CubejsServerCore(options))
-      .toBeInstanceOf(CubejsServerCore);
+    const cubejsServerCore = new CubejsServerCore(options);
+
+    try {
+      expect(cubejsServerCore).toBeInstanceOf(CubejsServerCore);
+    } finally {
+      await cubejsServerCore.beforeShutdown();
+      await cubejsServerCore.shutdown();
+    }
   });
 
   const getCreateOrchestratorOptionsFromServer = async (options: CreateOptions) => {
     const cubejsServerCore = new CubejsServerCoreOpen(<any>options);
-    expect(cubejsServerCore).toBeInstanceOf(CubejsServerCore);
 
-    const createOrchestratorApiSpy = jest.spyOn(cubejsServerCore, 'createOrchestratorApi');
-    await cubejsServerCore.getOrchestratorApi({
-      requestId: 'XXX',
-      authInfo: null,
-      securityContext: null,
-    });
+    try {
+      expect(cubejsServerCore).toBeInstanceOf(CubejsServerCore);
 
-    expect(createOrchestratorApiSpy.mock.calls.length).toEqual(1);
-    return createOrchestratorApiSpy.mock.calls[0];
+      const createOrchestratorApiSpy = jest.spyOn(cubejsServerCore, 'createOrchestratorApi');
+      await cubejsServerCore.getOrchestratorApi({
+        requestId: 'XXX',
+        authInfo: null,
+        securityContext: null,
+      });
+
+      expect(createOrchestratorApiSpy.mock.calls.length).toEqual(1);
+      return createOrchestratorApiSpy.mock.calls[0];
+    } finally {
+      await cubejsServerCore.beforeShutdown();
+      await cubejsServerCore.shutdown();
+    }
   };
 
   test('driverFactory should return driver, failure', async () => {
@@ -165,6 +198,9 @@ describe('index.test', () => {
   });
 
   test('externalDriverFactory should return driver, failure', async () => {
+    // No driverFactory and no CUBEJS_DB_TYPE, which only dev mode allows
+    process.env.CUBEJS_DEV_MODE = 'true';
+
     const options: CreateOptions = { externalDriverFactory: () => <any>null, };
 
     const [_driverFactory, orchestratorOptions] = await getCreateOrchestratorOptionsFromServer(options);
@@ -477,11 +513,17 @@ describe('index.test', () => {
     });
   });
 
-  test('Should create instance of CubejsServerCore, dbType from process.env.CUBEJS_DB_TYPE', () => {
+  test('Should create instance of CubejsServerCore, dbType from process.env.CUBEJS_DB_TYPE', async () => {
     process.env.CUBEJS_DB_TYPE = 'mysql';
 
-    expect(new CubejsServerCore({}))
-      .toBeInstanceOf(CubejsServerCore);
+    const cubejsServerCore = new CubejsServerCore({});
+
+    try {
+      expect(cubejsServerCore).toBeInstanceOf(CubejsServerCore);
+    } finally {
+      await cubejsServerCore.beforeShutdown();
+      await cubejsServerCore.shutdown();
+    }
   });
 
   test('Should create instance of CubejsServerCore, on unsupported platform for Cube Store', async () => {
@@ -520,13 +562,68 @@ describe('index.test', () => {
     ]);
   });
 
-  test('Pass all required (dev mode) without apiSecret (should be autogenerated)', () => {
+  test('Should log query values as they are in development mode by default', async () => {
+    const logger = jest.fn(() => {
+      //
+    });
+    const params = { query: { filters: [{ member: 'Orders.email', operator: 'equals', values: ['john@example.com'] }] } };
+
+    process.env.CUBEJS_DB_TYPE = 'mysql';
+    process.env.CUBEJS_DEV_MODE = 'true';
+
+    const cubejsServerCore = new CubejsServerCoreOpen({ logger });
+    cubejsServerCore.logger('Load Request', params);
+    await cubejsServerCore.beforeShutdown();
+    await cubejsServerCore.shutdown();
+
+    expect(logger.mock.calls).toEqual([['Load Request', params]]);
+  });
+
+  test('Should redact query values in every log event in production by default', async () => {
+    const logger = jest.fn(() => {
+      //
+    });
+    const queryKey = ['SELECT * FROM orders WHERE email = ?', ['john@example.com'], []];
+
+    process.env.NODE_ENV = 'production';
+    process.env.CUBEJS_DB_TYPE = 'mysql';
+
+    const cubejsServerCore = new CubejsServerCoreOpen({ logger });
+    // What the gateway and the query orchestrator hand to the core logger
+    cubejsServerCore.logger('Load Request', {
+      query: { filters: [{ member: 'Orders.email', operator: 'equals', values: ['john@example.com'] }] },
+      apiType: 'rest',
+    });
+    cubejsServerCore.logger('Performing query', {
+      queryKey,
+      requestId: 'r1',
+    });
+    await cubejsServerCore.beforeShutdown();
+    await cubejsServerCore.shutdown();
+
+    expect(logger.mock.calls).toEqual([
+      ['Load Request', { query: { filters: [{ member: 'Orders.email', operator: 'equals', values: ['redacted'] }] }, apiType: 'rest' }],
+      ['Performing query', {
+        queryKey: ['SELECT * FROM orders WHERE email = ?', ['redacted'], []],
+        requestId: 'r1',
+      }],
+    ]);
+  });
+
+  test('Pass all required (dev mode) without apiSecret (should be autogenerated)', async () => {
     delete process.env.CUBEJS_API_SECRET;
 
     process.env.CUBEJS_DEV_MODE = 'true';
     process.env.CUBEJS_DB_TYPE = 'mysql';
 
-    expect(new CubejsServerCore({ jwt: { jwkUrl: 'https://test.com/j.json' } })).toBeInstanceOf(CubejsServerCore);
+    const cubejsServerCore = new CubejsServerCore({ jwt: { jwkUrl: 'https://test.com/j.json' } });
+
+    try {
+      expect(cubejsServerCore).toBeInstanceOf(CubejsServerCore);
+    } finally {
+      await cubejsServerCore.beforeShutdown();
+      await cubejsServerCore.shutdown();
+    }
   });
 
   test('Should throw error, options are required (production mode)', () => {
@@ -554,16 +651,25 @@ describe('index.test', () => {
       .toThrowError('Either CUBEJS_DB_TYPE or CreateOptions.driverFactory must be specified');
   });
 
-  test('Pass all required props (production mode with JWK URL)', () => {
+  test('Pass all required props (production mode with JWK URL)', async () => {
     delete process.env.CUBEJS_API_SECRET;
 
     process.env.NODE_ENV = 'production';
     process.env.CUBEJS_DB_TYPE = 'mysql';
 
-    expect(new CubejsServerCore({ jwt: { jwkUrl: 'https://test.com/j.json' } })).toBeInstanceOf(CubejsServerCore);
+    const cubejsServerCore = new CubejsServerCore({ jwt: { jwkUrl: 'https://test.com/j.json' } });
+
+    try {
+      expect(cubejsServerCore).toBeInstanceOf(CubejsServerCore);
+    } finally {
+      await cubejsServerCore.beforeShutdown();
+      await cubejsServerCore.shutdown();
+    }
   });
 
   test('Should not throw when the required options are missing in dev mode and no config file exists', () => {
+    process.env.CUBEJS_DEV_MODE = 'true';
+
     expect(() => {
       jest.spyOn(CubejsServerCoreOpen.prototype, 'isReadyForQueryProcessing').mockImplementation(() => false);
       // eslint-disable-next-line
@@ -573,7 +679,7 @@ describe('index.test', () => {
       .not.toThrow();
   });
 
-  const expectRefreshTimerOption = (input, output, setProduction: boolean = false) => {
+  const expectRefreshTimerOption = (input: number | boolean | undefined, output: number | boolean, setProduction: boolean = false) => {
     test(`scheduledRefreshTimer option ${input}`, async () => {
       if (setProduction) {
         process.env.NODE_ENV = 'production';
@@ -618,6 +724,54 @@ describe('index.test', () => {
     await cubejsServerCore.beforeShutdown();
     await cubejsServerCore.shutdown();
   });
+
+  const expectIntervalOnlyRefreshTimer = (
+    { input, refreshWorker, scheduledRefresh, nodeEnv = 'production', output }: {
+      input: boolean | number,
+      refreshWorker?: string,
+      scheduledRefresh?: string,
+      nodeEnv?: string,
+      output: number | false
+    }
+  ) => {
+    test(`CUBEJS_SCHEDULED_REFRESH_TIMER_INTERVAL_ONLY with scheduledRefreshTimer ${input}, CUBEJS_REFRESH_WORKER=${refreshWorker}, CUBEJS_SCHEDULED_REFRESH=${scheduledRefresh}, NODE_ENV=${nodeEnv}`, async () => {
+      process.env.NODE_ENV = nodeEnv;
+      process.env.CUBEJS_SCHEDULED_REFRESH_TIMER_INTERVAL_ONLY = 'true';
+      if (refreshWorker !== undefined) {
+        process.env.CUBEJS_REFRESH_WORKER = refreshWorker;
+      }
+      if (scheduledRefresh !== undefined) {
+        process.env.CUBEJS_SCHEDULED_REFRESH = scheduledRefresh;
+      }
+
+      const cubejsServerCore = new CubejsServerCoreOpen({
+        driverFactory: () => (<any>{ type: 'mysql' }),
+        apiSecret: 'secret',
+        scheduledRefreshTimer: input,
+      });
+
+      if (output === false) {
+        expect(cubejsServerCore.optsHandler.configuredForScheduledRefresh()).toBe(false);
+      } else {
+        expect(cubejsServerCore.optsHandler.getScheduledRefreshInterval()).toEqual(output);
+      }
+
+      await cubejsServerCore.beforeShutdown();
+      await cubejsServerCore.shutdown();
+    });
+  };
+
+  // A number alone no longer turns the refresh worker on (API / dev instances)
+  expectIntervalOnlyRefreshTimer({ input: 60, output: false });
+  expectIntervalOnlyRefreshTimer({ input: 60, refreshWorker: 'false', output: false });
+  // ...not even where the refresh worker would default on (NODE_ENV isn't production)
+  expectIntervalOnlyRefreshTimer({ input: 60, nodeEnv: 'development', output: false });
+  // On a refresh worker the number still sets the interval
+  expectIntervalOnlyRefreshTimer({ input: 60, refreshWorker: 'true', output: 60000 });
+  // ...including via the deprecated alias
+  expectIntervalOnlyRefreshTimer({ input: 60, scheduledRefresh: 'true', output: 60000 });
+  // Booleans keep their meaning
+  expectIntervalOnlyRefreshTimer({ input: true, refreshWorker: 'false', output: 30000 });
 
   const testRefreshWorkerAndRollupModes = (
     { setRefreshWorker, setScheduledRefresh, setScheduledRefreshTimer, testName, options }: {
@@ -725,7 +879,7 @@ describe('index.test', () => {
     expect(options.preAggregationsOptions.externalRefresh).toEqual(false);
   });
 
-  // Cube.js can override env
+  // cube.js config can override env
   testRefreshWorkerAndRollupModes(
     {
       testName: 'Override scheduledRefreshTimer (true) & rollupOnlyMode from cube.js',
@@ -746,7 +900,7 @@ describe('index.test', () => {
     }
   );
 
-  // Cube.js can override env
+  // cube.js config can override env
   testRefreshWorkerAndRollupModes(
     {
       testName: 'Override scheduledRefreshTimer (false) & rollupOnlyMode from cube.js',

@@ -51,16 +51,16 @@ configuration file:
 
 ```javascripttitle="cube.js"
 module.exports = {
-  // Create a new appId for each team, this prevents teams from seeing each
-  // other's data
-  // https://cube.dev/docs/product/configuration/reference/config#context_to_app_id
+  // Create a new appId for each team so that a separate data model is
+  // compiled for each of them and `COMPILE_CONTEXT` can be used below
+  // https://docs.cube.dev/reference/configuration/config#context_to_app_id
   contextToAppId: ({ securityContext }) => {
     return securityContext.team
   },
 
   // Enforce a default value for `team` if one is not provided
   // in the security context
-  // https://cube.dev/docs/product/configuration/reference/config#extendcontext
+  // https://docs.cube.dev/reference/configuration/config#extend_context
   extendContext: ({ securityContext }) => {
     if (!securityContext.team) {
       securityContext.team = "public"
@@ -158,6 +158,14 @@ You can change security context for specific query via virtual filter on:
 ```sql
 SELECT * FROM orders WHERE __user = 'anotheruser';
 ```
+
+## Session visibility
+
+System views such as `pg_catalog.pg_stat_activity` hide some details, such as
+query text, of sessions that belong to other users. A session belongs to the same
+user only when both the user name and the security context returned by
+[`checkSqlAuth()`][ref-config-check-sql-auth] are equal. Users for which
+`checkSqlAuth()` returns `superuser: true` can see details of all sessions.
 
 [preset-docs-rls-inclusive]:
   https://docs.preset.io/docs/row-level-security-rls#define-inclusive-regular-rls-filter

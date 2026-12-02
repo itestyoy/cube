@@ -2,13 +2,18 @@ import R from 'ramda';
 import moment from 'moment-timezone';
 
 import { getEnv, QueryAlias, parseSqlInterval } from '@cubejs-backend/shared';
-import { BaseQuery } from './BaseQuery';
+import { BaseQuery, type BaseQueryOptions } from './BaseQuery';
+import type { Compilers } from '../compiler/PrepareCompiler';
 import { BaseFilter } from './BaseFilter';
+import type { QueryFilterTreeItem, QueryMember } from './QueryTypes';
+import type { EvaluatedPreAggregationDefinition } from './PreAggregations';
 import { BaseSegment } from './BaseSegment';
+import { BaseMeasure } from './BaseMeasure';
+import { BaseTimeDimension } from './BaseTimeDimension';
 import { ParamAllocator } from './ParamAllocator';
 import { resolveWindowsTimezone } from './windows-iana';
 
-const abbrs = {
+const abbrs: Record<string, string> = {
   EST: 'Eastern Standard Time',
   EDT: 'Eastern Standard Time',
   CST: 'Central Standard Time',
@@ -26,14 +31,16 @@ moment.fn.zoneName = () => {
 };
 
 class MssqlParamAllocator extends ParamAllocator {
-  public paramPlaceHolder(paramIndex) {
+  public paramPlaceHolder(paramIndex: number) {
     return `@_${paramIndex + 1}`;
   }
 }
 
-const GRANULARITY_TO_INTERVAL = {
+const GRANULARITY_TO_INTERVAL: Record<string, (date: string) => string> = {
   day: (date) => `dateadd(day, DATEDIFF(day, 0, ${date}), 0)`,
-  week: (date) => `dateadd(week, DATEDIFF(week, 0, ${date}), 0)`,
+  // DATEDIFF(week) counts Sunday boundaries, so count whole days from a Monday instead. 1753-01-01 is the
+  // DATETIME lower bound, keeping the difference non-negative so integer division floors.
+  week: (date) => `dateadd(day, DATEDIFF(day, '17530101', ${date}) / 7 * 7, '17530101')`,
   hour: (date) => `dateadd(hour, DATEDIFF(hour, 0, ${date}), 0)`,
   minute: (date) => `dateadd(minute, DATEDIFF(minute, 0, ${date}), 0)`,
   second: (date) => `CAST(FORMAT(${date}, 'yyyy-MM-ddTHH:mm:ss.000') AS DATETIME2)`, // until SQL 2016, this causes an int overflow; in SQL 2016 these calls can be changed to DATEDIFF_BIG
@@ -44,11 +51,11 @@ const GRANULARITY_TO_INTERVAL = {
 
 class MssqlFilter extends BaseFilter {
   // noinspection JSMethodCanBeStatic
-  public escapeWildcardChars(param) {
+  public escapeWildcardChars(param: unknown) {
     return typeof param === 'string' ? param.replace(/([_%])/gi, '[$1]') : param;
   }
 
-  public likeIgnoreCase(column, not, param, type) {
+  public likeIgnoreCase(column: string, not: boolean, param: unknown, type: string) {
     const p = (!type || type === 'contains' || type === 'ends') ? '%' : '';
     const s = (!type || type === 'contains' || type === 'starts') ? '%' : '';
     return `LOWER(${column})${not ? ' NOT' : ''} LIKE CONCAT('${p}', LOWER(${this.allocateParam(param)}) , '${s}')`;
@@ -74,23 +81,23 @@ class MssqlSegment extends BaseSegment {
 }
 
 export class MssqlQuery extends BaseQuery {
-  private readonly useNamedTimezones: boolean;
+  protected readonly useNamedTimezones: boolean;
 
-  public constructor(compilers: any, options: any) {
+  public constructor(compilers: Compilers, options: BaseQueryOptions) {
     super(compilers, options);
 
     this.useNamedTimezones = getEnv('mssqlUseNamedTimezones', { dataSource: this.dataSource });
   }
 
-  public newFilter(filter) {
+  public newFilter(filter: QueryFilterTreeItem) {
     return new MssqlFilter(this, filter);
   }
 
-  public newSegment(segment): BaseSegment {
+  public newSegment(segment: QueryMember): BaseSegment {
     return new MssqlSegment(this, segment);
   }
 
-  public castToString(sql) {
+  public castToString(sql: string) {
     return `CAST(${sql} as VARCHAR)`;
   }
 
@@ -98,7 +105,7 @@ export class MssqlQuery extends BaseQuery {
     return strings.join(' + ');
   }
 
-  public convertTz(field) {
+  public convertTz(field: string) {
     if (this.useNamedTimezones) {
       const windowsTz = resolveWindowsTimezone(this.timezone);
       return `CAST(${field} AT TIME ZONE 'UTC' AT TIME ZONE '${windowsTz}' AS DATETIME2)`;
@@ -146,12 +153,17 @@ export class MssqlQuery extends BaseQuery {
     )`;
   }
 
-  public newParamAllocator(expressionParams) {
+  public newParamAllocator(expressionParams?: unknown[]) {
     return new MssqlParamAllocator(expressionParams);
   }
 
   // TODO replace with limitOffsetClause override
   public groupByDimensionLimit() {
+    // T-SQL requires FETCH NEXT to be greater than zero, so a zero row limit is
+    // rendered as `TOP 0` by topLimit() instead, and OFFSET is redundant for it
+    if (this.parsedRowLimit() === 0) {
+      return '';
+    }
     if (this.rowLimit) {
       return this.offset ? ` OFFSET ${parseInt(this.offset, 10)} ROWS FETCH NEXT ${parseInt(this.rowLimit, 10)} ROWS ONLY` : '';
     } else {
@@ -159,11 +171,39 @@ export class MssqlQuery extends BaseQuery {
     }
   }
 
+  public orderBy() {
+    const orderBy = super.orderBy();
+    // OFFSET/FETCH is only valid after ORDER BY, so an unordered offset gets a no-op order
+    return !orderBy && this.offset && this.parsedRowLimit() !== 0 ? ' ORDER BY (SELECT NULL)' : orderBy;
+  }
+
   public topLimit() {
+    // Deliberately a strict null check: an explicit `rowLimit: null` means "no limit",
+    // while an absent one keeps the historical TOP 10000 default below, since T-SQL has
+    // no LIMIT clause to fall back on
+    if (this.rowLimit === null) {
+      return '';
+    }
+    const rowLimit = this.parsedRowLimit();
+    // `TOP 0` is the only way to express an empty result in T-SQL, and it takes
+    // precedence over the offset branch below: OFFSET without FETCH would return rows
+    if (rowLimit === 0) {
+      return ' TOP 0';
+    }
     if (this.offset) {
       return '';
     }
-    return this.rowLimit === null ? '' : ` TOP ${this.rowLimit && parseInt(this.rowLimit, 10) || 10000}`;
+    return ` TOP ${rowLimit ?? 10000}`;
+  }
+
+  /**
+   * The legacy rollup query in `PreAggregations` renders no `topLimit()`, so a zero row
+   * limit would otherwise emit no row-limiting clause there at all (groupByDimensionLimit()
+   * cannot express it: FETCH NEXT must be >= 1 in T-SQL) and scan the whole rollup.
+   * @override
+   */
+  public zeroRowLimitTopClause() {
+    return this.parsedRowLimit() === 0 ? ' TOP 0' : '';
   }
 
   /**
@@ -195,9 +235,15 @@ export class MssqlQuery extends BaseQuery {
     return dimensionColumns.length ? ` GROUP BY ${dimensionColumns.join(', ')}` : '';
   }
 
-  public overTimeSeriesSelect(cumulativeMeasures, dateSeriesSql, baseQuery, dateJoinConditionSql, baseQueryAlias) {
+  public overTimeSeriesSelect(
+    cumulativeMeasures: BaseMeasure[],
+    dateSeriesSql: string,
+    baseQuery: string,
+    dateJoinConditionSql: string,
+    baseQueryAlias: string
+  ) {
     // Group by time dimensions
-    const timeDimensionsColumns = this.timeDimensions.map(
+    const timeDimensionsColumns: (string | null)[] = this.timeDimensions.map(
       (t) => `${t.dateSeriesAliasName()}.${this.escapeColumnName('date_from')}`
     );
 
@@ -226,16 +272,16 @@ export class MssqlQuery extends BaseQuery {
     return `DATEDIFF(SECOND,'1970-01-01', GETUTCDATE())`;
   }
 
-  public preAggregationLoadSql(cube, preAggregation, tableName) {
+  public preAggregationLoadSql(cube: string, preAggregation: EvaluatedPreAggregationDefinition, tableName: string) {
     const sqlAndParams = this.preAggregationSql(cube, preAggregation);
     return [`SELECT * INTO ${tableName} FROM (${sqlAndParams[0]}) AS PreAggregation`, sqlAndParams[1]];
   }
 
-  public wrapSegmentForDimensionSelect(sql) {
+  public wrapSegmentForDimensionSelect(sql: string) {
     return `CAST((CASE WHEN ${sql} THEN 1 ELSE 0 END) AS BIT)`;
   }
 
-  public seriesSql(timeDimension) {
+  public seriesSql(timeDimension: BaseTimeDimension) {
     const values = timeDimension.timeSeries().map(([from, to]) => `('${from}', '${to}')`);
     return `SELECT ${this.dateTimeCast('date_from')} date_from, ${this.dateTimeCast(
       'date_to'
@@ -266,23 +312,51 @@ export class MssqlQuery extends BaseQuery {
 
   public sqlTemplates() {
     const templates = super.sqlTemplates();
+    // One-argument trimming also works on SQL Server versions before 2017.
+    templates.functions.TRIM = '{% if args[1] is defined %}TRIM({{ args[1] }} FROM {{ args[0] }}){% else %}LTRIM(RTRIM({{ args[0] }})){% endif %}';
+    templates.functions.BTRIM = templates.functions.TRIM;
+    templates.functions.APPROXDISTINCT = 'APPROX_COUNT_DISTINCT({{ args_concat }})';
+    // INT tokens truncate float division. DECIMAL keeps fractional arithmetic and
+    // INT's ten whole digits, avoiding ROUND overflow from minimally sized decimals.
+    // Larger literals already infer NUMERIC; keep their precision and scale unchanged.
+    templates.expressions.float_literal = '{% if is_int32 %}CAST({{ value }} AS DECIMAL(10, 0)){% else %}{{ value }}{% endif %}';
     templates.functions.LEAST = 'LEAST({{ args_concat }})';
     templates.functions.GREATEST = 'GREATEST({{ args_concat }})';
     templates.functions.UTCTIMESTAMP = 'GETUTCDATE()';
+    templates.functions.STDDEV_SAMP = 'STDEV({{ args_concat }})';
+    templates.functions.STDDEV_POP = 'STDEVP({{ args_concat }})';
+    templates.functions.VAR_SAMP = 'VAR({{ args_concat }})';
+    templates.functions.VAR_POP = 'VARP({{ args_concat }})';
     // MSSQL ROUND requires 2 arguments: ROUND(number, length)
     templates.functions.ROUND = 'ROUND({{ args_concat }}{% if args | length < 2 %}, 0{% endif %})';
+    // DATEADD is being rewritten to DATE_ADD
+    templates.functions.DATE_ADD = 'DATEADD({{ date_part }}, {{ interval }}, {{ args[0] }})';
     // NOTE: MSSQL does not support DISTINCT clause. No workaround is available
     delete templates.functions.STRING_AGG;
     // PERCENTILE_CONT works but requires PARTITION BY
     delete templates.functions.PERCENTILECONT;
+    delete templates.functions.WIDTH_BUCKET;
+    // T-SQL has every other SQL:2003 window function, but no NTH_VALUE
+    delete templates.functions.NTH_VALUE;
     templates.expressions.like = '{{ expr }} {% if negated %}NOT {% endif %}LIKE {{ pattern }}{% if default_escape %} ESCAPE \'\\\'{% endif %}';
     delete templates.expressions.ilike;
     // MSSQL uses + for string concatenation instead of ||
     templates.expressions.concat_strings = '{{ strings | join(\' + \' ) }}';
     // NOTE: this template contains a comma; two order expressions are being generated
-    templates.expressions.sort = '{{ expr }} IS NULL {% if nulls_first %}DESC{% else %}ASC{% endif %}, {{ expr }} {% if asc %}ASC{% else %}DESC{% endif %}';
+    templates.expressions.sort = 'CASE WHEN {{ expr }} IS NULL THEN 1 ELSE 0 END {% if nulls_first %}DESC{% else %}ASC{% endif %}, {{ expr }} {% if asc %}ASC{% else %}DESC{% endif %}';
+    // Timestamp constants arrive as ISO-8601 UTC strings ('2021-01-01T00:00:00.000Z');
+    // CONVERT style 127 is defined as exactly this format (yyyy-mm-ddThh:mi:ss.mmmZ,
+    // "ISO8601 with time zone Z"). The base template renders the value bare, which is
+    // invalid T-SQL syntax
+    templates.expressions.timestamp_literal = 'CONVERT(DATETIME2, \'{{ value }}\', 127)';
     templates.types.string = 'VARCHAR';
     templates.types.boolean = 'BIT';
+    templates.expressions.true = 'CAST(1 AS BIT)';
+    templates.expressions.false = 'CAST(0 AS BIT)';
+    // SQL API expressions distinguish stored BIT values from SQL predicates.
+    // Keep UNKNOWN when a predicate is projected or used as a scalar operand.
+    templates.expressions.scalar_to_predicate = '({{ expr }} = CAST(1 AS BIT))';
+    templates.expressions.predicate_to_scalar = 'CAST(CASE WHEN {{ expr }} THEN 1 WHEN NOT ({{ expr }}) THEN 0 ELSE NULL END AS BIT)';
     templates.types.integer = 'INT';
     templates.types.float = 'FLOAT(24)';
     templates.types.double = 'FLOAT(53)';
@@ -305,15 +379,15 @@ export class MssqlQuery extends BaseQuery {
       '{% endfor %}' +
       ') AS dates (date_from, date_to)';
     // MSSQL uses recursive CTE for time series generation.
-    // The template body becomes content of `time_series AS (...)` CTE,
-    // so it self-references `time_series` for recursion.
+    // The template body becomes content of the series CTE, so it
+    // self-references that CTE (`series_name`) for recursion.
     templates.statements.generated_time_series_select =
       'SELECT CAST({{ start }} AS DATETIME2) AS date_from,\n' +
       '       DATEADD(MILLISECOND, -1, DATEADD({{ minimal_time_unit }}, 1, CAST({{ start }} AS DATETIME2))) AS date_to\n' +
       'UNION ALL\n' +
       'SELECT DATEADD({{ minimal_time_unit }}, 1, date_from),\n' +
       '       DATEADD(MILLISECOND, -1, DATEADD({{ minimal_time_unit }}, 1, DATEADD({{ minimal_time_unit }}, 1, date_from)))\n' +
-      'FROM time_series\n' +
+      'FROM {{ series_name }}\n' +
       'WHERE DATEADD({{ minimal_time_unit }}, 1, date_from) <= CAST({{ end }} AS DATETIME2)';
 
     templates.statements.generated_time_series_with_cte_range_source =
@@ -325,28 +399,50 @@ export class MssqlQuery extends BaseQuery {
       'SELECT DATEADD({{ minimal_time_unit }}, 1, date_from),\n' +
       '       DATEADD(MILLISECOND, -1, DATEADD({{ minimal_time_unit }}, 1, DATEADD({{ minimal_time_unit }}, 1, date_from))),\n' +
       '       max_date\n' +
-      'FROM time_series\n' +
+      'FROM {{ series_name }}\n' +
       'WHERE DATEADD({{ minimal_time_unit }}, 1, date_from) <= max_date';
 
     // MSSQL uses OFFSET/FETCH instead of LIMIT/OFFSET
-    templates.tesseract.ilike = 'LOWER({{ expr }}) {% if negated %}NOT {% endif %}LIKE LOWER({{ pattern }})';
+    // T-SQL has no default LIKE escape character, so the escaping the planner
+    // applies to the value (see BaseQuery's `like_escape_char`) only takes
+    // effect with an explicit clause. It goes on the predicate rather than in
+    // `like_pattern` because the pattern is wrapped in LOWER(...) here.
+    templates.tesseract.ilike = 'LOWER({{ expr }}) {% if negated %}NOT {% endif %}LIKE LOWER({{ pattern }}) ESCAPE \'\\\'';
     templates.filters.like_pattern = 'CONCAT({% if start_wild %}\'%\'{% else %}\'\'{% endif %}, LOWER({{ value }}), {% if end_wild %}\'%\'{% else %}\'\'{% endif %})';
     templates.statements.select = '{% if ctes %} WITH \n' +
       '{{ ctes | join(\',\n\') }}\n' +
       '{% endif %}' +
-      'SELECT {% if limit is not none and not order_by %}TOP {{ limit }} {% endif %}{% if distinct %}DISTINCT {% endif %}' +
+      // T-SQL clause order is SELECT [ALL | DISTINCT] [TOP (expr)], so DISTINCT has to come
+      // first: `SELECT TOP 0 DISTINCT ...` is a syntax error. A param limit (a string
+      // placeholder) needs the parenthesized `TOP (@_1)` form.
+      'SELECT {% if distinct %}DISTINCT {% endif %}{% if limit is not none and ((not order_by and not offset) or limit == 0) %}TOP {% if limit is string %}({{ limit }}){% else %}{{ limit }}{% endif %} {% endif %}' +
       '{{ select_concat | map(attribute=\'aliased\') | join(\', \') }} {% if from %}\n' +
       'FROM (\n' +
       '{{ from | indent(2, true) }}\n' +
       ') AS {{ from_alias }}{% elif from_prepared %}\n' +
       'FROM {{ from_prepared }}' +
       '{% endif %}' +
+      '{% for join in joins %}\n{{ join }}{% endfor %}' +
       '{% if filter %}\nWHERE {{ filter }}{% endif %}' +
       '{% if group_by %}\nGROUP BY {{ group_by }}{% endif %}' +
       '{% if having %}\nHAVING {{ having }}{% endif %}' +
-      '{% if order_by %}\nORDER BY {{ order_by | map(attribute=\'expr\') | join(\', \') }}\nOFFSET {% if offset is not none %}{{ offset }}{% else %}0{% endif %} ROWS' +
-      '\nFETCH NEXT {% if limit is not none %}{{ limit }}{% else %}2147483647{% endif %} ROWS ONLY{% endif %}' +
+      // OFFSET/FETCH is only valid after ORDER BY, so an unordered offset gets a no-op order
+      '{% if order_by or (offset and limit != 0) %}\nORDER BY {% if order_by %}{{ order_by | map(attribute=\'expr\') | join(\', \') }}{% else %}(SELECT NULL){% endif %}' +
+      // `limit` may be a param placeholder string, so don't guard with `limit | int`:
+      // `none | int` is 0 and would drop the 2147483647 fallback below
+      '{% if limit != 0 %}\nOFFSET {% if offset is not none %}{{ offset }}{% else %}0{% endif %} ROWS' +
+      '\nFETCH NEXT {% if limit is not none %}{{ limit }}{% else %}2147483647{% endif %} ROWS ONLY{% endif %}{% endif %}' +
       '{% if ctes %}\nOPTION (MAXRECURSION 0){% endif %}';
+    // T-SQL has no LIMIT, and neither TOP nor OFFSET/FETCH can be attached to a set
+    // operation directly (OFFSET/FETCH also requires an ORDER BY), so a bounded set
+    // operation is read through a derived table.
+    templates.statements.union = '{% if limit is not none %}SELECT TOP {{ limit }} * FROM (\n{% endif %}' +
+      '{% for query in queries %}(\n' +
+      '{{ query | indent(2, true) }}\n' +
+      ')' +
+      '{% if not loop.last %}\nUNION {% if not distinct %}ALL {% endif %}{% endif %}' +
+      '{% endfor %}' +
+      '{% if limit is not none %}\n) AS union_result{% endif %}';
     // MSSQL has no boolean type — a segment projected as a dimension must be a BIT.
     templates.expressions.wrap_segment_select = 'CAST((CASE WHEN {{ expr }} THEN 1 ELSE 0 END) AS BIT)';
     // Reading a segment back from a pre-aggregation: it is a stored BIT column,

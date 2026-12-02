@@ -2,6 +2,7 @@
 import { get } from 'env-var';
 import { displayCLIWarning, displayCLIWarningOnce } from './cli';
 import { isNativeSupported } from './platform';
+import { canonicalTimezone } from './timezone';
 
 export class InvalidConfiguration extends Error {
   public constructor(key: string, value: any, description: string) {
@@ -103,7 +104,9 @@ export function assertDataSource(dataSource = 'default'): string {
  * Returns data source specific environment variable name.
  */
 export function keyByDataSource(origin: string, dataSource?: string, preAggregations?: boolean): string {
-  if (dataSource) assertDataSource(dataSource);
+  if (dataSource) {
+    assertDataSource(dataSource);
+  }
 
   let key: string;
 
@@ -207,11 +210,153 @@ function asBoolOrTime(input: string, envName: string): number | boolean {
   );
 }
 
-const variables: Record<string, (...args: any) => any> = {
-  devMode: () => get('CUBEJS_DEV_MODE')
+let devModeResolvedByCaller = false;
+
+/**
+ * Without this the deprecation warning below fires on every dev server run, telling a
+ * user already in development mode to turn development mode on.
+ */
+export const markDevModeResolvedByCaller = () => {
+  devModeResolvedByCaller = true;
+};
+
+let pinnedPreAggregationsSchema: string | undefined;
+// Which instances hold it, not how many: a drop has to be able to invalidate the shares
+// it drops, or one taken before it is later spent against the pin taken after
+const pinnedPreAggregationsSchemaHolders = new Set<symbol>();
+
+/**
+ * Drops the pin outright, whatever is still holding it, which is what a reload of the
+ * whole process wants. To give up one instance's share, release that share instead.
+ */
+export const dropPreAggregationsSchemaPin = () => {
+  // Only what this process pinned. A value the user set outlives any reload
+  if (
+    pinnedPreAggregationsSchema !== undefined &&
+    process.env.CUBEJS_PRE_AGGREGATIONS_SCHEMA === pinnedPreAggregationsSchema
+  ) {
+    delete process.env.CUBEJS_PRE_AGGREGATIONS_SCHEMA;
+  }
+
+  pinnedPreAggregationsSchema = undefined;
+  pinnedPreAggregationsSchemaHolders.clear();
+};
+
+/**
+ * Gives up the share `pinPreAggregationsSchema` returned. Without it the next instance's
+ * drivers stay on the schema the previous one resolved. A share a drop already
+ * invalidated is unknown here and releases nothing, so it cannot spend a later pin's.
+ */
+export const releasePreAggregationsSchemaPin = (holder: symbol) => {
+  if (!pinnedPreAggregationsSchemaHolders.delete(holder)) {
+    return;
+  }
+
+  if (pinnedPreAggregationsSchemaHolders.size === 0) {
+    dropPreAggregationsSchemaPin();
+  }
+};
+
+/**
+ * A driver cannot see CreateOptions, so it falls back to CUBEJS_DEV_MODE, which both
+ * `devServer` and `preAggregationsSchema` contradict; pinning makes both sides agree.
+ */
+export const pinPreAggregationsSchema = (schema: string): symbol | undefined => {
+  const takeShare = () => {
+    const holder = Symbol('preAggregationsSchemaPin');
+
+    pinnedPreAggregationsSchemaHolders.add(holder);
+
+    return holder;
+  };
+
+  // Falsy, not undefined: every consumer treats an empty value as absent and falls back,
+  // so leaving one in place would be the mismatch this exists to prevent
+  if (!process.env.CUBEJS_PRE_AGGREGATIONS_SCHEMA) {
+    process.env.CUBEJS_PRE_AGGREGATIONS_SCHEMA = schema;
+    pinnedPreAggregationsSchema = schema;
+
+    return takeShare();
+  }
+
+  // Another instance pinned this same schema, and nothing else records that this one
+  // is relying on it, so the first to shut down would take it from the rest
+  if (
+    process.env.CUBEJS_PRE_AGGREGATIONS_SCHEMA === schema &&
+    pinnedPreAggregationsSchema === schema
+  ) {
+    return takeShare();
+  }
+
+  const setSchema = process.env.CUBEJS_PRE_AGGREGATIONS_SCHEMA;
+
+  if (setSchema !== schema) {
+    const remedy = pinnedPreAggregationsSchema !== undefined
+      ? 'Run one Cube instance per process, or give both instances the same schema.'
+      : 'Drop either CUBEJS_PRE_AGGREGATIONS_SCHEMA or the preAggregationsSchema option, '
+        + 'so one of them names the schema.';
+
+    // Keyed on the pair, so a third instance naming a third schema is reported
+    // rather than silenced by the second
+    displayCLIWarningOnce(
+      `pre-aggregations-schema-pinned:${setSchema}:${schema}`,
+      `Pre-aggregation schema '${setSchema}' is already set for this process, but this ` +
+      `instance resolved '${schema}'. A Databricks driver with a 'catalog' configured ` +
+      `reads CUBEJS_PRE_AGGREGATIONS_SCHEMA directly and so will qualify its queries ` +
+      `with '${setSchema}'; every other driver follows '${schema}'. ${remedy}`
+    );
+  }
+};
+
+/**
+ * The variable as the user set it: a value this process pinned reads as unset, so a
+ * second instance resolves its own default instead of inheriting the first's. Only
+ * server-core reads this — a driver reads the variable, and cannot tell them apart.
+ */
+export const userPreAggregationsSchema = (): string | undefined => {
+  const schema = process.env.CUBEJS_PRE_AGGREGATIONS_SCHEMA;
+
+  return schema === pinnedPreAggregationsSchema ? undefined : schema;
+};
+
+/**
+ * Development mode is opt-in through CUBEJS_DEV_MODE and off by default.
+ * NODE_ENV is deprecated for this decision and ignored — see DEPRECATION.md.
+ */
+const devMode = () => {
+  const enabled = get('CUBEJS_DEV_MODE')
     .default('false')
-    .asBoolStrict(),
+    .asBoolStrict();
+
+  // No NODE_ENV guard: development mode used to be on when NODE_ENV was unset too,
+  // so that instance is part of the population this warning exists for
+  if (
+    !devModeResolvedByCaller &&
+    process.env.CUBEJS_DEV_MODE === undefined &&
+    process.env.NODE_ENV !== 'production'
+  ) {
+    displayCLIWarningOnce(
+      'NODE_ENV_DEV_MODE',
+      'Development mode used to be on whenever NODE_ENV was not \'production\', including ' +
+      'when NODE_ENV was unset. NODE_ENV is no longer taken into account: development ' +
+      'mode is enabled by CUBEJS_DEV_MODE, or by CreateOptions.devServer when embedding ' +
+      'server-core. If this instance was meant to run in development mode, set ' +
+      'CUBEJS_DEV_MODE=true; otherwise no action is needed.'
+    );
+  }
+
+  return enabled;
+};
+
+const variables: Record<string, (...args: any) => any> = {
+  devMode,
   logLevel: () => get('CUBEJS_LOG_LEVEL').asString(),
+  // Off in development mode: there the console is the log sink and runnable SQL is wanted.
+  // Callers that resolved dev mode themselves (CreateOptions.devServer beats the env var)
+  // pass it in, so the default cannot disagree with the instance it is describing
+  logRedaction: (resolvedDevMode?: boolean) => get('CUBEJS_LOG_REDACTION')
+    .default((resolvedDevMode ?? devMode()) ? 'false' : 'true')
+    .asBoolStrict(),
   port: () => asPortOrSocket(process.env.PORT || '4000', 'PORT'),
   tls: () => get('CUBEJS_ENABLE_TLS')
     .default('false')
@@ -243,10 +388,16 @@ const variables: Record<string, (...args: any) => any> = {
   rollupOnlyMode: () => get('CUBEJS_ROLLUP_ONLY')
     .default('false')
     .asBoolStrict(),
+  sqlIncludeTraceId: () => get('CUBEJS_SQL_INCLUDE_TRACE_ID')
+    .default('false')
+    .asBoolStrict(),
   schemaPath: () => get('CUBEJS_SCHEMA_PATH')
     .default('model')
     .asString(),
-  refreshWorkerMode: () => {
+  /**
+   * Refresh worker mode as set by env, or `undefined` when no env sets it.
+   */
+  refreshWorkerModeExplicit: (): boolean | number | undefined => {
     const refreshWorkerMode = get('CUBEJS_REFRESH_WORKER').asBool();
     if (refreshWorkerMode !== undefined) {
       return refreshWorkerMode;
@@ -263,21 +414,55 @@ const variables: Record<string, (...args: any) => any> = {
       return asBoolOrTime(process.env.CUBEJS_SCHEDULED_REFRESH_TIMER, 'CUBEJS_SCHEDULED_REFRESH_TIMER');
     }
 
-    // It's true by default for development
+    return undefined;
+  },
+  refreshWorkerMode: () => {
+    // eslint-disable-next-line no-use-before-define
+    const refreshWorkerMode = getEnv('refreshWorkerModeExplicit');
+    if (refreshWorkerMode !== undefined) {
+      return refreshWorkerMode;
+    }
+
+    // Deliberately NOT the dev mode decision: background refresh ran in dev mode too,
+    // so aligning this on getEnv('devMode') would silently stop it for bare instances
     return process.env.NODE_ENV !== 'production';
   },
+  // When set, a numeric `scheduledRefreshTimer` from the config only sets the
+  // refresh interval: the refresh worker runs only when an env enables it
+  scheduledRefreshTimerIntervalOnly: () => get('CUBEJS_SCHEDULED_REFRESH_TIMER_INTERVAL_ONLY')
+    .default('false')
+    .asBoolStrict(),
   scheduledRefreshQueriesPerAppId: () => get('CUBEJS_SCHEDULED_REFRESH_QUERIES_PER_APP_ID').asIntPositive(),
   refreshWorkerConcurrency: () => get('CUBEJS_REFRESH_WORKER_CONCURRENCY')
     .asIntPositive(),
-  // eslint-disable-next-line consistent-return
   scheduledRefreshTimezones: () => {
-    const timezones = get('CUBEJS_SCHEDULED_REFRESH_TIMEZONES').asString();
+    const timezones = get('CUBEJS_SCHEDULED_REFRESH_TIMEZONES')
+      .default('')
+      .asArray()
+      .map(timezone => timezone.trim())
+      .filter(Boolean);
 
-    if (timezones) {
-      return timezones.split(',').map(t => t.trim());
-    }
+    return timezones.map(raw => {
+      const timezone = canonicalTimezone(raw);
+      if (!timezone) {
+        throw new InvalidConfiguration(
+          'CUBEJS_SCHEDULED_REFRESH_TIMEZONES',
+          raw,
+          'Must be a comma-separated list of valid IANA time zone names, e.g. UTC,America/Los_Angeles.'
+        );
+      }
+
+      return timezone;
+    });
   },
   preAggregationsBuilder: () => get('CUBEJS_PRE_AGGREGATIONS_BUILDER').asBool(),
+  /**
+   * Use `contextToCubeStoreRouterId` as the default `contextToPreAggregationOrchestratorId`,
+   * so orchestrators routed to one Cube Store share its pre-aggregation queues and caches.
+   */
+  preAggregationsOrchestratorIdFromRouter: () => get('CUBEJS_PRE_AGGREGATIONS_ORCHESTRATOR_ID_FROM_ROUTER')
+    .default('false')
+    .asBoolStrict(),
   gracefulShutdown: () => get('CUBEJS_GRACEFUL_SHUTDOWN')
     .asIntPositive(),
   dockerImageVersion: () => get('CUBEJS_DOCKER_IMAGE_VERSION')
@@ -299,6 +484,54 @@ const variables: Record<string, (...args: any) => any> = {
   scheduledRefreshBatchSize: () => get('CUBEJS_SCHEDULED_REFRESH_BATCH_SIZE')
     .default('1')
     .asInt(),
+  /**
+   * Maximum number of compiled data models to keep in the in-memory compiler cache.
+   */
+  compilerCacheSize: () => {
+    const size = get('CUBEJS_COMPILER_CACHE_SIZE')
+      .default('250')
+      .asIntPositive();
+
+    // env-var's asIntPositive() lets 0 through, but every consumer of this option
+    // falls back to the default on a falsy value, so 0 would quietly mean 250
+    // instead of doing what it looks like it does.
+    if (size === 0) {
+      throw new InvalidConfiguration(
+        'CUBEJS_COMPILER_CACHE_SIZE',
+        size,
+        'Must be a positive integer. The compiler cache can not be disabled.',
+      );
+    }
+
+    return size;
+  },
+  /**
+   * Total measures/dimensions/segments the compiler cache may hold; unset leaves only CUBEJS_COMPILER_CACHE_SIZE.
+   */
+  maxCompiledMembers: (): number | undefined => {
+    if (!get('CUBEJS_MAX_COMPILED_MEMBERS').asString()) {
+      return undefined;
+    }
+
+    const members = get('CUBEJS_MAX_COMPILED_MEMBERS').asIntPositive();
+
+    // asIntPositive() lets 0 through; reject it rather than read it as "unset".
+    if (members === 0) {
+      throw new InvalidConfiguration(
+        'CUBEJS_MAX_COMPILED_MEMBERS',
+        members,
+        'Must be a positive integer. Unset it to disable the member budget.',
+      );
+    }
+
+    return members;
+  },
+  /**
+   * Experimental: compiled apps share one VM realm, process-wide script/YAML caches and interned strings.
+   */
+  compilerMultiTenantSharing: () => get('CUBEJS_COMPILER_MULTI_TENANT_SHARING')
+    .default('false')
+    .asBoolStrict(),
   nativeSqlPlanner: () => {
     const explicitlySet = process.env.CUBEJS_TESSERACT_SQL_PLANNER !== undefined;
     const enabled = get('CUBEJS_TESSERACT_SQL_PLANNER').default('true').asBool();
@@ -314,6 +547,23 @@ const variables: Record<string, (...args: any) => any> = {
   },
   memberExpressionsPreAggregations: () => get('CUBEJS_PRE_AGGREGATIONS_MEMBER_EXPRESSIONS')
     .default('false')
+    .asBoolStrict(),
+  tesseractMultiStageLeafMerge: () => get('CUBEJS_TESSERACT_MULTI_STAGE_LEAF_MERGE')
+    .default('true')
+    .asBoolStrict(),
+  /**
+   * In queries served by Cube Store pre-aggregations, multi-stage leaves reading
+   * the same rows share one scan, and calculations over the same inputs at one
+   * grain become one calculation.
+   */
+  tesseractMultiStageScanSharing: () => get('CUBEJS_TESSERACT_MULTI_STAGE_SCAN_SHARING')
+    .default('true')
+    .asBoolStrict(),
+  tesseractCubeStoreUnionFullKeyAggregate: () => get('CUBEJS_TESSERACT_CUBESTORE_UNION_FULL_KEY_AGGREGATE')
+    .default('true')
+    .asBoolStrict(),
+  tesseractTrinoUnionFullKeyAggregate: () => get('CUBEJS_TESSERACT_TRINO_UNION_FULL_KEY_AGGREGATE')
+    .default('true')
     .asBoolStrict(),
   transpilationWorkerThreads: () => {
     const enabled = get('CUBEJS_TRANSPILATION_WORKER_THREADS')
@@ -341,10 +591,24 @@ const variables: Record<string, (...args: any) => any> = {
   nestedFoldersDelimiter: () => get('CUBEJS_NESTED_FOLDERS_DELIMITER')
     .default('')
     .asString(),
-  defaultTimezone: () => get('CUBEJS_DEFAULT_TIMEZONE')
-    .default('UTC')
-    .asString(),
+  defaultTimezone: () => {
+    const value = (get('CUBEJS_DEFAULT_TIMEZONE').asString() || '').trim() || 'UTC';
+
+    const timezone = canonicalTimezone(value);
+    if (!timezone) {
+      throw new InvalidConfiguration(
+        'CUBEJS_DEFAULT_TIMEZONE',
+        value,
+        'Must be a valid IANA time zone name, e.g. UTC or America/Los_Angeles.'
+      );
+    }
+
+    return timezone;
+  },
   preciseDecimalInCubestore: () => get('CUBEJS_DB_PRECISE_DECIMAL_IN_CUBESTORE')
+    .default('false')
+    .asBoolStrict(),
+  refreshKeyLocalTime: () => get('CUBEJS_REFRESH_KEY_LOCAL_TIME')
     .default('false')
     .asBoolStrict(),
 
@@ -573,14 +837,16 @@ const variables: Record<string, (...args: any) => any> = {
     required?: boolean,
     preAggregations?: boolean,
   }) => {
-    console.warn(
-      `The ${
-        keyByDataSource('CUBEJS_DB_SCHEMA', dataSource)
-      } is deprecated. Please, use the ${
-        keyByDataSource('CUBEJS_DB_NAME', dataSource)
-      } instead.`
-    );
     const val = get(keyByDataSource('CUBEJS_DB_SCHEMA', dataSource, preAggregations)).asString();
+    if (val) {
+      console.warn(
+        `The ${
+          keyByDataSource('CUBEJS_DB_SCHEMA', dataSource)
+        } is deprecated. Please, use the ${
+          keyByDataSource('CUBEJS_DB_NAME', dataSource)
+        } instead.`
+      );
+    }
     if (required && !val) {
       throw new Error(
         `The ${
@@ -604,14 +870,16 @@ const variables: Record<string, (...args: any) => any> = {
     required?: boolean,
     preAggregations?: boolean,
   }) => {
-    console.warn(
-      `The ${
-        keyByDataSource('CUBEJS_DATABASE', dataSource)
-      } is deprecated. Please, use the ${
-        keyByDataSource('CUBEJS_DB_NAME', dataSource)
-      } instead.`
-    );
     const val = get(keyByDataSource('CUBEJS_DATABASE', dataSource, preAggregations)).asString();
+    if (val) {
+      console.warn(
+        `The ${
+          keyByDataSource('CUBEJS_DATABASE', dataSource)
+        } is deprecated. Please, use the ${
+          keyByDataSource('CUBEJS_DB_NAME', dataSource)
+        } instead.`
+      );
+    }
     if (required && !val) {
       throw new Error(
         `The ${
@@ -813,6 +1081,24 @@ const variables: Record<string, (...args: any) => any> = {
   }: DataSourceOpts) => (
     get(keyByDataSource('CUBEJS_JDBC_DRIVER', dataSource, preAggregations)).asString()
   ),
+
+  /**
+   * Number of rows the JDBC driver reads from a result set per round trip to the JVM.
+   */
+  jdbcBatchSize: ({
+    dataSource,
+    preAggregations,
+  }: DataSourceOpts) => {
+    const key = keyByDataSource('CUBEJS_JDBC_BATCH_SIZE', dataSource, preAggregations);
+    const value = get(key).default(1024).asIntPositive();
+
+    // eslint-disable-next-line no-bitwise
+    if (value < 16 || value > 32768 || (value & (value - 1)) !== 0) {
+      throw new InvalidConfiguration(key, value, 'Must be a power of two between 16 and 32768.');
+    }
+
+    return value;
+  },
 
   /** ****************************************************************
    * Export Bucket options                                           *
@@ -1661,11 +1947,17 @@ const variables: Record<string, (...args: any) => any> = {
     dataSource,
     preAggregations,
   }: DataSourceOpts) => {
-    console.warn(
-      'The CUBEJS_DB_CATALOG is deprecated. ' +
-      'Please, use the CUBEJS_DB_PRESTO_CATALOG instead.'
-    );
-    return get(keyByDataSource('CUBEJS_DB_CATALOG', dataSource, preAggregations)).asString();
+    const val = get(keyByDataSource('CUBEJS_DB_CATALOG', dataSource, preAggregations)).asString();
+    if (val) {
+      console.warn(
+        `The ${
+          keyByDataSource('CUBEJS_DB_CATALOG', dataSource)
+        } is deprecated. Please, use the ${
+          keyByDataSource('CUBEJS_DB_PRESTO_CATALOG', dataSource)
+        } instead.`
+      );
+    }
+    return val;
   },
 
   /** ****************************************************************
@@ -1894,9 +2186,43 @@ const variables: Record<string, (...args: any) => any> = {
   cubeStoreNoHeartBeatTimeout: () => get('CUBEJS_CUBESTORE_NO_HEART_BEAT_TIMEOUT')
     .default('30')
     .asInt(),
+  /**
+   * Maximum size in bytes of a single message exchanged with Cube Store, both
+   * of a query sent to it and of a response received from it.
+   *
+   * It is the only limit that applies to responses, since Cube Store doesn't
+   * cap what it sends. For queries it is independent of, and by default looser
+   * than, CUBESTORE_TRANSPORT_MAX_MESSAGE_SIZE (64 MB), which is what Cube
+   * Store itself accepts: a query over that but under this one is refused by
+   * Cube Store rather than by this limit.
+   */
+  cubeStoreMaxMessageSize: () => get('CUBEJS_CUBESTORE_MAX_MESSAGE_SIZE')
+    .default(String(100 * 1024 * 1024))
+    .asIntPositive(),
   cubeStoreRollingWindowJoin: () => get('CUBEJS_CUBESTORE_ROLLING_WINDOW_JOIN')
     .default('true')
     .asBoolStrict(),
+  /**
+   * Multi-stage members a single dependency path may carry. Each one is planned as its own
+   * stage, by a descent that costs stack, so a long enough chain overflows it and takes the
+   * process down with no error to report. Unset leaves the planner's own default.
+   */
+  maxMultiStageDepth: () => get('CUBEJS_MAX_MULTI_STAGE_DEPTH')
+    .asIntPositive(),
+  /**
+   * How many multi-stage stages one query may plan in total. Depth does not bound it: a member
+   * reading its child in two states doubles the stages per level. Unset leaves the planner's
+   * own default.
+   */
+  maxMultiStageStages: () => get('CUBEJS_MAX_MULTI_STAGE_STAGES')
+    .asIntPositive(),
+  /**
+   * How deep members may reference members. The planner resolves each referenced member inside
+   * the one that references it, calling into JS at every level, so a long enough chain runs the
+   * JS stack out with a bare RangeError. Unset leaves the planner's own default.
+   */
+  maxMemberResolutionDepth: () => get('CUBEJS_MAX_MEMBER_RESOLUTION_DEPTH')
+    .asIntPositive(),
   allowUngroupedWithoutPrimaryKey: () => get('CUBEJS_ALLOW_UNGROUPED_WITHOUT_PRIMARY_KEY')
     .default(get('CUBESQL_SQL_PUSH_DOWN').default('true').asString())
     .asBoolStrict(),
@@ -1983,11 +2309,7 @@ const variables: Record<string, (...args: any) => any> = {
       return port;
     }
 
-    const isDevMode = get('CUBEJS_DEV_MODE')
-      .default('false')
-      .asBoolStrict();
-
-    if (isDevMode) {
+    if (devMode()) {
       if (isNativeSupported()) {
         return 15432;
       } else {
@@ -2018,6 +2340,7 @@ const variables: Record<string, (...args: any) => any> = {
     .default('true')
     .asBoolStrict(),
   queueExternalId: () => get('CUBEJS_QUEUE_EXTERNAL_ID').default('false').asBool(),
+  queueFastTrack: () => get('CUBEJS_QUEUE_FAST_TRACK').default('false').asBool(),
   scheduledRefreshDefault: () => get(
     'CUBEJS_SCHEDULED_REFRESH_DEFAULT'
   ).default('true').asBoolStrict(),
@@ -2031,6 +2354,8 @@ const variables: Record<string, (...args: any) => any> = {
     .default(200000)
     .asInt(),
   convertTzForRawTimeDimension: () => get('CUBESQL_SQL_PUSH_DOWN').default('true').asBoolStrict(),
+  // Read by cubesql too: whether pushed down SQL may read Cube Store pre-aggregations
+  sqlPushDownPreAggregations: () => get('CUBESQL_SQL_PUSH_DOWN_PRE_AGGREGATIONS').default('true').asBoolStrict(),
   // Deprecated section
 
   // Support for Redis as queue & cache driver was removed in 0.36
@@ -2070,7 +2395,7 @@ const variables: Record<string, (...args: any) => any> = {
 
 type Vars = typeof variables;
 
-export function getEnv<T extends keyof Vars>(key: T, opts?: Parameters<Vars[T]>): ReturnType<Vars[T]> {
+export function getEnv<T extends keyof Vars>(key: T, opts?: Parameters<Vars[T]>[0]): ReturnType<Vars[T]> {
   if (key in variables) {
     return variables[key](opts);
   }

@@ -29,6 +29,9 @@ paths:
     post:
       summary: JSON query
       operationId: loadV1
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/Traceparent'
       requestBody:
         content:
           application/json:
@@ -64,8 +67,9 @@ paths:
       description: >-
         Run a SQL query against the Cube [SQL API](/reference/core-data-apis/sql-api) and stream the
         results. The response is newline-delimited JSON: the first line carries the `schema` (column
-        names and types) and optionally `lastRefreshTime`; each subsequent line carries a `data`
-        chunk with one or more result rows.
+        names and types), optionally `lastRefreshTime`, and optionally `usedPreAggregations` naming
+        the pre-aggregations the result was served from; each subsequent line carries a `data` chunk
+        with one or more result rows.
       requestBody:
         required: true
         content:
@@ -81,6 +85,43 @@ paths:
                 timezone:
                   type: string
                   description: Time zone for the query in TZ database name format, e.g. America/Los_Angeles.
+                params:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - name
+                      - value
+                      - type
+                    properties:
+                      name:
+                        type: string
+                      value:
+                        oneOf:
+                          - type: string
+                            nullable: true
+                          - type: number
+                            nullable: true
+                          - type: boolean
+                            nullable: true
+                      type:
+                        type: string
+                        enum:
+                          - number
+                          - string
+                          - time
+                          - boolean
+                          - expr
+                  description: >-
+                    Values of the `:name` parameters in `query`, e.g. `[{"name": "status", "value":
+                    "shipped", "type": "string"}]`. `number`, `string`, `time` (an ISO 8601
+                    timestamp string) and `boolean` values are literals of that type; a `time`
+                    offset is converted to UTC, and a `time` without one is UTC. An `expr` value is
+                    a SQL expression, which can't contain subqueries or parameters. A `null` value
+                    is SQL `NULL` of any type. Names are case-sensitive: `:Status` takes the
+                    `Status` value. Each name may appear only once. Every parameter in `query` needs
+                    a value; values not used in `query` are ignored, but must still match their
+                    `type`.
                 cache:
                   type: string
                   enum:
@@ -109,7 +150,8 @@ paths:
         '200':
           description: >-
             Newline-delimited JSON stream. The first line carries `schema` (and optionally
-            `lastRefreshTime`); subsequent lines carry `data` chunks.
+            `lastRefreshTime`, `external` and `usedPreAggregations`); subsequent lines carry `data`
+            chunks.
           content:
             application/json:
               schema:
@@ -127,6 +169,19 @@ paths:
                   lastRefreshTime:
                     type: string
                     format: date-time
+                  external:
+                    type: boolean
+                  usedPreAggregations:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        preAggregationId:
+                          type: string
+                        lastUpdatedAt:
+                          type: integer
+                        type:
+                          type: string
                   data:
                     type: array
                     items:
@@ -140,6 +195,11 @@ paths:
                       - name: value
                         column_type: Int64
                     lastRefreshTime: '2025-01-13T12:00:00.000Z'
+                    usedPreAggregations:
+                      schema.orders_main20240101:
+                        preAggregationId: Orders.main
+                        lastUpdatedAt: 1712000000000
+                        type: rollup
                 dataLine:
                   summary: Data chunk
                   value:
@@ -154,6 +214,9 @@ paths:
       summary: Load Metadata
       description: ''
       operationId: metaV1
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/Traceparent'
       responses:
         '200':
           description: successful operation
@@ -186,6 +249,32 @@ components:
       description: >-
         Cube API token (a JWT). Sent directly in the Authorization header, e.g. `Authorization:
         <CUBE_API_TOKEN>` (no "Bearer" prefix).
+  parameters:
+    RequestId:
+      in: header
+      name: x-request-id
+      required: false
+      description: >-
+        Request id for tracing; for security, it must be unique and unpredictable, e.g., a random
+        UUID. A request with an invalid id is rejected with 400. Generated when neither this header
+        nor traceparent is sent.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: ^[A-Za-z0-9+/=._:@~-]+$
+    Traceparent:
+      in: header
+      name: traceparent
+      required: false
+      description: >-
+        W3C trace context header, used as the request id when x-request-id is absent. Same rules as
+        x-request-id.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: ^[A-Za-z0-9+/=._:@~-]+$
   schemas:
     V1CubeMeta:
       type: object
@@ -312,6 +401,13 @@ components:
         key:
           type: string
           description: Key reference for the dimension
+        values:
+          type: array
+          description: >-
+            Declared values of a `switch` dimension, in declaration order. Present only on `switch`
+            dimensions, whose `type` is reported as `string`
+          items:
+            type: string
     V1CubeMetaDimensionGranularity:
       type: object
       required:
@@ -353,9 +449,10 @@ components:
         - $ref: '#/components/schemas/V1CubeMetaLinkFormat'
         - $ref: '#/components/schemas/V1CubeMetaCustomTimeFormat'
         - $ref: '#/components/schemas/V1CubeMetaCustomNumericFormat'
+        - $ref: '#/components/schemas/V1CubeMetaSqlFormat'
       description: >-
         Format of measure or dimension - can be a simple string format, a link configuration, a
-        custom time format, or a custom numeric format
+        custom time format, a custom numeric format, or a dynamic SQL format
     V1CubeMetaFormatDescription:
       type: object
       description: Resolved format description with the predefined name and d3-format specifier
@@ -450,6 +547,16 @@ components:
         aliasMember:
           description: 'When measure is defined in View, it keeps the original path: Cube.measure'
           type: string
+        cumulative:
+          description: >-
+            True for rolling window (cumulative) measures, including view members that re-export
+            them
+          type: boolean
+        synthetic:
+          description: >-
+            True for members generated from other members, such as the `<measure>___format` measure
+            of a dynamic format
+          type: boolean
     V1CubeMetaNestedFolder:
       type: object
       required:
@@ -492,6 +599,17 @@ components:
         - imageUrl
         - id
         - link
+    V1CubeMetaSqlFormat:
+      type: object
+      description: Dynamic format of a measure, evaluated per row by its synthetic `<measure>___format` measure
+      properties:
+        type:
+          type: string
+          enum:
+            - sql
+          description: Type of the format (must be 'sql')
+      required:
+        - type
     V1CubeMetaType:
       type: string
       description: Type of cube
@@ -561,10 +679,6 @@ components:
             $ref: '#/components/schemas/V1LoadRequestQueryFilterItem'
         ungrouped:
           type: boolean
-        subqueryJoins:
-          type: array
-          items:
-            $ref: '#/components/schemas/V1LoadRequestQueryJoinSubquery'
         joinHints:
           type: array
           items:
@@ -612,22 +726,6 @@ components:
           type: array
           items:
             type: object
-    V1LoadRequestQueryJoinSubquery:
-      type: object
-      properties:
-        sql:
-          type: string
-        'on':
-          type: string
-        joinType:
-          type: string
-        alias:
-          type: string
-      required:
-        - sql
-        - 'on'
-        - joinType
-        - alias
     V1LoadRequestQueryTimeDimension:
       type: object
       required:
@@ -672,6 +770,25 @@ components:
             type: object
         lastRefreshTime:
           type: string
+        external:
+          type: boolean
+          description: '`true` when the result was served from an external (CubeStore) pre-aggregation.'
+        usedPreAggregations:
+          type: object
+          description: >-
+            Pre-aggregations this result was served from, keyed by pre-aggregation table name. Each
+            entry carries `preAggregationId`, `lastUpdatedAt` and `type`. Absent when the query hit
+            no pre-aggregation. In dev mode and for the Playground the entries also carry
+            `targetTableName` and `refreshKeyValues`.
+          additionalProperties:
+            type: object
+            properties:
+              preAggregationId:
+                type: string
+              lastUpdatedAt:
+                type: integer
+              type:
+                type: string
     V1LoadResultAnnotation:
       type: object
       required:

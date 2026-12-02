@@ -6,30 +6,30 @@ description: "The Encryption Keys page in Cube Cloud allows to manage data-at-re
 <Note>
 
 Available on the [Enterprise plan](https://cube.dev/pricing).
-Also requires the M [Cube Store Worker tier](/admin/account-billing/pricing#cube-store-worker-tiers).
+Also requires the Performance M or higher [Cube Store Worker tier](/admin/account-billing/pricing#cube-store-worker-tiers).
 
 </Note>
  
-Navigate to **Settings → Encryption Keys** in your Cube Cloud deployment
+Navigate to **Settings → Encryption keys** in your Cube Cloud deployment
 to [provide](#add-a-key), [rotate](#rotate-a-key), or [drop](#drop-a-key)
 your own customer-managed keys (CMK) for Cube Store.
 
 ## Customer-managed keys for Cube Store
 
-On the **Encryption Keys** page, you can see all previously provided keys:
+On the **Encryption keys** page, you can see all previously provided keys:
 
 <Frame>
-  <img src="https://ucarecdn.com/48038ac1-fdf1-4c87-8860-ac503bfcdac3/" />
+  <img src="https://static.cube.dev/docs/admin/deployment/encryption-keys/encryption-keys-v2.png" alt="Encryption keys page with two keys and the Create encryption key button" />
 </Frame>
 
 ### Add a key
 
-To add an encryption key, click **Create** to open a modal window.
+To add an encryption key, click **Create encryption key** to open a modal window.
 Provide the key name and the key value: an 256-bit AES encryption key, encoded
 in [standard Base64][link-base64] in its canonical representation.
 
 <Frame>
-  <img src="https://ucarecdn.com/9338679e-9ed0-4ac2-86a8-975e08699c34/" />
+  <img src="https://static.cube.dev/docs/admin/deployment/encryption-keys/create-encryption-key-v2.png" alt="Create encryption key dialog with the Name and Value fields" />
 </Frame>
 
 **Once the first encryption key is added, Cube Store will assume that data-at-rest
@@ -58,11 +58,18 @@ rebuild pre-aggregation partitions using this key, either by the means of the
 refresh worker, or manually.
 
 You can check which encryption key is used by any pre-aggregation partition by
-querying `system.tables` in Cube Store via [SQL Runner][ref-sql-runner]:
+querying `system.tables` in Cube Store via [source SQL in Explore][ref-explore-source-sql]
+or [SQL Runner][ref-sql-runner]:
 
-<Frame>
-  <img src="https://ucarecdn.com/017ca9d6-e8d2-4896-9324-1bec38aaa621/" />
-</Frame>
+```sql
+SELECT table_name, extension
+FROM system.tables;
+```
+
+For a partition encrypted with a customer-managed key, the `extension` column
+holds the key's ID, e.g., `{"parquet_key":{"mode":"encrypted","key_id":"8",...}}`,
+where `8` is the **ID** shown on the **Encryption keys** page. For a partition
+that isn't encrypted, `extension` is `null`.
 
 <Warning>
 
@@ -93,3 +100,4 @@ To drop an encryption key, click **Delete** next to it.
 [ref-pre-aggs-build-manually]: /admin/monitoring/pre-aggregations
 [ref-pre-aggs-incremental]: /reference/data-modeling/pre-aggregations#incremental
 [ref-sql-runner]: /docs/data-modeling/sql-runner
+[ref-explore-source-sql]: /docs/explore-analyze/explore#querying-source-data

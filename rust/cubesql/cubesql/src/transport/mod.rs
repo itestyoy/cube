@@ -21,14 +21,16 @@ pub type CubeMetaCustomTimeFormat = cubeclient::models::V1CubeMetaCustomTimeForm
 pub type CubeMetaCustomTimeFormatType = cubeclient::models::V1CubeMetaCustomTimeFormatType;
 pub type CubeMetaLinkFormat = cubeclient::models::V1CubeMetaLinkFormat;
 pub type CubeMetaLinkFormatType = cubeclient::models::V1CubeMetaLinkFormatType;
+pub type CubeMetaSqlFormat = cubeclient::models::V1CubeMetaSqlFormat;
+pub type CubeMetaSqlFormatType = cubeclient::models::V1CubeMetaSqlFormatType;
 pub type CubeMetaDimensionOrder = cubeclient::models::V1CubeMetaDimensionOrder;
 
 pub type CubeMetaFormat = cubeclient::models::V1CubeMetaFormat;
 // Request/Response
-pub type TransportLoadResponse = cubeclient::models::V1LoadResponse;
 pub type TransportLoadResponseColumnar =
     cubeclient::models::V1LoadResponse<cubeclient::models::V1LoadResultDataColumnar>;
 pub type TransportLoadRequestQuery = cubeclient::models::V1LoadRequestQuery;
+pub type TransportLoadRequestQueryFilterItem = cubeclient::models::V1LoadRequestQueryFilterItem;
 pub type TransportLoadRequest = cubeclient::models::V1LoadRequest;
 pub type TransportLoadRequestCacheMode = cubeclient::models::Cache;
 pub type TransportMetaResponse = cubeclient::models::V1MetaResponse;

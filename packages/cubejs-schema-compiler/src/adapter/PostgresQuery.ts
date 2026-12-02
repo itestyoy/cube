@@ -2,7 +2,7 @@ import { parseSqlInterval } from '@cubejs-backend/shared';
 import { BaseQuery } from './BaseQuery';
 import { ParamAllocator } from './ParamAllocator';
 
-const GRANULARITY_TO_INTERVAL = {
+const GRANULARITY_TO_INTERVAL: Record<string, string> = {
   day: 'day',
   week: 'week',
   hour: 'hour',
@@ -14,13 +14,13 @@ const GRANULARITY_TO_INTERVAL = {
 };
 
 class PostgresParamAllocator extends ParamAllocator {
-  public paramPlaceHolder(paramIndex) {
+  public paramPlaceHolder(paramIndex: number) {
     return `$${paramIndex + 1}`;
   }
 }
 
 export class PostgresQuery extends BaseQuery {
-  public newParamAllocator(expressionParams) {
+  public newParamAllocator(expressionParams?: unknown[]) {
     return new PostgresParamAllocator(expressionParams);
   }
 
@@ -59,15 +59,19 @@ export class PostgresQuery extends BaseQuery {
     return `'${normalized}'`;
   }
 
-  public hllInit(sql) {
+  public hllInit(sql: string): string {
     return `hll_add_agg(hll_hash_any(${sql}))`;
   }
 
-  public hllMerge(sql) {
+  public hllMerge(sql: string): string {
     return `round(hll_cardinality(hll_union_agg(${sql})))`;
   }
 
-  public countDistinctApprox(sql) {
+  public hllMergeOnly(sql: string): string {
+    return `hll_union_agg(${sql})`;
+  }
+
+  public countDistinctApprox(sql: string): string {
     return `round(hll_cardinality(hll_add_agg(hll_hash_any(${sql}))))`;
   }
 
@@ -82,13 +86,14 @@ export class PostgresQuery extends BaseQuery {
     templates.functions.DATETRUNC = 'DATE_TRUNC({{ args_concat }})';
     templates.functions.CONCAT = 'CONCAT({% for arg in args %}CAST({{arg}} AS TEXT){% if not loop.last %},{% endif %}{% endfor %})';
     templates.functions.DATEPART = 'DATE_PART({{ args_concat }})';
+    templates.functions.SPLITPART = 'SPLIT_PART({{ args_concat }})';
     templates.functions.CURRENTDATE = 'CURRENT_DATE';
     templates.functions.LEAST = 'LEAST({{ args_concat }})';
     templates.functions.GREATEST = 'GREATEST({{ args_concat }})';
     templates.functions.NOW = 'NOW({{ args_concat }})';
     templates.functions.UTCTIMESTAMP = '(NOW() AT TIME ZONE \'UTC\')';
     // DATEADD is being rewritten to DATE_ADD
-    // templates.functions.DATEADD = '({{ args[2] }} + \'{{ interval }} {{ date_part }}\'::interval)';
+    templates.functions.DATE_ADD = '({{ args[0] }} + \'{{ interval }} {{ date_part }}\'::interval)';
     // TODO: is DATEDIFF expr worth documenting?
     templates.functions.DATEDIFF = 'CASE WHEN LOWER(\'{{ date_part }}\') IN (\'year\', \'quarter\', \'month\') THEN (EXTRACT(YEAR FROM AGE(DATE_TRUNC(\'{{ date_part }}\', {{ args[2] }}), DATE_TRUNC(\'{{ date_part }}\', {{ args[1] }}))) * 12 + EXTRACT(MONTH FROM AGE(DATE_TRUNC(\'{{ date_part }}\', {{ args[2] }}), DATE_TRUNC(\'{{ date_part }}\', {{ args[1] }})))) / CASE LOWER(\'{{ date_part }}\') WHEN \'year\' THEN 12 WHEN \'quarter\' THEN 3 WHEN \'month\' THEN 1 END ELSE EXTRACT(EPOCH FROM DATE_TRUNC(\'{{ date_part }}\', {{ args[2] }}) - DATE_TRUNC(\'{{ date_part }}\', {{ args[1] }})) / EXTRACT(EPOCH FROM \'1 {{ date_part }}\'::interval) END::bigint';
     templates.expressions.interval = 'INTERVAL \'{{ interval }}\'';

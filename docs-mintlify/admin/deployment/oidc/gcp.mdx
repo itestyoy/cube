@@ -1,12 +1,13 @@
 ---
 title: GCP
 sidebarTitle: GCP
-description: Configure GCP Workload Identity Federation to trust Cube's OIDC issuer and use it for BigQuery and GCS export buckets.
+description: Configure GCP Workload Identity Federation to trust Cube's OIDC issuer and use it for BigQuery, GCS buckets, and Vertex AI.
 ---
 
 This guide walks through configuring GCP to trust Cube's OIDC issuer using
 Workload Identity Federation (WIF) and shows the setup for the most common
-targets — BigQuery and a GCS export bucket.
+targets — BigQuery, a GCS export bucket, and Vertex AI for bring-your-own
+LLM.
 
 If you haven't enabled OIDC for your tenant yet, start with the
 [OIDC overview][ref-oidc-overview].
@@ -152,7 +153,7 @@ matches a set.
 Cube's default `sub` claim is `cube:deployment:<deployment_id>`. To match
 the `:component:<component>` patterns in the table above (or to add
 `:region:<region>`), open your GCP token config in **Admin → OIDC** and
-paste one of these templates into the **Subject Claim Format** field:
+paste one of these templates into the **Subject claim format** field:
 
 - `cube:deployment:{deployment_id}:component:{component}` — for the
   `principalSet://...subject/cube:deployment:<deployment-id>:component:<component>`
@@ -165,7 +166,7 @@ See [the subject editor section][ref-sub-editor] for the full syntax.
 <Warning>
 
 Update the GCP IAM binding (or the WIF provider's CEL `--attribute-condition`)
-first, then change the **Subject Claim Format** on the token config —
+first, then change the **Subject claim format** on the token config —
 otherwise existing tokens won't match the binding and impersonation will
 fail.
 
@@ -377,27 +378,110 @@ federating to the bucket directly — pick one.
   <Step title="Make Cube Store's sub match">
     Cube Store only emits the `:component:cube_store` subject if your GCP
     token config uses a subject claim format that includes the `:component:`
-    segment. In **Admin → OIDC**, set the GCP token config's **Subject Claim
-    Format** to `cube:deployment:{deployment_id}:component:{component}` (see
+    segment. In **Admin → OIDC**, set the GCP token config's **Subject claim
+    format** to `cube:deployment:{deployment_id}:component:{component}` (see
     [Step 3](#step-3-build-the-iam-bindings)). Update the IAM binding or the
     provider's CEL `--attribute-condition` before changing the format.
   </Step>
   <Step title="Enable CSPS on each deployment">
     For each deployment that should use this bucket, go to **Settings →
-    Pre-Aggregation Storage** on the deployment and:
+    Pre-aggregation storage** on the deployment and:
 
     - Toggle **Enable CSPS** on.
-    - **Storage Provider**: Google Cloud Storage.
-    - **GCS Bucket**: `my-csps-bucket`.
-    - **Service Account Email** (optional): `cube-cubestore@my-project.iam.gserviceaccount.com` — or leave blank if you granted the Cube Store principal bucket access directly (direct federation).
-    - **Workload Identity Provider**: the provider resource name (without the
+    - **Storage provider**: Google Cloud Storage.
+    - **GCS bucket**: `my-csps-bucket`.
+    - **Service account email** (optional): `cube-cubestore@my-project.iam.gserviceaccount.com` — or leave blank if you granted the Cube Store principal bucket access directly (direct federation).
+    - **Workload Identity provider**: the provider resource name (without the
       `//iam.googleapis.com/` prefix),
       `projects/<project-number>/locations/global/workloadIdentityPools/cube-pool/providers/cube`.
 
-    Click **Test Connection** to verify Cube Store can federate — and
+    Click **Test connection** to verify Cube Store can federate — and
     impersonate the service account, if one is set — and read/write the
     bucket, then **Apply**. Cube Store starts writing pre-aggregations to
     your bucket on the next refresh.
+  </Step>
+</Steps>
+
+## Vertex AI for bring-your-own LLM
+
+[Bring Your Own Model][ref-byom] lets AI agents call Vertex AI through your
+own GCP project. With OIDC, Cube exchanges a short-lived token for Google
+credentials on every refresh, so you don't create or upload a service
+account key — use this when your organization policy blocks service account
+keys.
+
+AI agents request a tenant-scoped token: its `{deployment_id}` is the literal
+`global`, and its `{component}` is `ai_engineer`. If the token config has no
+subject claim format, this token's `sub` claim is
+`cube:component:ai_engineer:deployment_id:global`, which the
+`--attribute-condition` from [Step 1](#step-1-create-a-workload-identity-pool-and-provider)
+rejects. Set a subject claim format as described below.
+
+<Steps>
+  <Step title="Set the audience and subject claim format">
+    In **Admin → OIDC**, set the GCP token config's **Audience** to the full
+    resource path of the provider you created in
+    [Step 1](#step-1-create-a-workload-identity-pool-and-provider), such as
+    `//iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/cube-pool/providers/cube`.
+
+    Set its **Subject claim format** to
+    `cube:deployment:{deployment_id}:component:{component}`. The `sub` claim
+    of AI agents then is `cube:deployment:global:component:ai_engineer`. This
+    format also applies to your deployments' tokens, so update their IAM
+    bindings first, as described in [Step 3](#step-3-build-the-iam-bindings).
+  </Step>
+  <Step title="Grant Vertex AI access">
+    **Service account impersonation.** Create a service account, grant it
+    the Vertex AI User role, and let the AI agents' federated principal
+    impersonate it:
+
+    ```bash
+    PROJECT_NUMBER="<project-number>"
+
+    gcloud iam service-accounts create cube-vertex \
+      --display-name="Cube Vertex AI"
+
+    gcloud projects add-iam-policy-binding my-project \
+      --member="serviceAccount:cube-vertex@my-project.iam.gserviceaccount.com" \
+      --role=roles/aiplatform.user
+
+    gcloud iam service-accounts add-iam-policy-binding \
+      cube-vertex@my-project.iam.gserviceaccount.com \
+      --role=roles/iam.workloadIdentityUser \
+      --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/cube-pool/subject/cube:deployment:global:component:ai_engineer"
+    ```
+
+    **[Direct federation](#direct-federation).** Grant the Vertex AI User
+    role to the federated principal, and leave the service account blank in
+    the model settings:
+
+    ```bash
+    PROJECT_NUMBER="<project-number>"
+
+    gcloud projects add-iam-policy-binding my-project \
+      --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/cube-pool/subject/cube:deployment:global:component:ai_engineer" \
+      --role=roles/aiplatform.user
+    ```
+
+    Also enable the Claude models you use in the Vertex AI Model Garden of
+    this project.
+  </Step>
+  <Step title="Add the model in Cube">
+    Under **Admin → AI → Models**, click **Add model** and configure:
+
+    - **Name** — a human-readable label for this model.
+    - **Model type** — `LLM`.
+    - **Provider** — `GCP Vertex AI`.
+    - **Model** — the Claude model the agents call.
+    - **Region** and **Project ID** — where Vertex AI runs the model.
+    - **Use OIDC workload identity** — toggle on. The **Service Account
+      Key** field is hidden.
+    - **Workload Identity Pool Audience** — the same provider resource path
+      as the token config's audience.
+    - **Impersonated Service Account (optional)** — the email of the service
+      account from the previous step, such as
+      `cube-vertex@my-project.iam.gserviceaccount.com`. Leave it blank for
+      direct federation.
   </Step>
 </Steps>
 
@@ -425,6 +509,7 @@ trace which deployment authenticated against which service account at any
 point in time.
 
 [ref-oidc-overview]: /admin/deployment/oidc
+[ref-byom]: /admin/ai/bring-your-own-model
 [ref-sub-editor]: /admin/deployment/oidc#subject-claim-format
 [ref-cube-cloud-region]: /admin/deployment/infrastructure#what-is-a-cube-cloud-region
 [ref-export-bucket]: /admin/connect-to-data#export-bucket

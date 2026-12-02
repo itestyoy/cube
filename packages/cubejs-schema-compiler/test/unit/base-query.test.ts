@@ -19,9 +19,9 @@ describe('SQL Generation', () => {
     );
 
     it('Simple query', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -42,9 +42,9 @@ describe('SQL Generation', () => {
     );
 
     it('Simple query - count measure', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -59,9 +59,9 @@ describe('SQL Generation', () => {
     });
 
     it('Simple query - sum measure', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.sum'
         ],
@@ -76,9 +76,9 @@ describe('SQL Generation', () => {
     });
 
     it('Simple query - dimension', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -95,10 +95,11 @@ describe('SQL Generation', () => {
           'ORDER BY  2  DESC';
       expect(queryAndParams[0]).toEqual(expected);
     });
-    it('Simple query - time dimension', async () => {
-      await compilers.compiler.compile();
 
-      const query = new PostgresQuery(compilers, {
+    it('Simple query - time dimension', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -122,10 +123,88 @@ describe('SQL Generation', () => {
       expect(queryAndParams[0]).toContain('GROUP BY 1, 2');
       expect(queryAndParams[0]).toContain('ORDER BY  2');
     });
-    it('Simple query - complex measure', async () => {
-      await compilers.compiler.compile();
 
-      const query = new PostgresQuery(compilers, {
+    const buildTimezoneQuery = (timezone: string) => compilers.createQuery(PostgresQuery, {
+      measures: ['cards.count'],
+      timeDimensions: [
+        {
+          dimension: 'cards.createdAt',
+          granularity: 'day',
+          dateRange: ['2021-01-01', '2021-01-02']
+        }
+      ],
+      timezone,
+      filters: [],
+    });
+
+    it.each([
+      'Not/AZone',
+      '+05:00',
+      '+05',
+      '05',
+      'foo/bar',
+    ])('rejects invalid timezone %j', async (timezone) => {
+      await compilers.compile();
+      expect(() => buildTimezoneQuery(timezone)).toThrow(UserError);
+    });
+
+    it.each([
+      'America/New_York',
+      'america/new_york',
+      'AMERICA/NEW_YORK',
+      'utc',
+      'uTc',
+    ])('accepts valid timezone regardless of case: %s', async (timezone) => {
+      await compilers.compile();
+      expect(() => buildTimezoneQuery(timezone)).not.toThrow();
+    });
+
+    // tzdb 2026b-2026e cancel the 2026-11-01 fall-back in these zones; a stale bundled tzdb puts
+    // the bounds an hour late.
+    it.each([
+      ['America/Vancouver', '2026-11-02T07:00:00.000Z', '2026-11-03T06:59:59.999Z'],
+      ['America/Edmonton', '2026-11-02T06:00:00.000Z', '2026-11-03T05:59:59.999Z'],
+      ['America/Inuvik', '2026-11-02T06:00:00.000Z', '2026-11-03T05:59:59.999Z'],
+      ['America/Winnipeg', '2026-11-02T05:00:00.000Z', '2026-11-03T04:59:59.999Z'],
+      ['America/Vancouver', '2025-11-03T08:00:00.000Z', '2025-11-04T07:59:59.999Z', '2025-11-03'],
+    ])('date range bounds in %s start at %s', async (timezone, from, to, day = '2026-11-02') => {
+      await compilers.compile();
+      const query = compilers.createQuery(PostgresQuery, {
+        measures: ['cards.count'],
+        timeDimensions: [{ dimension: 'cards.createdAt', dateRange: [day, day] }],
+        timezone,
+      });
+      expect(query.buildSqlAndParams()[1]).toEqual([from, to]);
+    });
+
+    it('renders a canonical timezone into SQL', async () => {
+      await compilers.compile();
+      const [sql] = buildTimezoneQuery('America/New_York').buildSqlAndParams();
+      expect(sql).toContain("AT TIME ZONE 'America/New_York'");
+    });
+
+    // Counterpart: query_tools.rs `format!("Incorrect timezone {}", timezone)`.
+    it('reports the invalid zone with the same message as the native planner', async () => {
+      await compilers.compile();
+      expect(() => buildTimezoneQuery('Not/AZone')).toThrow('Incorrect timezone Not/AZone');
+    });
+
+    // The native planner parses the zone case-sensitively, so the name reaching the
+    // dialects has to be the canonical one whichever planner runs.
+    it.each([
+      ['utc', 'UTC'],
+      ['america/new_york', 'America/New_York'],
+    ])('canonicalizes timezone %j to %j', async (timezone, expected) => {
+      await compilers.compile();
+      const query = buildTimezoneQuery(timezone);
+      expect(query.timezone).toBe(expected);
+      expect(query.buildSqlAndParams()[0]).toContain(`AT TIME ZONE '${expected}'`);
+    });
+
+    it('Simple query - complex measure', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.diff'
         ],
@@ -137,10 +216,11 @@ describe('SQL Generation', () => {
           'FROM  card_tbl  AS "cards"';
       expect(queryAndParams[0]).toEqual(expected);
     });
-    it('Simple query - complex dimension', async () => {
-      await compilers.compiler.compile();
 
-      const query = new PostgresQuery(compilers, {
+    it('Simple query - complex dimension', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
         dimensions: [
           'cards.type_complex'
         ],
@@ -157,10 +237,11 @@ describe('SQL Generation', () => {
           'ORDER BY  2  DESC';
       expect(queryAndParams[0]).toEqual(expected);
     });
-    it('Simple query - CUBE dimension', async () => {
-      await compilers.compiler.compile();
 
-      const query = new PostgresQuery(compilers, {
+    it('Simple query - CUBE dimension', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
         dimensions: [
           'cards.type_with_cube'
         ],
@@ -177,10 +258,11 @@ describe('SQL Generation', () => {
           'ORDER BY  2  DESC';
       expect(queryAndParams[0]).toEqual(expected);
     });
-    it('Simple query - CUBE id', async () => {
-      await compilers.compiler.compile();
 
-      const query = new PostgresQuery(compilers, {
+    it('Simple query - CUBE id', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
         dimensions: [
           'cards.id_cube'
         ],
@@ -197,10 +279,11 @@ describe('SQL Generation', () => {
           'ORDER BY  2  DESC';
       expect(queryAndParams[0]).toEqual(expected);
     });
-    it('Simple query - simple filter', async () => {
-      await compilers.compiler.compile();
 
-      const query = new PostgresQuery(compilers, {
+    it('Simple query - simple filter', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
         dimensions: [
           'cards.type'
         ],
@@ -241,10 +324,11 @@ describe('SQL Generation', () => {
       const expectedParams = ['type_value', 'not_type_value', 'type_value'];
       expect(queryAndParams[1]).toEqual(expectedParams);
     });
-    it('Simple query - null and many equals filter', async () => {
-      await compilers.compiler.compile();
 
-      const query = new PostgresQuery(compilers, {
+    it('Simple query - null and many equals filter', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
         dimensions: [
           'cards.type'
         ],
@@ -315,9 +399,9 @@ describe('SQL Generation', () => {
     });
 
     it('Simple query - dimension and measure filter', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         dimensions: [
           'cards.type'
         ],
@@ -365,9 +449,9 @@ describe('SQL Generation', () => {
         createSchemaYaml(createECommerceSchema())
       );
 
-      await compilersLocal.compiler.compile();
+      await compilersLocal.compile();
 
-      let query = new PostgresQuery(compilersLocal, {
+      let query = compilersLocal.createQuery(PostgresQuery, {
         measures: [
           'orders.count'
         ],
@@ -392,7 +476,7 @@ describe('SQL Generation', () => {
 
       // The order of time dimensions should have no effect on the `ORDER BY` clause
 
-      query = new PostgresQuery(compilersLocal, {
+      query = compilersLocal.createQuery(PostgresQuery, {
         measures: [
           'orders.count'
         ],
@@ -833,9 +917,9 @@ describe('SQL Generation', () => {
     ];
 
     it('Test time series with different granularities', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new BaseQuery(compilers, granularityQueries[0]);
+      const query = compilers.createQuery(BaseQuery, granularityQueries[0]);
 
       {
         const timeDimension = query.newTimeDimension({
@@ -863,14 +947,35 @@ describe('SQL Generation', () => {
       }
     });
 
+    it('throws UserError for unknown granularity', async () => {
+      await compilers.compile();
+
+      const buildQuery = () => compilers.createQuery(PostgresQuery, {
+        measures: ['orders.count'],
+        timeDimensions: [
+          {
+            dimension: 'orders.createdAt',
+            granularity: 'all',
+            dateRange: ['2020-01-01', '2021-12-31']
+          }
+        ],
+        dimensions: [],
+        filters: [],
+        timezone: 'Europe/Kyiv'
+      });
+
+      expect(buildQuery).toThrow(UserError);
+      expect(buildQuery).toThrow('Granularity "all" does not exist in dimension orders.createdAt');
+    });
+
     describe('via PostgresQuery', () => {
       beforeAll(async () => {
-        await compilers.compiler.compile();
+        await compilers.compile();
       });
 
       granularityQueries.forEach(q => {
         it(`measure "${q.measures[0]}" + granularity "${q.timeDimensions[0].granularity}"`, () => {
-          const query = new PostgresQuery(compilers, q);
+          const query = compilers.createQuery(PostgresQuery, q);
           const queryAndParams = query.buildSqlAndParams();
           const queryString = queryAndParams[0];
 
@@ -887,7 +992,7 @@ describe('SQL Generation', () => {
 
       proxiedGranularitiesQueries.forEach(q => {
         it(`proxy granularity reference "${q.dimensions[0]}"`, () => {
-          const query = new PostgresQuery(compilers, q);
+          const query = compilers.createQuery(PostgresQuery, q);
           const queryAndParams = query.buildSqlAndParams();
           const queryString = queryAndParams[0];
           console.log('Generated query: ', queryString);
@@ -906,12 +1011,12 @@ describe('SQL Generation', () => {
 
     describe('via CubeStoreQuery', () => {
       beforeAll(async () => {
-        await compilers.compiler.compile();
+        await compilers.compile();
       });
 
       granularityQueries.forEach(q => {
         it(`measure "${q.measures[0]}" + granularity "${q.timeDimensions[0].granularity}"`, () => {
-          const query = new CubeStoreQuery(compilers, q);
+          const query = compilers.createQuery(CubeStoreQuery, q);
           const queryAndParams = query.buildSqlAndParams();
           const queryString = queryAndParams[0];
 
@@ -960,9 +1065,9 @@ describe('SQL Generation', () => {
     ]);
 
     it('one-one join', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         dimensions: [
           'cardsA.type',
           'cardsB.type'
@@ -979,9 +1084,9 @@ describe('SQL Generation', () => {
     });
 
     it('multiplied join', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         dimensions: [
           'cardsB.type',
         ],
@@ -1016,10 +1121,10 @@ describe('SQL Generation', () => {
           sqlTable: 'card2_tbl',
         }),
       ]);
-      await filterParamsCompilers.compiler.compile();
+      await filterParamsCompilers.compile();
 
       // First query requires a join
-      const queryWithJoin = new PostgresQuery(filterParamsCompilers, {
+      const queryWithJoin = filterParamsCompilers.createQuery(PostgresQuery, {
         dimensions: [
           'cardsA.id',
           'cardsB.id',
@@ -1032,7 +1137,7 @@ describe('SQL Generation', () => {
       expect(queryAndParamsWithJoin[0]).toContain('LEFT JOIN  card2_tbl  AS "cards_b" ON "cards_a".other_id = "cards_b".id');
 
       // Second query does not require a join and should not be impacted by the first query
-      const queryWithoutJoin = new PostgresQuery(filterParamsCompilers, {
+      const queryWithoutJoin = filterParamsCompilers.createQuery(PostgresQuery, {
         dimensions: [
           'cardsA.id',
         ],
@@ -1058,9 +1163,9 @@ describe('SQL Generation', () => {
     );
 
     it('Test time series with 6 digits timestamp precision - bigquery', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new BigqueryQuery(compilers, {
+      const query = compilers.createQuery(BigqueryQuery, {
         measures: [
           'cards.count'
         ],
@@ -1105,9 +1210,9 @@ describe('SQL Generation', () => {
     });
 
     it('CORE-541: measure filter casts bound param - bigquery tesseract planner', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new BigqueryQuery(compilers, {
+      const query = compilers.createQuery(BigqueryQuery, {
         measures: ['cards.count'],
         filters: [
           { member: 'cards.count', operator: 'gt', values: ['10'] }
@@ -1115,13 +1220,13 @@ describe('SQL Generation', () => {
         useNativeSqlPlanner: true,
       });
       const [sql] = query.buildSqlAndParams();
-      expect(sql).toContain('CAST(? AS FLOAT64)');
+      expect(sql).toContain('CAST(? AS INT64)');
     });
 
     it('Test time series with different granularity - postgres', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -1199,9 +1304,9 @@ describe('SQL Generation', () => {
     });
 
     it('Test same dimension with different granularities - postgres', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -1227,10 +1332,10 @@ describe('SQL Generation', () => {
     });
 
     it('Test for everyRefreshKeySql', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const timezone = 'America/Los_Angeles';
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -1278,6 +1383,75 @@ describe('SQL Generation', () => {
         throw new Error();
       } catch (error) {
         expect(error).toBeInstanceOf(UserError);
+      }
+    });
+
+    it('Test for everyRefreshKeyParts', async () => {
+      await compilers.compile();
+
+      const timezone = 'America/Los_Angeles';
+      const query = compilers.createQuery(PostgresQuery, {
+        measures: ['cards.count'],
+        timeDimensions: [],
+        filters: [],
+        timezone,
+      });
+
+      const utcOffset = moment.tz(timezone).utcOffset() * 60;
+
+      expect(query.everyRefreshKeyParts({ every: '1 hour' }))
+        .toEqual({ utcOffset, interval: 3600, dayOffset: 0, cron: false });
+      expect(query.everyRefreshKeyParts({ every: '10 seconds' }))
+        .toEqual({ utcOffset, interval: 10, dayOffset: 0, cron: false });
+      expect(query.everyRefreshKeyParts({ every: '10 minute' }))
+        .toEqual({ utcOffset, interval: 600, dayOffset: 0, cron: false });
+
+      expect(query.everyRefreshKeyParts({ every: '0 * * * *', timezone }))
+        .toEqual({ utcOffset, interval: 3600, dayOffset: 0, cron: true });
+      expect(query.everyRefreshKeyParts({ every: '0 10 * * *', timezone }))
+        .toEqual({ utcOffset, interval: 86400, dayOffset: 36000, cron: true });
+      expect(query.everyRefreshKeyParts({ every: '30 5 * * 5', timezone }))
+        .toEqual({ utcOffset, interval: 604800, dayOffset: 106200, cron: true });
+    });
+
+    it('everyRefreshKeyParts agrees with the SQL it renders', async () => {
+      await compilers.compile();
+
+      const timezone = 'America/Los_Angeles';
+      const query = compilers.createQuery(PostgresQuery, {
+        measures: ['cards.count'],
+        timeDimensions: [],
+        filters: [],
+        timezone,
+      });
+
+      // Pins the clock to `t` so the emitted SQL can be compared against what the
+      // orchestrator now computes from the descriptor instead.
+      const evalSql = (sql: string, t: number) => {
+        const asJs = sql
+          .split('EXTRACT(EPOCH FROM NOW())').join(String(t))
+          .split('FLOOR').join('Math.floor');
+        // eslint-disable-next-line no-new-func
+        return Function(`"use strict"; return (${asJs});`)();
+      };
+
+      const refreshKeys = [
+        { every: '10 seconds' },
+        { every: '10 minute' },
+        { every: '1 hour' },
+        { every: '7 day' },
+        { every: '0 * * * *', timezone },
+        { every: '0 10 * * *', timezone },
+        { every: '30 5 * * 5', timezone },
+      ];
+
+      for (const refreshKey of refreshKeys) {
+        const [sql] = query.everyRefreshKeySql(refreshKey);
+        const { utcOffset, interval, dayOffset } = query.everyRefreshKeyParts(refreshKey);
+
+        for (const t of [0, 1, 1_500_000_000, 1_767_225_600]) {
+          expect(Math.floor((utcOffset + t - dayOffset) / interval)).toEqual(evalSql(sql, t));
+        }
       }
     });
   });
@@ -1334,13 +1508,13 @@ describe('SQL Generation', () => {
     );
 
     it('cacheKeyQueries for cube with refreshKey.every (source)', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const timezone = 'America/Los_Angeles';
       // Calculate UTC offset dynamically to handle DST changes
       const utcOffset = moment.tz(timezone).utcOffset() * 60;
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.sum'
         ],
@@ -1365,7 +1539,7 @@ describe('SQL Generation', () => {
     });
 
     it('cacheKeyQueries for cube with refreshKey.every (external)', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const timezone = 'Europe/London';
       // Calculate UTC offset dynamically to handle DST changes
@@ -1373,7 +1547,7 @@ describe('SQL Generation', () => {
       const utcOffsetPrefix = utcOffset ? `${utcOffset} + ` : '';
 
       // Query should not match any pre-aggregation!
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.sum'
         ],
@@ -1403,13 +1577,13 @@ describe('SQL Generation', () => {
      * external database
      */
     it('preAggregationsDescription for query - refreshKey every (external)', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const timezone = 'America/Los_Angeles';
       // Calculate UTC offset dynamically to handle DST changes
       const utcOffset = moment.tz(timezone).utcOffset() * 60;
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -1438,9 +1612,9 @@ describe('SQL Generation', () => {
      * Testing: preAggregation which has refresh.sql, should be executed in source db
      */
     it('preAggregationsDescription for query - refreshKey manually (external)', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.max'
         ],
@@ -1465,13 +1639,13 @@ describe('SQL Generation', () => {
     });
 
     it('preAggregationsDescription for query - refreshKey incremental (timeDimensions range)', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const timezone = 'Asia/Tokyo';
       // Calculate UTC offset dynamically to handle any timezone changes
       const utcOffset = moment.tz(timezone).utcOffset() * 60;
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.min'
         ],
@@ -1502,6 +1676,188 @@ describe('SQL Generation', () => {
           }
         ]
       ]);
+    });
+  });
+
+  describe('refreshKey local time evaluation', () => {
+    const compilers = /** @type Compilers */ prepareJsCompiler(
+      createCubeSchema({
+        name: 'cards',
+        refreshKey: `
+        refreshKey: {
+          every: '10 minute',
+        },
+      `,
+        preAggregations: `
+        countCreatedAt: {
+            type: 'rollup',
+            external: true,
+            measureReferences: [count],
+            timeDimensionReference: createdAt,
+            granularity: \`day\`,
+            partitionGranularity: \`month\`,
+            refreshKey: {
+              every: '1 hour',
+            },
+            scheduledRefresh: true,
+        },
+        maxCreatedAt: {
+            type: 'rollup',
+            external: true,
+            measureReferences: [max],
+            timeDimensionReference: createdAt,
+            granularity: \`day\`,
+            partitionGranularity: \`month\`,
+            refreshKey: {
+              sql: 'SELECT MAX(created_at) FROM cards',
+            },
+            scheduledRefresh: true,
+        },
+        minCreatedAt: {
+            type: 'rollup',
+            external: false,
+            measureReferences: [min],
+            timeDimensionReference: createdAt,
+            granularity: \`day\`,
+            partitionGranularity: \`month\`,
+            refreshKey: {
+              every: '1 hour',
+              incremental: true,
+            },
+            scheduledRefresh: true,
+        },
+      `
+      })
+    );
+
+    const timezone = 'America/Los_Angeles';
+
+    const newQuery = (query: any) => compilers.createQuery(PostgresQuery, {
+      timeDimensions: [],
+      filters: [],
+      timezone,
+      localRefreshKey: true,
+      ...query,
+    });
+
+    it('carries the descriptor on a cube refreshKey.every', async () => {
+      await compilers.compile();
+
+      const utcOffset = moment.tz(timezone).utcOffset() * 60;
+      const query = newQuery({ measures: ['cards.sum'], externalQueryClass: MssqlQuery });
+
+      expect(query.cacheKeyQueries()).toEqual([
+        [
+          `SELECT FLOOR((${utcOffset} + DATEDIFF(SECOND,'1970-01-01', GETUTCDATE())) / 600) as refresh_key`,
+          [],
+          {
+            external: true,
+            renewalThreshold: 60,
+            localRefreshKey: { utcOffset, interval: 600, dayOffset: 0, cron: false },
+          }
+        ]
+      ]);
+    });
+
+    it('carries the descriptor on a pre-aggregation refreshKey.every', async () => {
+      await compilers.compile();
+
+      const utcOffset = moment.tz(timezone).utcOffset() * 60;
+      const query = newQuery({ measures: ['cards.count'], externalQueryClass: MssqlQuery });
+
+      const preAggregations: any = query.newPreAggregations().preAggregationsDescription();
+      expect(preAggregations.length).toEqual(1);
+      expect(preAggregations[0].invalidateKeyQueries).toEqual([
+        [
+          `SELECT FLOOR((${utcOffset} + DATEDIFF(SECOND,'1970-01-01', GETUTCDATE())) / 3600) as refresh_key`,
+          [],
+          {
+            external: true,
+            renewalThreshold: 300,
+            localRefreshKey: { utcOffset, interval: 3600, dayOffset: 0, cron: false },
+          }
+        ]
+      ]);
+    });
+
+    it('leaves refreshKey.sql on the SQL path', async () => {
+      await compilers.compile();
+
+      const query = newQuery({ measures: ['cards.max'], externalQueryClass: MssqlQuery });
+
+      const preAggregations: any = query.newPreAggregations().preAggregationsDescription();
+      expect(preAggregations.length).toEqual(1);
+      expect(preAggregations[0].invalidateKeyQueries[0][2]).not.toHaveProperty('localRefreshKey');
+    });
+
+    it('leaves an incremental refreshKey on the SQL path', async () => {
+      await compilers.compile();
+
+      const query = newQuery({
+        measures: ['cards.min'],
+        timeDimensions: [{
+          dimension: 'cards.createdAt',
+          granularity: 'day',
+          dateRange: ['2016-12-30', '2017-01-05']
+        }],
+        externalQueryClass: MssqlQuery,
+      });
+
+      const preAggregations: any = query.newPreAggregations().preAggregationsDescription();
+      expect(preAggregations.length).toEqual(1);
+      expect(preAggregations[0].invalidateKeyQueries[0][2]).toMatchObject({ incremental: true });
+      expect(preAggregations[0].invalidateKeyQueries[0][2]).not.toHaveProperty('localRefreshKey');
+    });
+  });
+
+  describe('refreshKey local time evaluation (cube without refreshKey)', () => {
+    const compilers = /** @type Compilers */ prepareJsCompiler(
+      createCubeSchema({
+        name: 'cards',
+        preAggregations: `
+        countCreatedAt: {
+            type: 'rollup',
+            external: true,
+            measureReferences: [count],
+            timeDimensionReference: createdAt,
+            granularity: \`day\`,
+            partitionGranularity: \`month\`,
+            scheduledRefresh: true,
+        },
+      `
+      })
+    );
+
+    it('falls back to the hourly default with a descriptor', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
+        measures: ['cards.count'],
+        timeDimensions: [],
+        filters: [],
+        timezone: 'UTC',
+        localRefreshKey: true,
+      });
+
+      const preAggregations: any = query.newPreAggregations().preAggregationsDescription();
+      expect(preAggregations.length).toEqual(1);
+      expect(preAggregations[0].invalidateKeyQueries[0][2].localRefreshKey)
+        .toEqual({ utcOffset: 0, interval: 3600, dayOffset: 0, cron: false });
+    });
+
+    it('emits no descriptor when the flag is off', async () => {
+      await compilers.compile();
+
+      const query = compilers.createQuery(PostgresQuery, {
+        measures: ['cards.count'],
+        timeDimensions: [],
+        filters: [],
+        timezone: 'UTC',
+      });
+
+      const preAggregations: any = query.newPreAggregations().preAggregationsDescription();
+      expect(preAggregations.length).toEqual(1);
+      expect(preAggregations[0].invalidateKeyQueries[0][2]).not.toHaveProperty('localRefreshKey');
     });
   });
 
@@ -1553,13 +1909,13 @@ describe('SQL Generation', () => {
     );
 
     it('refreshKey from cube (source)', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const timezone = 'America/Los_Angeles';
       // Calculate UTC offset dynamically to handle DST changes
       const utcOffset = moment.tz(timezone).utcOffset() * 60;
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -1587,13 +1943,13 @@ describe('SQL Generation', () => {
     });
 
     it('refreshKey from cube (external)', async () => {
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const timezone = 'America/Los_Angeles';
       // Calculate UTC offset dynamically to handle DST changes
       const utcOffset = moment.tz(timezone).utcOffset() * 60;
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [
           'cards.count'
         ],
@@ -1645,9 +2001,9 @@ describe('SQL Generation', () => {
         `
       })
     );
-    await compilers.compiler.compile();
+    await compilers.compile();
 
-    const query = new PostgresQuery(compilers, {
+    const query = compilers.createQuery(PostgresQuery, {
       measures: [
         'cards.count'
       ],
@@ -1693,9 +2049,9 @@ describe('SQL Generation', () => {
         `
       })
     );
-    await compilers.compiler.compile();
+    await compilers.compile();
 
-    const query = new PostgresQuery(compilers, {
+    const query = compilers.createQuery(PostgresQuery, {
       measures: [
         'cards.count'
       ],
@@ -1774,8 +2130,8 @@ describe('SQL Generation', () => {
     );
 
     it('inserts filter params into query', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -1790,8 +2146,8 @@ describe('SQL Generation', () => {
     });
 
     it('inserts "or" filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -1815,8 +2171,8 @@ describe('SQL Generation', () => {
     });
 
     it('inserts "and" filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -1840,8 +2196,8 @@ describe('SQL Generation', () => {
     });
 
     it('inserts "or + and" filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -1883,8 +2239,8 @@ describe('SQL Generation', () => {
     });
 
     it('inserts "and + or" filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -1926,8 +2282,8 @@ describe('SQL Generation', () => {
     });
 
     it('equals NULL filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -1946,8 +2302,8 @@ describe('SQL Generation', () => {
     });
 
     it('notSet(IS NULL) filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -1965,8 +2321,8 @@ describe('SQL Generation', () => {
     });
 
     it('notEquals NULL filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -1985,8 +2341,8 @@ describe('SQL Generation', () => {
     });
 
     it('set(IS NOT NULL) filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -2004,8 +2360,8 @@ describe('SQL Generation', () => {
     });
 
     it('propagate filter params from view into cube\'s query', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['orders_view.Order_count'],
         filters: [
           {
@@ -2055,8 +2411,8 @@ describe('SQL Generation', () => {
         })
       );
 
-      await compiler.compiler.compile();
-      const query = new BaseQuery(compiler, {
+      await compiler.compile();
+      const query = compiler.createQuery(BaseQuery, {
         measures: ['orders_view.Order_count'],
         filters: [
           {
@@ -2072,8 +2428,8 @@ describe('SQL Generation', () => {
     });
 
     it('correctly substitute filter params in cube\'s query dimension used in filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         dimensions: ['Order.proxied'],
         filters: [
@@ -2088,12 +2444,12 @@ describe('SQL Generation', () => {
       const queryString = queryAndParams[0];
       expect(queryString).toContain('1 = 1 "order__proxied"');
       expect(queryString).toContain('(select * from order where 1 = 1)  AS "order"');
-      expect(queryString).toContain('WHERE (1 = 1 = ?)');
+      expect(queryString).toContain('WHERE ((1 = 1) = ?)');
     });
 
     it('correctly substitute filter params in cube\'s query measure used in filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.avg_filtered'],
         dimensions: ['Order.type'],
         filters: [
@@ -2169,8 +2525,8 @@ describe('SQL Generation', () => {
         })
       );
 
-      await viewCompiler.compiler.compile();
-      const query = new PostgresQuery(viewCompiler, {
+      await viewCompiler.compile();
+      const query = viewCompiler.createQuery(PostgresQuery, {
         measures: ['product_analytics.Product_count', 'product_analytics.Product_revenue'],
         dimensions: ['product_analytics.Product_name'],
         filters: [
@@ -2255,9 +2611,9 @@ describe('SQL Generation', () => {
         })
       );
 
-      await filterParamsCompiler.compiler.compile();
+      await filterParamsCompiler.compile();
 
-      const query = new PostgresQuery(filterParamsCompiler, {
+      const query = filterParamsCompiler.createQuery(PostgresQuery, {
         measures: ['sales_analytics.Sales_filtered_revenue'],
         dimensions: ['sales_analytics.Sales_region'],
         filters: [
@@ -2312,8 +2668,8 @@ describe('SQL Generation', () => {
     );
 
     it('inserts "or" filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -2337,8 +2693,8 @@ describe('SQL Generation', () => {
     });
 
     it('inserts "and" filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -2362,8 +2718,8 @@ describe('SQL Generation', () => {
     });
 
     it('inserts "or + and" filter', async () => {
-      await compilers.compiler.compile();
-      const query = new BaseQuery(compilers, {
+      await compilers.compile();
+      const query = compilers.createQuery(BaseQuery, {
         measures: ['Order.count'],
         filters: [
           {
@@ -2417,8 +2773,8 @@ describe('SQL Generation', () => {
         )
       );
 
-      await compiler.compiler.compile();
-      const query = new PostgresQuery(compiler, {
+      await compiler.compile();
+      const query = compiler.createQuery(PostgresQuery, {
         measures: ['orders_view.Order_count'],
         filters: [
           {
@@ -2446,8 +2802,8 @@ describe('SQL Generation', () => {
         )
       );
 
-      await compiler.compiler.compile();
-      const query = new PostgresQuery(compiler, {
+      await compiler.compile();
+      const query = compiler.createQuery(PostgresQuery, {
         measures: ['orders_view.Order_count'],
         filters: [
           {
@@ -2484,8 +2840,8 @@ describe('SQL Generation', () => {
         )
       );
 
-      await compiler.compiler.compile();
-      const query = new PostgresQuery(compiler, {
+      await compiler.compile();
+      const query = compiler.createQuery(PostgresQuery, {
         measures: ['orders_view.Order_count'],
         filters: [
           {
@@ -2517,8 +2873,8 @@ describe('SQL Generation', () => {
         )
       );
 
-      await compiler.compiler.compile();
-      const query = new PostgresQuery(compiler, {
+      await compiler.compile();
+      const query = compiler.createQuery(PostgresQuery, {
         measures: ['orders_view.Order_count'],
         filters: [
           {
@@ -2555,8 +2911,8 @@ describe('SQL Generation', () => {
         )
       );
 
-      await compiler.compiler.compile();
-      const query = new PostgresQuery(compiler, {
+      await compiler.compile();
+      const query = compiler.createQuery(PostgresQuery, {
         measures: ['orders_view.Order_count'],
         filters: [
           {
@@ -2600,8 +2956,8 @@ describe('Class unit tests', () => {
         }
       })
     `);
-    await set.compiler.compile();
-    const baseQuery = new BaseQuery(set, {});
+    await set.compile();
+    const baseQuery = set.createQuery(BaseQuery, {});
     // aliasName
     expect(baseQuery.aliasName('CamelCaseCube', false)).toEqual('camel_case_cube');
     expect(baseQuery.aliasName('CamelCaseCube.id', false)).toEqual('camel_case_cube__id');
@@ -2648,8 +3004,8 @@ describe('Class unit tests', () => {
         }
       })
     `);
-    await set.compiler.compile();
-    const baseQuery = new BaseQuery(set, {});
+    await set.compile();
+    const baseQuery = set.createQuery(BaseQuery, {});
 
     // aliasName
     expect(baseQuery.aliasName('CamelCaseCube', false)).toEqual('t1');
@@ -2672,14 +3028,9 @@ describe('Class unit tests', () => {
 
   it('Test BaseQuery columns order for the query with the sub-query', async () => {
     const joinedSchemaCompilers = prepareJsCompiler(createJoinedCubesSchema());
-    await joinedSchemaCompilers.compiler.compile();
-    await joinedSchemaCompilers.compiler.compile();
-    const query = new BaseQuery({
-      joinGraph: joinedSchemaCompilers.joinGraph,
-      cubeEvaluator: joinedSchemaCompilers.cubeEvaluator,
-      compiler: joinedSchemaCompilers.compiler,
-    },
-    {
+    await joinedSchemaCompilers.compile();
+    await joinedSchemaCompilers.compile();
+    const query = joinedSchemaCompilers.createQuery(BaseQuery, {
       measures: ['B.bval_sum', 'B.count'],
       dimensions: ['B.aid'],
       filters: [{
@@ -2717,9 +3068,9 @@ describe('Class unit tests', () => {
     `);
 
     it('should resolve nested unsafeValue to leaf value, not parent object', async () => {
-      await securityContextCompilers.compiler.compile();
+      await securityContextCompilers.compile();
 
-      const query = new PostgresQuery(securityContextCompilers, {
+      const query = securityContextCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2732,9 +3083,9 @@ describe('Class unit tests', () => {
     });
 
     it('should resolve nested unsafeValue to non-matching leaf value', async () => {
-      await securityContextCompilers.compiler.compile();
+      await securityContextCompilers.compile();
 
-      const query = new PostgresQuery(securityContextCompilers, {
+      const query = securityContextCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2773,9 +3124,9 @@ describe('Class unit tests', () => {
     `);
 
     it('should generate IN clause with params for nested array filter', async () => {
-      await securityContextArrayCompilers.compiler.compile();
+      await securityContextArrayCompilers.compile();
 
-      const query = new PostgresQuery(securityContextArrayCompilers, {
+      const query = securityContextArrayCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2790,9 +3141,9 @@ describe('Class unit tests', () => {
     });
 
     it('should generate 1=1 when nested array filter value is missing', async () => {
-      await securityContextArrayCompilers.compiler.compile();
+      await securityContextArrayCompilers.compile();
 
-      const query = new PostgresQuery(securityContextArrayCompilers, {
+      const query = securityContextArrayCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2827,9 +3178,9 @@ describe('Class unit tests', () => {
     `);
 
     it('should render nested primitive as param placeholder in SQL', async () => {
-      await securityContextToStringCompilers.compiler.compile();
+      await securityContextToStringCompilers.compile();
 
-      const query = new PostgresQuery(securityContextToStringCompilers, {
+      const query = securityContextToStringCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2865,9 +3216,9 @@ describe('Class unit tests', () => {
     `);
 
     it('tesseract: unsafeValue resolves nested leaf value', async () => {
-      await unsafeValueCompilers.compiler.compile();
+      await unsafeValueCompilers.compile();
 
-      const query = new PostgresQuery(unsafeValueCompilers, {
+      const query = unsafeValueCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2881,9 +3232,9 @@ describe('Class unit tests', () => {
     });
 
     it('tesseract: unsafeValue resolves non-matching leaf value', async () => {
-      await unsafeValueCompilers.compiler.compile();
+      await unsafeValueCompilers.compile();
 
-      const query = new PostgresQuery(unsafeValueCompilers, {
+      const query = unsafeValueCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2921,9 +3272,9 @@ describe('Class unit tests', () => {
     `);
 
     it('tesseract: array filter generates IN clause with params', async () => {
-      await arrayFilterCompilers.compiler.compile();
+      await arrayFilterCompilers.compile();
 
-      const query = new PostgresQuery(arrayFilterCompilers, {
+      const query = arrayFilterCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2938,9 +3289,9 @@ describe('Class unit tests', () => {
     });
 
     it('tesseract: missing array filter value generates 1=1', async () => {
-      await arrayFilterCompilers.compiler.compile();
+      await arrayFilterCompilers.compile();
 
-      const query = new PostgresQuery(arrayFilterCompilers, {
+      const query = arrayFilterCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -2974,9 +3325,9 @@ describe('Class unit tests', () => {
     `);
 
     it('tesseract: toString renders param placeholder in SQL', async () => {
-      await toStringCompilers.compiler.compile();
+      await toStringCompilers.compile();
 
-      const query = new PostgresQuery(toStringCompilers, {
+      const query = toStringCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -3011,9 +3362,9 @@ describe('Class unit tests', () => {
     `);
 
     it('tesseract: filter with string column and scalar value generates equality', async () => {
-      await filterStringColumnCompilers.compiler.compile();
+      await filterStringColumnCompilers.compile();
 
-      const query = new PostgresQuery(filterStringColumnCompilers, {
+      const query = filterStringColumnCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {
@@ -3048,9 +3399,9 @@ describe('Class unit tests', () => {
     `);
 
     it('tesseract: filter with string column and array value generates IN clause', async () => {
-      await filterStringColumnArrayCompilers.compiler.compile();
+      await filterStringColumnArrayCompilers.compile();
 
-      const query = new PostgresQuery(filterStringColumnArrayCompilers, {
+      const query = filterStringColumnArrayCompilers.createQuery(PostgresQuery, {
         measures: ['orders.count'],
         timeDimensions: [],
         contextSymbols: {

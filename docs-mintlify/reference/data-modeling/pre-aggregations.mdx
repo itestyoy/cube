@@ -471,6 +471,16 @@ cube(`orders`, {
 
 </CodeGroup>
 
+<Info>
+
+Each referenced rollup needs an [index][self-indexes] whose leading columns
+cover the join key. For queries that also filter the joined rollup by a
+selective, single-value dimension, put that dimension before the join key in
+the index so that Cube Store can prune partitions — see
+[indexing the joined rollup for partition pruning][ref-rollup-join-indexing].
+
+</Info>
+
 #### `rollup_lambda`
 
 <Warning>
@@ -650,6 +660,13 @@ cube(`orders`, {
 A [`granularity`][self-granularity] **must** also be included in the
 pre-aggregation definition.
 
+<Info>
+
+To define multiple time dimensions for a single pre-aggregation, use the
+[`time_dimensions`][self-timedimensions] property instead.
+
+</Info>
+
 ### `granularity`
 
 The `granularity` property defines the time dimension granularity of data
@@ -696,6 +713,97 @@ The value can be either a default granularity (i.e., `second`, `minute`, `hour`,
 `day`, `week`, `month`, `quarter`, or `year`) or a [custom
 granularity][ref-custom-granularity]. This property is required when using
 [`time_dimension`][self-timedimension].
+
+### `time_dimensions`
+
+The `time_dimensions` property allows you to define multiple time dimensions for
+a single pre-aggregation. Each time dimension is specified with its own
+granularity. This is useful when you need to pre-aggregate data based on
+multiple time columns. It is available only for pre-aggregations of the `rollup`
+type.
+
+<CodeGroup>
+
+```yaml title="YAML"
+cubes:
+  - name: orders
+    sql_table: orders
+
+    pre_aggregations:
+      - name: multiple_time_dimensions
+        measures:
+          - CUBE.count
+        time_dimensions:
+          - dimension: CUBE.created_at
+            granularity: day
+          - dimension: CUBE.completed_at
+            granularity: day
+        partition_granularity: month
+
+    measures:
+      - name: count
+        type: count
+
+    dimensions:
+      - name: created_at
+        type: time
+        sql: created_at
+
+      - name: completed_at
+        type: time
+        sql: completed_at
+```
+
+```javascript title="JavaScript"
+cube(`orders`, {
+  sql_table: `orders`,
+
+  pre_aggregations: {
+    multiple_time_dimensions: {
+      measures: [CUBE.count],
+      time_dimensions: [
+        {
+          dimension: CUBE.created_at,
+          granularity: `day`
+        },
+        {
+          dimension: CUBE.completed_at,
+          granularity: `day`
+        }
+      ],
+      partition_granularity: `month`
+    }
+  },
+
+  measures: {
+    count: {
+      type: `count`
+    }
+  },
+
+  dimensions: {
+    created_at: {
+      type: `time`,
+      sql: `created_at`
+    },
+
+    completed_at: {
+      type: `time`,
+      sql: `completed_at`
+    }
+  }
+})
+```
+
+</CodeGroup>
+
+When using `time_dimensions`, you cannot use the [`time_dimension`][self-timedimension]
+or [`granularity`][self-granularity] properties, as each time dimension defines
+its own granularity.
+
+Only the first entry in `time_dimensions` drives partitioning. In the example
+above, [`partition_granularity`][self-partitiongranularity], the build range,
+and the refresh range all apply to `created_at`.
 
 ### `segments`
 
@@ -798,8 +906,9 @@ cube(`orders`, {
 </CodeGroup>
 
 The value can be one of `hour`, `day`, `week`, `month`, `quarter`, `year`. A
-[`time_dimension`][self-timedimension] and [`granularity`][self-granularity]
-**must** also be included in the pre-aggregation definition. This property is
+[`time_dimension`][self-timedimension] and [`granularity`][self-granularity],
+or [`time_dimensions`][self-timedimensions], **must** also be included in the
+pre-aggregation definition. This property is
 required when using [partitioned pre-aggregations][ref-caching-partitioning].
 
 Number of partitions to be built per cube is calculated as
@@ -1134,8 +1243,7 @@ Cube would not use such a pre-aggregation.
 
 With this flag set to `true`, that strict check is lifted. It allows queries from BI tools
 to still match pre-aggregations at the cost of a slight potential data discrepancy.
-This is convenient when using Cube with visualization tools such as [Tableau][ref-config-downstream-tableau]
-or [Apache Superset][ref-config-downstream-superset] that use loose date ranges.
+This is convenient when using Cube with visualization tools that use loose date ranges.
 
 <CodeGroup>
 
@@ -1276,8 +1384,9 @@ starting with most recent ones in time and checks if the
 [`refresh_key`][self-refreshkey] has changed. If a change was detected, then
 that partition will be refreshed.
 
-In development mode, Cube runs the background refresh by default and will
-refresh all pre-aggregations which have `scheduled_refresh: true`.
+In [development mode](/reference/configuration/environment-variables#cubejs_dev_mode),
+Cube runs the background refresh by default and will refresh all pre-aggregations
+which have `scheduled_refresh: true`.
 
 Please consult [Production Checklist][ref-production-checklist-refresh] for best
 practices on running background refresh in production environments.
@@ -1362,6 +1471,9 @@ The actual value to be added depends on how frequently `refresh_key` is updated.
 On the other hand, if the current timestamp is used as `build_range_end`, it can trigger
 updates of the first and last partitions more frequently than the [`refresh_key`][self-refreshkey] does,
 since the build range boundaries change with each evaluation.
+For `build_range_start`, prefer expressions that change as rarely as your
+partitioning allows, e.g., `CURRENT_DATE` instead of `NOW()` for daily or
+coarser partitions.
 
 </Warning>
 
@@ -1382,7 +1494,7 @@ cubes:
         build_range_start:
           sql: SELECT CURRENT_DATE - INTERVAL '300 day'
         build_range_end:
-          sql: SELECT CURRENT_DATE
+          sql: SELECT NOW()
 
     # ...
 ```
@@ -1401,7 +1513,7 @@ cube(`orders`, {
         sql: `SELECT CURRENT_DATE - INTERVAL '300 day'`
       },
       build_range_end: {
-        sql: `SELECT CURRENT_DATE`
+        sql: `SELECT NOW()`
       }
     }
   },
@@ -1418,7 +1530,7 @@ which your data can change and `build_range_start` to the earliest point of time
 when history should be available.
 
 In the following example, `refresh_key.update_window` is `1 week` and
-`build_range_start` is `SELECT NOW() - INTERVAL '365 day'`, so the scheduled
+`build_range_start` is `SELECT CURRENT_DATE - INTERVAL '365 day'`, so the scheduled
 refresh will build historical partitions for 365 days in the past and will only
 refresh last week's data.
 
@@ -1437,7 +1549,7 @@ cubes:
         granularity: day
         partition_granularity: month
         build_range_start:
-          sql: SELECT NOW() - INTERVAL '365 day'
+          sql: SELECT CURRENT_DATE - INTERVAL '365 day'
         build_range_end:
           sql: SELECT NOW()
         refresh_key:
@@ -1455,7 +1567,7 @@ cube(`orders`, {
       granularity: `day`,
       partition_granularity: `month`,
       build_range_start: {
-        sql: `SELECT NOW() - INTERVAL '365 day'`
+        sql: `SELECT CURRENT_DATE - INTERVAL '365 day'`
       },
       build_range_end: {
         sql: `SELECT NOW()`
@@ -1811,16 +1923,15 @@ cube(`orders`, {
 [ref-caching-lambda-preaggs]: /docs/pre-aggregations/lambda-pre-aggregations
 [ref-caching-partitioning]: /docs/pre-aggregations/using-pre-aggregations#partitioning
 [ref-caching-preaggs-target]: /docs/pre-aggregations/matching-pre-aggregations#matching-algorithm
-[ref-config-downstream-superset]: /admin/connect-to-data/visualization-tools/superset
 [ref-cube-refreshkey]: /reference/data-modeling/cube#refresh_key
-[ref-production-checklist-refresh]: /cube-core/running-in-production#set-up-refresh-worker
+[ref-production-checklist-refresh]: /cube-core/deployment#set-up-refresh-worker
 [ref-recipe-funnels]: /recipes/data-modeling/funnels
 [ref-schema-ref-cube-datasource]: /reference/data-modeling/cube#data_source
 [ref-schema-dimensions]: /reference/data-modeling/dimensions
 [ref-schema-measures]: /reference/data-modeling/measures
 [ref-schema-segments]: /reference/data-modeling/segments
 [ref-schema-types-dim-time]: /reference/data-modeling/dimensions#type
-[ref-naming]: /docs/data-modeling/syntax#naming
+[ref-naming]: /docs/data-modeling/concepts/syntax#naming
 [self-granularity]: #granularity
 [self-incremental]: #incremental
 [self-origsql-preaggs]: #use_original_sql_pre_aggregations
@@ -1830,8 +1941,11 @@ cube(`orders`, {
 [self-refreshkey-sql]: #sql
 [self-rollup]: #rollup
 [self-rollupjoin]: #rollup_join
+[self-indexes]: #indexes
 [self-rolluplambda]: #rollup_lambda
 [self-timedimension]: #time_dimension
+[self-timedimensions]: #time_dimensions
+[self-partitiongranularity]: #partition_granularity
 [self-buildrange]: #build_range_start-and-build_range_end
 [wiki-olap-ops]: https://en.wikipedia.org/wiki/OLAP_cube#Operations
 [wiki-composable-agg-fn]:
@@ -1842,4 +1956,4 @@ cube(`orders`, {
 [ref-ref-cubes]: /reference/data-modeling/cube
 [ref-custom-granularity]: /reference/data-modeling/dimensions#granularities
 [ref-env-allow-non-strict]: /reference/configuration/environment-variables#cubejs-pre-aggregations-allow-non-strict-date-range-match
-[ref-config-downstream-tableau]: /admin/connect-to-data/visualization-tools/tableau
+[ref-rollup-join-indexing]: /docs/pre-aggregations/using-pre-aggregations#indexing-the-joined-rollup-for-partition-pruning

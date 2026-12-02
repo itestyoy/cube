@@ -76,6 +76,8 @@ pub fn get_large_model_test_meta(dims: usize) -> Vec<V1CubeMeta> {
                 format: None,
                 format_description: None,
                 currency: None,
+                cumulative: None,
+                synthetic: None,
             },
             V1CubeMetaMeasure {
                 name: format!("{}.sum", cube_name),
@@ -89,6 +91,8 @@ pub fn get_large_model_test_meta(dims: usize) -> Vec<V1CubeMeta> {
                 format: None,
                 format_description: None,
                 currency: None,
+                cumulative: None,
+                synthetic: None,
             },
         ],
         dimensions: (1..=dims)

@@ -4,8 +4,14 @@
  * @fileoverview The `SnowflakeDriver` and related types declaration.
  */
 
-import { assertDataSource, getEnv } from '@cubejs-backend/shared';
-import snowflake, { Column, Connection, RowStatement } from 'snowflake-sdk';
+import {
+  assertDataSource,
+  getEnv,
+  CancelablePromise,
+  extractRequestUUID,
+  REQUEST_ID_MAX_LENGTH,
+} from '@cubejs-backend/shared';
+import snowflake, { Column, Connection, DataType, RowStatement, StatementOption } from 'snowflake-sdk';
 import {
   BaseDriver,
   DownloadQueryResultsOptions,
@@ -15,6 +21,7 @@ import {
   DriverCapabilities,
   DriverInterface,
   GenericDataBaseType,
+  QueryOptions,
   StreamOptions,
   StreamTableDataWithTypes,
   TableStructure,
@@ -22,11 +29,23 @@ import {
 } from '@cubejs-backend/base-driver';
 import fs from 'fs/promises';
 import crypto from 'crypto';
+import { Readable } from 'stream';
 import { S3ClientConfig } from '@aws-sdk/client-s3';
 import { HydrationMap, HydrationStream } from './HydrationStream';
 import { hydrators } from './type-parsers';
+import { ConnectionError } from './errors';
 
 const SUPPORTED_BUCKET_TYPES = ['s3', 'gcs', 'azure'];
+
+const QUERY_TAG_MAX_LENGTH = 2000;
+export const CANCEL_ACK_TIMEOUT = 30 * 1000;
+
+const FETCH_AS_STRING: DataType[] = [
+  // It's not possible to store big numbers in Number, It's a common way how to handle it in Cube
+  'Number',
+  // VARIANT, OBJECT, ARRAY are mapped to JSON type in Snowflake SDK
+  'JSON',
+];
 
 type UnloadResponse = {
   // eslint-disable-next-line camelcase
@@ -40,11 +59,14 @@ const SnowflakeToGenericType: Record<string, GenericDataBaseType> = {
   // For some reason, snowflake SDK returns `fixed` type for DWH types like NUMBER(38, 15)
   // @see https://docs.snowflake.com/en/sql-reference/data-types-numeric for more info on types
   fixed: 'decimal',
-  timestamp_ntz: 'timestamp'
+  // @see https://docs.snowflake.com/en/sql-reference/data-types-datetime
+  timestamp_ntz: 'timestamp',
+  timestamp_ltz: 'timestamp',
+  timestamp_tz: 'timestamp'
 };
 
 // User can create own stage to pass permission restrictions.
-interface SnowflakeDriverExportAWS {
+export interface SnowflakeDriverExportAWS {
   bucketType: 's3',
   bucketName: string,
   keyId?: string,
@@ -53,14 +75,14 @@ interface SnowflakeDriverExportAWS {
   integrationName?: string,
 }
 
-interface SnowflakeDriverExportGCS {
+export interface SnowflakeDriverExportGCS {
   bucketType: 'gcs',
   integrationName: string,
   bucketName: string,
   credentials: any,
 }
 
-interface SnowflakeDriverExportAzure {
+export interface SnowflakeDriverExportAzure {
   bucketType: 'azure',
   bucketName: string,
   azureKey?: string,
@@ -83,7 +105,7 @@ interface SnowflakeDriverExportAzure {
 export type SnowflakeDriverExportBucket = SnowflakeDriverExportAWS | SnowflakeDriverExportGCS
   | SnowflakeDriverExportAzure;
 
-interface SnowflakeDriverOptions {
+export interface SnowflakeDriverOptions {
   host?: string,
   account: string,
   username: string,
@@ -106,7 +128,7 @@ interface SnowflakeDriverOptions {
   identIgnoreCase?: boolean,
   application: string,
   readOnly?: boolean,
-  queryTag?: string,
+  queryTag?: string | Record<string, unknown>,
 
   /**
    * The export bucket CSV file escape symbol.
@@ -116,17 +138,7 @@ interface SnowflakeDriverOptions {
 
 type SessionParameterValue = string | number | boolean | undefined;
 
-/**
- * Snowflake driver class.
- *
- * Attention:
- * Snowflake is using UPPER_CASE for table, schema and column names
- * Similar to data in response, column_name will be COLUMN_NAME
- */
 export class SnowflakeDriver extends BaseDriver implements DriverInterface {
-  /**
-   * Returns default concurrency value.
-   */
   public static getDefaultConcurrency(): number {
     return 8;
   }
@@ -161,9 +173,6 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
 
   protected readonly config: SnowflakeDriverOptions;
 
-  /**
-   * Class constructor.
-   */
   public constructor(
     config: Partial<SnowflakeDriverOptions> & {
       /**
@@ -251,6 +260,18 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
       application: 'CubeDev_Cube',
       ...config
     };
+
+    if (this.config.queryTag && typeof this.config.queryTag !== 'string') {
+      const longest = JSON.stringify({
+        requestId: 'x'.repeat(REQUEST_ID_MAX_LENGTH),
+        ...this.config.queryTag,
+      });
+      if (longest.length > QUERY_TAG_MAX_LENGTH) {
+        throw new Error(
+          `Snowflake queryTag is too long: with the request id it must fit into ${QUERY_TAG_MAX_LENGTH} characters as JSON.`
+        );
+      }
+    }
   }
 
   /**
@@ -399,7 +420,7 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
     return token.trim();
   }
 
-  private async prepareConnectOptions(): Promise<snowflake.ConnectionOptions> {
+  protected async prepareConnectOptions(): Promise<snowflake.ConnectionOptions> {
     const config: Record<string, any> = {
       account: this.config.account,
       region: this.config.region,
@@ -413,7 +434,8 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
       resultPrefetch: this.config.resultPrefetch,
     };
 
-    if (this.config.queryTag) {
+    // An object tag is sent per statement: a connection level tag would overwrite it in the SDK.
+    if (typeof this.config.queryTag === 'string' && this.config.queryTag) {
       config.queryTag = this.config.queryTag;
     }
 
@@ -432,7 +454,7 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
     return config as snowflake.ConnectionOptions;
   }
 
-  private async createConnection() {
+  protected async createConnection() {
     const config = await this.prepareConnectOptions();
 
     return snowflake.createConnection(config);
@@ -442,19 +464,40 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
    * Test driver's connection.
    */
   public async testConnection() {
-    const connection = await this.createConnection();
+    let connection: Connection;
 
-    await new Promise(
-      (resolve, reject) => connection.connect((err, conn) => (err ? reject(err) : resolve(conn)))
-    );
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { password, ...rest } = this.config;
-    if (!connection.isUp()) {
-      throw new Error(`Can't connect to the Snowflake instance: ${JSON.stringify(rest)}`);
+    try {
+      connection = await this.createConnection();
+    } catch (e) {
+      throw new ConnectionError(e as Error);
     }
-    await new Promise(
-      (resolve, reject) => connection.destroy((err, conn) => (err ? reject(err) : resolve(conn)))
+
+    const destroy = () => new Promise<void>(
+      (resolve, reject) => connection.destroy((err) => (err ? reject(err) : resolve()))
     );
+
+    let failure: ConnectionError | undefined;
+
+    try {
+      await new Promise(
+        (resolve, reject) => connection.connect((err, conn) => (err ? reject(err) : resolve(conn)))
+      );
+
+      if (!connection.isUp()) {
+        failure = new ConnectionError(new Error('connection is not up after connect'));
+      }
+    } catch (e) {
+      failure = new ConnectionError(e as Error);
+    }
+
+    if (failure) {
+      // A failed connection still holds HTTP agents with keep-alive sockets that only
+      // destroy() releases; its own error (not connected) must not hide the failure.
+      await destroy().catch(() => undefined);
+      throw failure;
+    }
+
+    await destroy();
   }
 
   /**
@@ -519,9 +562,10 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
 
   /**
    * Executes query and returns queried rows.
+   * Returns a cancelable promise that will abort the Snowflake statement on cancel.
    */
-  public async query<R = unknown>(query: string, values?: unknown[]): Promise<R> {
-    return this.getConnection().then((connection) => this.execute<R>(connection, query, values));
+  public query<R = unknown>(query: string, values?: unknown[], options?: QueryOptions): CancelablePromise<R> {
+    return this.execute<R>(this.getConnection(), query, values, true, options?.requestId);
   }
 
   /**
@@ -594,7 +638,7 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
     if (!options.query) {
       throw new Error('Unload query is missed.');
     } else {
-      const types = await this.queryColumnTypes(options.query.sql, options.query.params);
+      const types = await this.queryColumnTypes(options.query.sql, options.query.params, { requestId: options.requestId });
       const connection = await this.getConnection();
       const bucketUrl = this.buildBucketUrl(tableName);
 
@@ -607,6 +651,7 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
         unloadSql,
         options.query.params,
         false,
+        options.requestId,
       );
       if (!result) {
         throw new Error('Missing `COPY INTO` query result.');
@@ -618,27 +663,17 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
   /**
    * Returns an array of queried fields meta info.
    */
-  public async queryColumnTypes(sql: string, params: unknown[]): Promise<TableStructure> {
-    const connection = await this.getConnection();
-    return new Promise((resolve, reject) => connection.execute({
-      sqlText: `${sql} LIMIT 0`,
-      binds: <string[] | undefined>params,
-      fetchAsString: [
-        // It's not possible to store big numbers in Number, It's a common way how to handle it in Cube
-        'Number',
-        // VARIANT, OBJECT, ARRAY are mapped to JSON type in Snowflake SDK
-        'JSON'
-      ],
-      complete: (err, stmt) => {
-        if (err) {
-          reject(err);
-          return;
-        }
-        const types: {name: string, type: string}[] =
-          this.getTypes(stmt);
-        resolve(types);
+  public queryColumnTypes(sql: string, params: unknown[], options?: QueryOptions): CancelablePromise<TableStructure> {
+    return this.executeCancelable<TableStructure>(
+      this.getConnection(),
+      {
+        sqlText: `${sql} LIMIT 0`,
+        binds: <string[] | undefined>params,
+        fetchAsString: FETCH_AS_STRING,
+        parameters: this.statementParameters(options?.requestId),
       },
-    }));
+      (stmt) => this.getTypes(stmt),
+    );
   }
 
   /**
@@ -648,7 +683,7 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
     tableName: string,
     options: UnloadOptions,
   ): Promise<{ types: TableStructure, exportedCount: number }> {
-    const types = await this.tableColumnTypes(tableName);
+    const types = await this.tableColumnTypes(tableName, { requestId: options.requestId });
     const connection = await this.getConnection();
     const bucketUrl = this.buildBucketUrl(tableName);
 
@@ -661,6 +696,7 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
       unloadSql,
       [],
       false,
+      options.requestId,
     );
 
     if (!result) {
@@ -673,7 +709,7 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
   /**
    * Returns an array of table fields meta info.
    */
-  public override async tableColumnTypes(table: string) {
+  public override async tableColumnTypes(table: string, options?: QueryOptions) {
     const [schema, name] = table.split('.');
     const columns = await this.query<{
       COLUMN_NAME: string,
@@ -696,7 +732,8 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
         TABLE_NAME = ${this.param(0)} AND
         TABLE_SCHEMA = ${this.param(1)}
       ORDER BY ORDINAL_POSITION`,
-      [name.toUpperCase(), schema.toUpperCase()]
+      [name.toUpperCase(), schema.toUpperCase()],
+      options,
     );
     return columns.map(c => ({
       name: c.COLUMN_NAME,
@@ -817,13 +854,13 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
    * Executes a query and returns either query result memory data or
    * query result stream, depending on options.
    */
-  public async downloadQueryResults(
+  public downloadQueryResults(
     query: string,
     values: unknown[],
     options: DownloadQueryResultsOptions,
-  ): Promise<DownloadQueryResultsResult> {
+  ): CancelablePromise<DownloadQueryResultsResult> {
     if (!options.streamImport) {
-      return this.memory(query, values);
+      return this.memory(query, values, options.requestId);
     } else {
       return this.stream(query, values, options);
     }
@@ -833,28 +870,22 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
    * Executes query and returns table memory data that includes rows
    * and queried fields types.
    */
-  public async memory(
+  public memory(
     query: string,
     values: unknown[],
-  ): Promise<DownloadTableMemoryData & { types: TableStructure }> {
-    const connection = await this.getConnection();
-    return new Promise((resolve, reject) => connection.execute({
-      sqlText: query,
-      binds: <string[] | undefined>values,
-      fetchAsString: [
-        // It's not possible to store big numbers in Number, It's a common way how to handle it in Cube
-        'Number',
-        // VARIANT, OBJECT, ARRAY are mapped to JSON type in Snowflake SDK
-        'JSON'
-      ],
-      complete: (err, stmt, rows) => {
-        if (err) {
-          reject(err);
-          return;
-        }
-
+    requestId?: string,
+  ): CancelablePromise<DownloadTableMemoryData & { types: TableStructure }> {
+    return this.executeCancelable<DownloadTableMemoryData & { types: TableStructure }>(
+      this.getConnection(),
+      {
+        sqlText: query,
+        binds: <string[] | undefined>values,
+        fetchAsString: FETCH_AS_STRING,
+        parameters: this.statementParameters(requestId),
+      },
+      (stmt, rows) => {
         const hydrationMap = this.generateHydrationMap(stmt.getColumns() ?? []);
-        const types: {name: string, type: string}[] =
+        const types: { name: string, type: string }[] =
           this.getTypes(stmt);
         if (rows?.length && Object.keys(hydrationMap).length) {
           for (const row of rows) {
@@ -865,61 +896,86 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
             }
           }
         }
-        resolve({ types, rows: rows || [] });
-      }
-    }));
+        return { types, rows: rows || [] };
+      },
+    );
   }
 
   /**
    * Returns stream table object that includes query result stream and
    * queried fields types.
    */
-  public async stream(
+  public stream(
     query: string,
     values: unknown[],
-    _options: StreamOptions,
-  ): Promise<StreamTableDataWithTypes> {
-    const connection = await this.getConnection();
-    const stmt = await new Promise<RowStatement>((resolve, reject) => connection.execute({
-      sqlText: query,
-      binds: <string[] | undefined>values,
-      fetchAsString: [
-        // It's not possible to store big numbers in Number, It's a common way how to handle it in Cube
-        'Number',
-        // VARIANT, OBJECT, ARRAY are mapped to JSON type in Snowflake SDK
-        'JSON'
-      ],
-      streamResult: true,
-      complete: (err, statement) => {
-        if (err) {
-          reject(err);
-          return;
-        }
+    options: StreamOptions,
+  ): CancelablePromise<StreamTableDataWithTypes> {
+    const stmtPromise = this.executeCancelable<RowStatement>(
+      this.getConnection(),
+      {
+        sqlText: query,
+        binds: <string[] | undefined>values,
+        fetchAsString: FETCH_AS_STRING,
+        streamResult: true,
+        parameters: this.statementParameters(options?.requestId),
+      },
+      (stmt) => stmt,
+    );
 
-        resolve(statement);
-      }
-    }));
-    const types: {name: string, type: string}[] =
-      this.getTypes(stmt);
-    const hydrationMap = this.generateHydrationMap(stmt.getColumns() ?? []);
-    if (Object.keys(hydrationMap).length) {
-      const rowStream = new HydrationStream(hydrationMap);
-      stmt.streamRows().pipe(rowStream);
+    // Reused by release() below. It is idempotent and a no-op once the
+    // statement settled, so a stream that finished normally is never
+    // needlessly aborted, and release() + cancel() cannot double-abort.
+    const abort = stmtPromise.cancel;
+
+    const promise = <CancelablePromise<StreamTableDataWithTypes>>stmtPromise.then((stmt) => {
+      const types: { name: string, type: string }[] =
+        this.getTypes(stmt);
+      const hydrationMap = this.generateHydrationMap(stmt.getColumns() ?? []);
+
+      const sourceStream = stmt.streamRows();
+      const rowStream = this.buildRowStream(sourceStream, hydrationMap);
+
       return {
         rowStream,
         types,
         release: async () => {
-          //
-        }
+          // No-op when the statement already completed, which is the normal
+          // path: QueryCache's streamHandler calls release() from
+          // rowStream.once('end'). Only reaches Snowflake when the consumer
+          // bailed out before the statement finished.
+          await abort();
+
+          // .pipe() does not propagate destroy() upstream, so stop the SDK's
+          // pull-based chunk downloader explicitly.
+          if (!sourceStream.readableEnded) {
+            sourceStream.destroy();
+          }
+
+          if (rowStream !== sourceStream && !rowStream.readableEnded) {
+            rowStream.destroy();
+          }
+        },
       };
+    });
+    promise.cancel = abort;
+
+    return promise;
+  }
+
+  protected buildRowStream(source: Readable, hydrationMap: HydrationMap): Readable {
+    if (!Object.keys(hydrationMap).length) {
+      return source;
     }
-    return {
-      rowStream: stmt.streamRows(),
-      types,
-      release: async () => {
-        //
-      }
-    };
+
+    const rowStream = new HydrationStream(hydrationMap);
+
+    // Attached before pipe() resumes the source, so no failure can land before
+    // anyone is listening. destroy() on an already destroyed stream is a no-op,
+    // which is what keeps a failure arriving after release() silent instead of
+    // surfacing on a stream the consumer has already finished with.
+    source.on('error', (err) => rowStream.destroy(err));
+
+    return source.pipe(rowStream);
   }
 
   private getTypes(stmt: RowStatement) {
@@ -963,27 +1019,145 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
     return hydrationMap;
   }
 
-  protected async execute<R = unknown>(
-    connection: Connection,
-    query: string,
-    values?: unknown[],
-    rehydrate: boolean = true
-  ): Promise<R> {
-    return new Promise((resolve, reject) => connection.execute({
-      sqlText: query,
-      binds: <string[] | undefined>values,
-      fetchAsString: [
-        // It's not possible to store big numbers in Number, It's a common way how to handle it in Cube
-        'Number',
-        // VARIANT, OBJECT, ARRAY are mapped to JSON type in Snowflake SDK
-        'JSON'
-      ],
-      complete: (err, stmt, rows) => {
-        if (err) {
-          reject(err);
+  protected cancelStatement(stmt: RowStatement): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+
+      const finish = (warning?: string, error?: any) => {
+        // The SDK is free to call back after the timeout has already given up,
+        // and a synchronous throw can land after the callback fired.
+        if (settled) {
           return;
         }
 
+        settled = true;
+
+        if (timer) {
+          clearTimeout(timer);
+        }
+
+        if (warning && this.logger) {
+          this.logger(warning, {
+            queryId: stmt.getQueryId(),
+            ...(error !== undefined && {
+              error: (error?.stack || error?.message || error)?.toString(),
+            }),
+          });
+        }
+
+        resolve();
+      };
+
+      timer = setTimeout(
+        () => finish('Snowflake statement cancel timeout'),
+        CANCEL_ACK_TIMEOUT,
+      );
+
+      try {
+        stmt.cancel((err) => finish(err ? 'Snowflake statement cancel error' : undefined, err));
+      } catch (e) {
+        finish('Snowflake statement cancel error', e);
+      }
+    });
+  }
+
+  /**
+   * Tags the statement with the Cube request id, so it can be traced in Snowflake `QUERY_HISTORY`.
+   * A string `queryTag` wins: the SDK overwrites the statement `QUERY_TAG` with it anyway.
+   */
+  protected statementParameters(requestId?: string): StatementOption['parameters'] {
+    if (this.config.queryTag && typeof this.config.queryTag !== 'string') {
+      return {
+        QUERY_TAG: JSON.stringify(
+          requestId
+            ? { requestId: extractRequestUUID(requestId), ...this.config.queryTag }
+            : this.config.queryTag
+        ),
+      };
+    }
+
+    if (!requestId || this.config.queryTag) {
+      return undefined;
+    }
+
+    return { QUERY_TAG: extractRequestUUID(requestId) };
+  }
+
+  protected executeCancelable<R>(
+    connectionPromise: Promise<Connection>,
+    options: Omit<StatementOption, 'complete'>,
+    onComplete: (stmt: RowStatement, rows: any[] | undefined) => R | PromiseLike<R>,
+  ): CancelablePromise<R> {
+    let stmt: RowStatement | undefined;
+    let cancelled = false;
+    let settled = false;
+
+    const promise = <CancelablePromise<R>>(async () => {
+      const connection = await connectionPromise;
+
+      if (cancelled) {
+        // Cancelled while we were still connecting - never issue the statement.
+        throw new Error('Query was cancelled');
+      }
+
+      return new Promise<R>((resolve, reject) => {
+        stmt = connection.execute({
+          ...options,
+          complete: (err, statement, rows) => {
+            settled = true;
+
+            if (cancelled) {
+              // Snowflake reports its own `SQL execution canceled.` here.
+              // Normalize it so callers see one consistent message, and so a
+              // query that happened to succeed microseconds before the abort
+              // landed does not return a result nobody is waiting for anymore.
+              reject(new Error('Query was cancelled'));
+              return;
+            }
+
+            if (err) {
+              reject(err);
+              return;
+            }
+
+            resolve(onComplete(<RowStatement>statement, rows));
+          },
+        });
+      });
+    })();
+
+    promise.cancel = async () => {
+      if (cancelled || settled) {
+        return;
+      }
+
+      cancelled = true;
+
+      if (stmt) {
+        await this.cancelStatement(stmt);
+      }
+    };
+
+    return promise;
+  }
+
+  protected execute<R = unknown>(
+    connection: Connection | Promise<Connection>,
+    query: string,
+    values?: unknown[],
+    rehydrate: boolean = true,
+    requestId?: string,
+  ): CancelablePromise<R> {
+    return this.executeCancelable<R>(
+      Promise.resolve(connection),
+      {
+        sqlText: query,
+        binds: <string[] | undefined>values,
+        fetchAsString: FETCH_AS_STRING,
+        parameters: this.statementParameters(requestId),
+      },
+      (stmt, rows) => {
         if (rehydrate && rows?.length) {
           const hydrationMap = this.generateHydrationMap(stmt.getColumns() ?? []);
           if (Object.keys(hydrationMap).length) {
@@ -997,9 +1171,9 @@ export class SnowflakeDriver extends BaseDriver implements DriverInterface {
           }
         }
 
-        resolve(<any>rows);
-      }
-    }));
+        return <any>rows;
+      },
+    );
   }
 
   public informationSchemaQuery() {

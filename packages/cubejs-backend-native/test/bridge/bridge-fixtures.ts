@@ -67,6 +67,17 @@ export const caseSwitchDefinitionFixture = (): unknown => ({
   else: caseSwitchElseItemFixture(),
 });
 
+export const caseContextItemFixture = (): unknown => ({
+  context: memberSqlFn(),
+  sql: memberSqlFn(),
+});
+
+export const caseContextDefinitionFixture = (): unknown => ({
+  when: [caseContextItemFixture()],
+  // CaseContextDefinition.else_sql is renamed to "else" via #[nbridge(rename = "else")].
+  else: caseSwitchElseItemFixture(),
+});
+
 export const memberOrderByFixture = (): unknown => ({
   sql: memberSqlFn(),
   dir: 'asc',
@@ -105,6 +116,8 @@ export const segmentDefinitionFixture = (): unknown => ({
 });
 
 export const joinItemDefinitionFixture = (): unknown => ({
+  name: 'users',
+  alias: 'customer',
   relationship: 'many_to_one',
   sql: memberSqlFn(),
 });
@@ -167,6 +180,7 @@ export const cubeDefinitionFixture = (): unknown => ({
   // sqlAlias, isView, isCalendar, joinMap optional
   // sql_table, sql optional getters
   defaultFilters: [viewFilterDefinitionFixture()],
+  joins: [joinItemDefinitionFixture()],
 });
 
 export const dimensionDefinitionFixture = (): unknown => ({
@@ -225,13 +239,14 @@ export const driverToolsFixture = (): unknown => ({
   dateTimeCast: () => 'dt',
   inDbTimeZone: () => 'tz',
   getAllocatedParams: () => [],
+  shouldReuseParams: false,
   subtractInterval: () => 'd',
   addInterval: () => 'd',
   intervalString: () => 's',
   addTimestampInterval: () => 'd',
   intervalAndMinimalTimeUnit: () => ['1', 'day'],
   hllInit: () => 'h',
-  hllMerge: () => 'h',
+  hllMergeOnly: () => 'h',
   hllCardinalityMerge: () => 'h',
   countDistinctApprox: () => 'c',
   supportGeneratedSeriesForCustomTd: () => false,
@@ -248,6 +263,7 @@ export const baseToolsFixture = (): unknown => ({
   getPreAggregationByName: () => preAggregationObjFixture(),
   preAggregationTableName: () => 'pre_aggr_table',
   joinTreeForHints: () => joinDefinitionFixture(),
+  tryJoinTreeForHints: () => [joinDefinitionFixture()],
   compileMemberSql: () => ({
     template: '',
     symbolPaths: [],
@@ -255,6 +271,7 @@ export const baseToolsFixture = (): unknown => ({
     filterGroups: [],
     securityContextValues: [],
   }),
+  evaluateQueryContextCondition: () => false,
 });
 
 export const baseQueryOptionsFixture = (): unknown => ({
@@ -279,6 +296,8 @@ export const FIXTURES: Record<string, BridgeFixtureFactory> = {
   caseDefinition: caseDefinitionFixture,
   caseElseItem: caseElseItemFixture,
   caseItem: caseItemFixture,
+  caseContextDefinition: caseContextDefinitionFixture,
+  caseContextItem: caseContextItemFixture,
   caseSwitchDefinition: caseSwitchDefinitionFixture,
   caseSwitchElseItem: caseSwitchElseItemFixture,
   caseSwitchItem: caseSwitchItemFixture,

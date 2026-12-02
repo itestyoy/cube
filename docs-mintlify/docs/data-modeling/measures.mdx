@@ -361,13 +361,6 @@ measures:
     format: percent
 ```
 
-<Note>
-
-The `filter` parameter requires the [Tesseract SQL planner][ref-tesseract-env]
-(`CUBEJS_TESSERACT_SQL_PLANNER=true`).
-
-</Note>
-
 ### Nested aggregates
 
 Use the [`grain`][ref-grain] parameter with `include` to compute an aggregate
@@ -387,6 +380,85 @@ measures:
       include:
         - customer_id
 ```
+
+If no built-in type covers the outer aggregate, use the `number_agg` type,
+e.g., for the coefficient of variation of per-customer averages:
+
+```yaml
+measures:
+  - name: cv_customer_order_value
+    multi_stage: true
+    sql: "STDDEV({avg_order_value}) / NULLIF(AVG({avg_order_value}), 0)"
+    type: number_agg
+    grain:
+      include:
+        - customer_id
+```
+
+The `number` type doesn't fit here: it doesn't group the per-customer rows
+back to the dimensions of the query.
+
+When a nested aggregate combines two or more other multi-stage measures that
+share the same grain, set [`grain`][ref-grain] on the **combining** measure —
+not on each of its inputs. For example, to average a per-day ratio, group the
+per-day components by day through the combining measure:
+
+```yaml
+measures:
+  - name: total_amount
+    sql: amount
+    type: sum
+
+  - name: total_count
+    sql: id
+    type: count
+
+  # Intermediate multi-stage measures — the grain is set on the combining
+  # measure below, so these inherit it and are joined on the shared grain.
+  - name: daily_amount
+    multi_stage: true
+    sql: "{total_amount}"
+    type: number
+
+  - name: daily_count
+    multi_stage: true
+    sql: "{total_count}"
+    type: number
+
+  - name: avg_daily_order_value
+    multi_stage: true
+    sql: "1.0 * {daily_amount} / NULLIF({daily_count}, 0)"
+    type: avg
+    grain:
+      include:
+        - created_at
+```
+
+<Warning>
+
+`grain` fixes the inner grain of the measure it's declared on and does not
+expose the added dimension to a measure built on top of it. If two or more
+inputs of a combining measure declare the same `grain.include` and the
+combining measure doesn't, the inputs no longer carry a shared grouping key, so
+they are combined with a cross join instead of being joined on that key —
+producing incorrect results without an error. Declare `grain` on the combining
+measure so its inputs are joined on the shared grain.
+
+Declaring `grain` on an input is still right when:
+
+- **The inputs are meant to differ in grain**, e.g., a percent of total, where
+  the denominator keeps only a coarser dimension (see
+  [Percent of total](#percent-of-total-fixed-dimension)).
+- **The combining measure has a single input**: `grain` on that one input can't
+  cause a cross join.
+- **Each nesting level adds its own grain**, e.g., an average per month of a
+  per-day aggregate: the inner measure declares the finer grain (day) and the
+  outer one the coarser grain (month).
+- **The input is also queried on its own** and needs its grain there. If it's
+  also combined with another input of the same grain, declare that grain on the
+  combining measure too.
+
+</Warning>
 
 ### Ranking
 
@@ -477,7 +549,6 @@ measures:
 [ref-filter]: /reference/data-modeling/measures#filter
 [ref-case]: /reference/data-modeling/measures#case
 [ref-switch-dim]: /reference/data-modeling/dimensions#type
-[ref-tesseract-env]: /reference/configuration/environment-variables#cubejs_tesseract_sql_planner
 [ref-calendar-cubes]: /docs/data-modeling/concepts/calendar-cubes
 [ref-pop-recipe]: /recipes/data-modeling/period-over-period
 [link-tesseract]: https://cube.dev/blog/introducing-next-generation-data-modeling-engine

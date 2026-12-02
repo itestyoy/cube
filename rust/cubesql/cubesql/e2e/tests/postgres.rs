@@ -40,6 +40,20 @@ fn get_env_var(env_name: &'static str) -> Option<String> {
     }
 }
 
+fn pg_tokio_error_to_string(err: &tokio_postgres::Error) -> String {
+    match std::error::Error::source(err) {
+        Some(cause) => format!("{}: {}", err, cause),
+        None => err.to_string(),
+    }
+}
+
+fn drop_row_descriptions(messages: Vec<SimpleQueryMessage>) -> Vec<SimpleQueryMessage> {
+    messages
+        .into_iter()
+        .filter(|message| !matches!(message, SimpleQueryMessage::RowDescription(_)))
+        .collect()
+}
+
 impl PostgresIntegrationTestSuite {
     pub(crate) async fn before_all() -> AsyncTestConstructorResult {
         let mut env_defined = false;
@@ -399,7 +413,7 @@ impl PostgresIntegrationTestSuite {
     {
         print!("test {} .. ", query);
 
-        let res = self.client.simple_query(&query).await?;
+        let res = drop_row_descriptions(self.client.simple_query(&query).await?);
         f(res);
 
         println!("ok");
@@ -434,7 +448,7 @@ impl PostgresIntegrationTestSuite {
         };
 
         assert_contains!(
-            actual_err.to_string(),
+            pg_tokio_error_to_string(&actual_err),
             "Error during planning: Table or CTE with name 'unknown_cube_will_lead_to_an_error'"
         );
 
@@ -791,7 +805,7 @@ impl PostgresIntegrationTestSuite {
             .await
             .unwrap_err();
         assert_eq!(
-            err.to_string(),
+            pg_tokio_error_to_string(&err),
             "db error: ERROR: cursor \"test_without_hold\" does not exist"
         );
 
@@ -820,7 +834,7 @@ impl PostgresIntegrationTestSuite {
             .await
             .unwrap_err();
         assert_eq!(
-            err.to_string(),
+            pg_tokio_error_to_string(&err),
             "db error: ERROR: cursor \"test_with_hold\" does not exist"
         );
 
@@ -852,7 +866,7 @@ impl PostgresIntegrationTestSuite {
             .await
             .unwrap_err();
         assert_eq!(
-            err.to_string(),
+            pg_tokio_error_to_string(&err),
             "db error: ERROR: cursor \"cursor_1\" does not exist"
         );
 
@@ -862,7 +876,7 @@ impl PostgresIntegrationTestSuite {
             .await
             .unwrap_err();
         assert_eq!(
-            err.to_string(),
+            pg_tokio_error_to_string(&err),
             "db error: ERROR: cursor \"cursor_2\" does not exist"
         );
 
@@ -999,9 +1013,11 @@ impl PostgresIntegrationTestSuite {
         )
         .await;
 
-        let messages = new_client
-            .simple_query(&"SELECT current_database()")
-            .await?;
+        let messages = drop_row_descriptions(
+            new_client
+                .simple_query(&"SELECT current_database()")
+                .await?,
+        );
         if let SimpleQueryMessage::Row(row) = &messages[0] {
             // default one
             assert_eq!(row.get(0), Some("meow"));
@@ -1009,9 +1025,11 @@ impl PostgresIntegrationTestSuite {
             panic!("Must be Row command, 0")
         }
 
-        let messages = new_client
-            .simple_query(&"SELECT table_catalog FROM information_schema.tables LIMIT 1")
-            .await?;
+        let messages = drop_row_descriptions(
+            new_client
+                .simple_query(&"SELECT table_catalog FROM information_schema.tables LIMIT 1")
+                .await?,
+        );
         if let SimpleQueryMessage::Row(row) = &messages[0] {
             // default one
             assert_eq!(row.get(0), Some("meow"));
@@ -1023,18 +1041,19 @@ impl PostgresIntegrationTestSuite {
     }
 
     async fn test_df_panic_handle(&self) -> RunResult<()> {
-        // This test only stream call with panic on the Portal
+        // This test only stream call with panic on the Portal. `testing_panic` exists in debug
+        // builds only and panics when its scan is planned inside the Portal's stream.
         let err = self
             .test_simple_query(
-                "SELECT TIMESTAMP '9999-12-31 00:00:00';".to_string(),
+                "SELECT * FROM information_schema.testing_panic;".to_string(),
                 |_| {},
             )
             .await
             .unwrap_err();
 
         assert_eq!(
-            err.to_string(),
-            "db error: ERROR: Internal Error: Unexpected panic. Reason: value can not be represented in a timestamp with nanosecond precision."
+            pg_tokio_error_to_string(&err),
+            "db error: ERROR: Internal Error: Unexpected panic. Reason: testing_panic"
         );
 
         Ok(())
@@ -1151,9 +1170,9 @@ impl PostgresIntegrationTestSuite {
             .await;
         assert!(result.is_err());
 
-        // Set memory limits for testing: 5 MiB for session, 7 MiB total
-        env::set_var("CUBESQL_TEMP_TABLE_SESSION_MEM", "5");
-        env::set_var("CUBESQL_TEMP_TABLE_TOTAL_MEM", "7");
+        // Set memory limits for testing: 4 MiB for session, 5 MiB total
+        env::set_var("CUBESQL_TEMP_TABLE_SESSION_MEM", "4");
+        env::set_var("CUBESQL_TEMP_TABLE_TOTAL_MEM", "5");
 
         // Test that we can hit the session memory limit
         let large_table_query = "
@@ -1173,9 +1192,9 @@ impl PostgresIntegrationTestSuite {
             CROSS JOIN (SELECT c1 AS c3 FROM t1) AS t3
             CROSS JOIN (SELECT c1 AS c4 FROM t1) AS t4
             CROSS JOIN (SELECT c1 AS c5 FROM t1) AS t5
-        "; // Estimation might change with arrow upgrades; currently almost 1.5 MiB
+        "; // Estimation might change with arrow upgrades; currently ~1.21 MiB (1269760 bytes)
 
-        // We can create 3 tables estimating ~4.5 MiB
+        // We can create 3 tables estimating ~3.6 MiB
         let result = self
             .test_simple_query(large_table_query.to_string(), |_| {})
             .await;
@@ -1202,12 +1221,10 @@ impl PostgresIntegrationTestSuite {
                 |_| {},
             )
             .await;
-        assert!(result
-            .unwrap_err()
-            .to_string()
+        assert!(pg_tokio_error_to_string(&result.unwrap_err())
             .contains("temporary table memory limit reached"));
 
-        // We are currently at 4.5 MiB total limit, hence we should be allowed
+        // We are currently at ~3.6 MiB of the 5 MiB total limit, hence we should be allowed
         // to allocate one more similar table in a separate session
         let result = new_client.simple_query(large_table_query).await;
         assert!(result.is_ok());
@@ -1236,9 +1253,7 @@ impl PostgresIntegrationTestSuite {
                 |_| {},
             )
             .await;
-        assert!(result
-            .unwrap_err()
-            .to_string()
+        assert!(pg_tokio_error_to_string(&result.unwrap_err())
             .contains("temporary table memory limit reached"));
 
         Ok(())

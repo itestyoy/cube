@@ -19,27 +19,46 @@ RUN mkdir -p cubestore/src/bin && \
     echo "fn main() {print!(\"Dummy main\");} // dummy file" > cubestore/src/bin/cubestored.rs
 
 ARG WITH_AVX2=1
+ARG TARGETARCH
+# jemalloc bakes the page size in at build time. The arm64 builders use 4 KiB
+# pages, but arm64 hosts can use up to 64 KiB (Raspberry Pi, Ubuntu
+# arm64-largemem, Asahi), so build for the largest one there.
+# TODO: drop once we are on jemalloc 5.3.1+, where this is the default.
 RUN [ "$WITH_AVX2" -eq "1" ] && export RUSTFLAGS="-C target-feature=+avx2"; \
+    [ "$TARGETARCH" = "arm64" ] && export JEMALLOC_SYS_WITH_LG_PAGE="16"; \
     cargo build --release -p cubestore
 
 # Cube Store get version from his own package
 COPY cubestore/package.json package.json
 COPY cubestore/cubestore cubestore
+# TODO: drop the JEMALLOC_SYS_WITH_LG_PAGE export once we are on jemalloc
+# 5.3.1+, where this is the default.
 RUN [ "$WITH_AVX2" -eq "1" ] && export RUSTFLAGS="-C target-feature=+avx2"; \
+    [ "$TARGETARCH" = "arm64" ] && export JEMALLOC_SYS_WITH_LG_PAGE="16"; \
     cargo build --release -p cubestore
 
 FROM debian:trixie-slim
 
-WORKDIR /cube
-
+# /cube is group 0 writable for platforms that run the image under an arbitrary
+# UID with GID 0, such as OpenShift.
 RUN set -ex; \
     apt-get update; \
-    apt-get install -y libssl3t64 ca-certificates
+    apt-get install -y libssl3t64 ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --gid 10001 cubestore; \
+    useradd --uid 10001 --gid cubestore --no-create-home --shell /usr/sbin/nologin cubestore; \
+    mkdir -p /cube/.cubestore/data /cube/data; \
+    chown -R cubestore:0 /cube; \
+    chmod -R g=u /cube
+
+WORKDIR /cube
 
 COPY --from=builder /build/cubestore/target/release/cubestored .
+COPY cubestore/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 3306
 
 ENV RUST_BACKTRACE=true
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["./cubestored"]

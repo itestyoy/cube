@@ -1,12 +1,14 @@
 use super::super::context::PushDownBuilderContext;
 use super::super::{LogicalNodeProcessor, ProcessableNode};
+use crate::logical_plan::transforms;
 use crate::logical_plan::{MultiStageRollingWindow, MultiStageRollingWindowType};
-use crate::physical_plan::ReferencesBuilder;
 use crate::physical_plan::{
-    Expr, From, JoinBuilder, JoinCondition, MemberExpression, QualifiedColumnName, QueryPlan,
+    column_reference, measure_over_column, Expr, From, JoinBuilder, JoinCondition,
+    MemberExpression, QualifiedColumnName, QueryPlan, ReferenceSubstitutions, ReferencesBuilder,
     SelectBuilder,
 };
 use crate::physical_plan_builder::PhysicalPlanBuilder;
+use crate::planner::MeasureRenderModifier;
 use cubenativeutils::CubeError;
 use std::rc::Rc;
 
@@ -32,9 +34,9 @@ impl<'a> LogicalNodeProcessor<'a, MultiStageRollingWindow>
         let time_series_ref = rolling_window.time_series_input.name().clone();
         let measure_input_ref = rolling_window.measure_input.name().clone();
 
-        let time_series_schema = context.get_multi_stage_schema(&time_series_ref)?;
+        let time_series_schema = context.get_cte_schema(&rolling_window.time_series_input)?;
 
-        let measure_input_schema = context.get_multi_stage_schema(&measure_input_ref)?;
+        let measure_input_schema = context.get_cte_schema(&rolling_window.measure_input)?;
 
         let base_time_dimension_alias = measure_input_schema
             .resolve_member_alias(&rolling_window.time_dimension_in_measure_input);
@@ -81,74 +83,98 @@ impl<'a> LogicalNodeProcessor<'a, MultiStageRollingWindow>
             on,
         );
 
-        let mut context_factory = context.make_sql_nodes_factory()?;
-        context_factory.set_rolling_window(true);
+        let context_factory = context.make_sql_nodes_factory()?;
         let from = From::new_from_join(join_builder.build());
         let references_builder = ReferencesBuilder::new(from.clone());
-        let mut select_builder = SelectBuilder::new(from.clone());
 
-        //We insert render reference for main time dimension (with some granularity as in time series to avoid unnecessary date_tranc)
-        context_factory.add_render_reference(
-            time_dimension.full_name(),
-            QualifiedColumnName::new(Some(root_alias.clone()), format!("date_from")),
+        let mut substitutions = ReferenceSubstitutions::new();
+        let date_from = || QualifiedColumnName::new(Some(root_alias.clone()), format!("date_from"));
+        // The series is built at this granularity, so no date_trunc is needed.
+        substitutions.insert(
+            time_dimension.id().clone(),
+            column_reference(&time_dimension, date_from()),
+        );
+        // Time dimensions at other granularities truncate the axis column.
+        let base_time_dimension = time_dimension.as_time_dimension()?.base_symbol().clone();
+        substitutions.insert(
+            base_time_dimension.id().clone(),
+            column_reference(&base_time_dimension, date_from()),
         );
 
-        //We also insert render reference for the base dimension of the time dimension (i.e. without `_granularity` prefix to let other time dimensions make date_tranc)
-        context_factory.add_render_reference(
-            time_dimension
-                .as_time_dimension()?
-                .base_symbol()
-                .full_name(),
-            QualifiedColumnName::new(Some(root_alias.clone()), format!("date_from")),
-        );
+        // Time dimensions are read from the rolling source input, where they
+        // are already timezone-converted and truncated, so they must render
+        // without the conversion.
+        let schema = transforms::mark_tz_converted_at_source_in_schema(&rolling_window.schema)?;
+        // An ungrouped rolling select emits row-level values: count-like
+        // measures render a not-null indicator over the input column;
+        // otherwise the select merges the window's partial values.
+        let schema = if rolling_window.is_ungrouped {
+            transforms::measures_render_modifier_in_schema(
+                &schema,
+                &MeasureRenderModifier::UngroupedFinal,
+            )?
+        } else {
+            transforms::measures_render_modifier_in_schema(
+                &schema,
+                &MeasureRenderModifier::RollingMerge,
+            )?
+        };
 
-        for dim in rolling_window.schema.time_dimensions.iter() {
-            context_factory.add_dimensions_with_ignored_timezone(dim.full_name());
-            let alias = references_builder
-                .resolve_alias_for_member(&dim, &Some(measure_input_alias.clone()));
-            select_builder.add_projection_member(dim, alias);
-        }
-
-        for dim in rolling_window.schema.dimensions.iter() {
+        for dim in schema.dimensions.iter() {
             if dim.clone().resolve_reference_chain()
                 != time_dimension.clone().resolve_reference_chain()
             {
-                references_builder.resolve_references_for_member(
+                references_builder.collect_substitutions_for_member(
                     dim.clone(),
                     &Some(measure_input_alias.clone()),
-                    context_factory.render_references_mut(),
+                    &mut substitutions,
                 )?;
             }
+        }
+
+        for measure in schema.measures.iter() {
+            let column = QualifiedColumnName::new(
+                Some(measure_input_alias.clone()),
+                measure_input_schema.resolve_member_alias(measure),
+            );
+            if let Some(over_column) = measure_over_column(measure, column) {
+                substitutions.insert(measure.id().clone(), over_column);
+            }
+        }
+
+        let schema = transforms::substitute_symbols_in_schema(&schema, &substitutions)?;
+
+        let mut select_builder = SelectBuilder::new(from.clone());
+
+        for dim in schema.time_dimensions.iter() {
             let alias = references_builder
                 .resolve_alias_for_member(&dim, &Some(measure_input_alias.clone()));
             select_builder.add_projection_member(dim, alias);
         }
 
-        for measure in rolling_window.schema.measures.iter() {
-            let name_in_base_query = measure_input_schema.resolve_member_alias(measure);
-            context_factory.add_ungrouped_measure_reference(
-                measure.full_name(),
-                QualifiedColumnName::new(Some(measure_input_alias.clone()), name_in_base_query),
-            );
+        for dim in schema.dimensions.iter() {
+            let alias = references_builder
+                .resolve_alias_for_member(&dim, &Some(measure_input_alias.clone()));
+            select_builder.add_projection_member(dim, alias);
+        }
 
+        for measure in schema.measures.iter() {
             select_builder.add_projection_member(&measure, None);
         }
 
         if !rolling_window.is_ungrouped {
-            let group_by = rolling_window
-                .schema
+            let group_by = schema
                 .all_dimensions()
                 .map(|dim| -> Result<_, CubeError> {
                     Ok(Expr::Member(MemberExpression::new(dim.clone())))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             select_builder.set_group_by(group_by);
-            select_builder.set_order_by(
-                self.builder
-                    .make_order_by(&rolling_window.schema, &rolling_window.order_by)?,
-            );
-        } else {
-            context_factory.set_ungrouped(true);
+            select_builder.set_order_by(self.builder.make_order_by(
+                &schema,
+                &rolling_window.order_by,
+                &substitutions,
+            )?);
         }
 
         let select = Rc::new(select_builder.build(query_tools.clone(), context_factory));

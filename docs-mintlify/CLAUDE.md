@@ -1,10 +1,7 @@
 # Cube Documentation (Mintlify)
 
-This is the **active** Cube documentation site, built with [Mintlify](https://mintlify.com).
+The Cube documentation site, built with [Mintlify](https://mintlify.com).
 All documentation work should happen here.
-
-> The `/docs` directory at the repo root is the **legacy** Nextra docs site and is
-> **deprecated** — do not add or edit content there.
 
 ## Local development
 
@@ -122,11 +119,29 @@ Make sure to use correct terms. On billing, pricing, and support pages, use **on
           - Charts
           - Text
           - Controls 
-            - Filter widget
-            - Time grain switcher
-          - AI summary
+            - Filter
+            - Time granularity
+            - Field switcher
+            - Parent
+              - Preset
+            - Dynamic controls
+          - Analysis
+          - Layout
+            - Spacer
+            - Divider
+            - Stack
+            - Grid
+            - Tabs container
     - **Dashboard**
-      - Scheduled refresh
+      - Cross-filtering
+      - Drill-through
+      - Presentation mode (the `⋮` menu's **Present**; formerly Full screen)
+      - Live refresh (the `⋮` menu's **Live refresh**; formerly Auto-refresh; the `autoRefresh` link parameter keeps its name)
+      - Schedules ("Refreshes, deliveries and alerts"; "schedule" where the kind is unknown)
+        - Refresh (notifies nobody; not the dashboard's live refresh)
+        - Dashboard delivery (sends by Email and/or Slack; How: "Every time")
+          - Alert (a dashboard delivery with a condition; How: "Alert on condition")
+      - Review (revisions, reviewers, approvals)
     - **Semantic Model**
       - Semantic Model IDE (short: "IDE")
       - Semantic Model Agent
@@ -208,7 +223,7 @@ Guidance for the transitional period:
 
 ### Agent Terminology
 
-Every [Deployment](#product-taxonomy) ships with **one agent** by default. The agent powers AI features (Analytics Chat, ad-hoc queries, etc.) and is configured per-deployment with rules, certified queries, and other customizations. Multi-agent (multiple agents per deployment) is also supported, but the documentation primarily covers the default single-agent setup; multi-agent docs will follow.
+Every [Deployment](#product-taxonomy) ships with **one agent** by default. The agent powers AI features (Analytics Chat, ad-hoc queries, etc.) and is configured per-deployment with rules, certified queries, and other customizations. Multi-agent (multiple agents per deployment) is documented in `admin/ai/multi-agent.mdx`; other pages describe the default single-agent setup.
 
 #### Naming
 
@@ -237,6 +252,17 @@ Benchmarking the agent's answers against a known-correct ground truth.
   replaced by **Evals**. (Generic verb uses like "evaluate the expression" are
   unrelated and fine.)
 
+## Analytics and cookie consent
+
+`consent.js` is the only place that starts trackers (Google Tag Manager, Clay, Cube's page tracking), and it
+starts them only when the visitor's consent allows it. Mintlify runs every `.js` file in this folder on every
+page and loads `docs.json` integrations on its own, so do not add an analytics integration to `docs.json` or
+another `.js` file that starts a tracker: it would run before the visitor has chosen. Add a new tracker to
+`consent.js` instead.
+
+Embed YouTube videos with `https://www.youtube-nocookie.com/embed/<id>`, not `youtube.com`: the plain domain
+sets cookies as soon as the page loads.
+
 ## Writing style
 
 - **Tone**: professional, direct, instructive. Address the reader as "you" (second person).
@@ -244,6 +270,23 @@ Benchmarking the agent's answers against a known-correct ground truth.
 - **Code**: always specify a language fence (` ```yaml`, ` ```markdown`, ` ```text`). Use
   inline backticks for identifiers (`accessible_views`, `agents/rules/`).
 - **Paragraphs**: keep them short; use `-` bullet lists for multiple items.
+
+### Be concise; prefer surgical edits over new content
+
+Most doc changes are small: write the shortest version that fully answers
+"how do I use this?".
+
+- **Default to editing existing pages, not creating new ones.** A new feature
+  usually extends a page that already exists — add a row to a table, a config
+  option to a reference page, a sentence to the relevant section. Search the
+  docs first and integrate there. Only create a new page when the topic
+  genuinely has no home.
+- **Do not pad.** No "Overview" / "Use cases" / "Best practices" scaffolding
+  for a small feature. A single config option is usually a paragraph plus a
+  code block — not a multi-section page.
+- **Say it once.** Don't restate the same point in prose and again in a
+  callout, and don't explain what the code sample already shows.
+- **One good example beats three near-identical ones.**
 
 ## File and frontmatter conventions
 
@@ -301,8 +344,64 @@ expose internal feature-flag names in public docs.
 
 ## Images and screenshots
 
-Wrap screenshots in `<Frame>` and store assets under `images/`. When a screenshot is
-needed but not yet available, leave an MDX comment placeholder: `{/* TODO: screenshot — ... */}`.
+**Do not commit images or other binaries to the repo.** Editorial media — screenshots,
+diagrams, logos, video — is uploaded to the `cube-dev-websites-shared` S3 bucket and
+served from `https://static.cube.dev/<key>`. Reference that URL from the `.mdx`.
+
+Wrap screenshots in `<Frame>`. When a screenshot is needed but not yet available, leave
+an MDX comment placeholder: `{/* TODO: screenshot — ... */}`.
+
+The `Docs` workflow runs `scripts/check_media_hosts.py`, which fails the PR when an
+`<img>`, `<video>`, `<source>`, `poster`, `<Card img>` or Markdown image points anywhere other than
+`https://static.cube.dev/`, including files committed under `/images/`. Embeds in an
+`<iframe>` are allowed only from YouTube (on `youtube-nocookie.com`), Loom and CodeSandbox. Write these URLs as
+string literals: `src={url}` can't be checked, so the workflow fails it too.
+
+### Uploading
+
+Run from `docs-mintlify/` (**not** `pnpm upload-asset` — that's the landing repo's
+wrapper; this repo uses the script directly):
+
+```bash
+./scripts/upload-asset.sh <local-file> <dest-key>
+```
+
+It prints the `https://static.cube.dev/<key>` URL and copies it to the clipboard on
+macOS. Full setup and the complete path table are in `scripts/README.md`.
+
+Key prefixes — use kebab-case filenames:
+
+| Prefix | Purpose |
+| --- | --- |
+| `docs/<section>/<slug>/<file>` | Screenshots for a specific docs page |
+| `icons/<slug>.svg` | Provider / integration logos for `<Card>` |
+| `diagrams/<slug>.svg` | Architecture / flow diagrams |
+| `recipes/<slug>/<file>` | Recipe-specific screenshots |
+
+**Verify every upload before editing any `.mdx`:**
+
+```bash
+curl -sI https://static.cube.dev/<key>
+```
+
+Expect `200`, the right `content-type`, and a `content-length` matching the local file.
+Cheaper than finding a bad upload after rewriting ten pages.
+
+**Compress before uploading.** Nothing resizes these — the blog's image optimizer only
+rewrites Uploadcare (`ucarecdn.com`) URLs, and `static.cube.dev` passes through
+untouched. Retina screenshots straight from CleanShot are often 3000px+ and multiple
+megabytes; scale them down first. Prefer PNG for UI screenshots, WebP for large ones,
+SVG for logos.
+
+**Paths are immutable.** The script refuses to overwrite an existing key; upload a new
+one with a version suffix (`foo-v2.png`) and update the reference in the same PR.
+`--force` exists but objects carry `Cache-Control: max-age=31536000, immutable`, so an
+overwrite can sit stale in caches for a year — avoid it for anything already live.
+
+Credentials: AWS CLI plus a `cube-static` profile (region `us-west-2`) with
+`s3:PutObject` and `s3:HeadObject`. Check with
+`aws sts get-caller-identity --profile cube-static`. If it isn't configured, ask —
+don't guess credentials.
 
 ## AI / agent docs structure
 

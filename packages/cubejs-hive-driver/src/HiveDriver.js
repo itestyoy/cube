@@ -8,9 +8,9 @@ const {
   getEnv,
   assertDataSource,
   Pool,
+  formatSparkSql,
 } = require('@cubejs-backend/shared');
 const jshs2 = require('jshs2');
-const SqlString = require('sqlstring');
 const { BaseDriver, createPoolName } = require('@cubejs-backend/base-driver');
 const Connection = require('jshs2/lib/Connection');
 const IDLFactory = require('jshs2/lib/common/IDLFactory');
@@ -138,6 +138,7 @@ class HiveDriver extends BaseDriver {
   async testConnection() {
     // eslint-disable-next-line no-underscore-dangle
     const conn = await this.pool._factory.create();
+
     try {
       return await this.handleQuery('SELECT 1', [], conn);
     } finally {
@@ -158,8 +159,9 @@ class HiveDriver extends BaseDriver {
 
   async handleQuery(query, values, conn) {
     values = values || [];
-    const sql = SqlString.format(query, values);
+    const sql = formatSparkSql(query, values);
     const connection = conn || await this.pool.acquire();
+
     try {
       const execResult = await connection.cursor.execute(sql);
       // eslint-disable-next-line no-constant-condition
@@ -222,3 +224,4 @@ class HiveDriver extends BaseDriver {
 }
 
 module.exports = HiveDriver;
+module.exports.HiveDriver = HiveDriver;

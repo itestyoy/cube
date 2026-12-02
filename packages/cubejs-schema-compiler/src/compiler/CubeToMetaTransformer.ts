@@ -10,10 +10,12 @@ import {
   GranularityDefinition,
 } from './CubeSymbols';
 import { UserError } from './UserError';
+import { memoizeString } from './utils';
+import { internStringsDeep } from './StringInterning';
 import { BaseMeasure } from '../adapter';
 import type { CubeDefinitionExtended } from './CubeSymbols';
 import type { CubeValidator } from './CubeValidator';
-import type { CubeEvaluator } from './CubeEvaluator';
+import type { CubeEvaluator, RollingWindow } from './CubeEvaluator';
 import type { ContextEvaluator } from './ContextEvaluator';
 import type { ViewGroupEvaluator, CompiledViewGroup } from './ViewGroupEvaluator';
 import type { JoinGraph } from './JoinGraph';
@@ -25,7 +27,9 @@ export type CustomNumericFormat = { type: 'custom-numeric'; value: string; alias
 export type DimensionCustomTimeFormat = { type: 'custom-time'; value: string };
 export type DimensionLinkFormat = { type: 'link'; label?: string };
 export type DimensionFormat = string | DimensionLinkFormat | DimensionCustomTimeFormat | CustomNumericFormat;
-export type MeasureFormat = string | CustomNumericFormat;
+// Format evaluated per row by the measure's synthetic `___format` measure
+export type SqlFormat = { type: 'sql' };
+export type MeasureFormat = string | CustomNumericFormat | SqlFormat;
 
 export type FormatDescription = {
   name: string;
@@ -48,6 +52,7 @@ export interface ExtendedCubeSymbolDefinition extends CubeSymbolDefinition {
   drillMembers?: any;
   drillMemberReferences?: any;
   cumulative?: boolean;
+  rollingWindow?: RollingWindow;
   aggType?: string;
   keyReference?: string;
   currency?: string;
@@ -105,6 +110,7 @@ export type MeasureConfig = {
   meta?: any;
   isVisible: boolean;
   public: boolean;
+  synthetic?: boolean;
 };
 
 export type LinkConfig = {
@@ -112,7 +118,7 @@ export type LinkConfig = {
   label: string;
   dashboard?: string;
   icon?: string;
-  target: 'blank' | 'self';
+  target?: 'blank' | 'self';
   primary?: boolean;
   params?: string[];
 };
@@ -134,6 +140,8 @@ export type DimensionConfig = {
   aliasMember?: string;
   granularities?: GranularityDefinition[];
   order?: 'asc' | 'desc';
+  /** Declared values of a `switch` dimension, in declaration order. */
+  values?: string[];
   key?: string;
   links?: LinkConfig[];
   synthetic?: boolean;
@@ -177,6 +185,13 @@ export type TransformedCube = {
   config: CubeConfig;
 };
 
+const titleize = memoizeString((name: string) => {
+  const titleized = inflection.titleize(inflection.underscore(camelCase(name, { pascalCase: true })));
+  // Capitalize common identifier acronyms so e.g. `userId` reads as "User ID"
+  // rather than "User Id" and an `id` member becomes "ID" instead of "Id".
+  return titleized.replace(/\bId(s?)\b/g, (_match, plural) => `ID${plural}`);
+});
+
 export class CubeToMetaTransformer implements CompilerInterface {
   private readonly cubeValidator: CubeValidator;
 
@@ -202,7 +217,8 @@ export class CubeToMetaTransformer implements CompilerInterface {
     cubeEvaluator: CubeEvaluator,
     contextEvaluator: ContextEvaluator,
     viewGroupEvaluator: ViewGroupEvaluator,
-    joinGraph: JoinGraph
+    joinGraph: JoinGraph,
+    private readonly options: { internStrings?: boolean } = {},
   ) {
     this.cubeValidator = cubeValidator;
     this.cubeSymbols = cubeEvaluator;
@@ -222,6 +238,9 @@ export class CubeToMetaTransformer implements CompilerInterface {
     this.cubes = this.cubeSymbols.cubeList
       .filter(this.cubeValidator.isCubeValid.bind(this.cubeValidator))
       .map((v) => this.transform(v, errorReporter.inContext(`${v.name} cube`)));
+    if (this.options.internStrings) {
+      internStringsDeep(this.cubes);
+    }
 
     this.queries = this.cubes;
   }
@@ -229,7 +248,7 @@ export class CubeToMetaTransformer implements CompilerInterface {
   protected transform(cube: CubeDefinitionExtended, _errorReporter?: ErrorReporter): TransformedCube {
     const extendedCube = cube as ExtendedCubeDefinition;
     const cubeName = extendedCube.name;
-    const cubeTitle = extendedCube.title || this.titleize(cubeName);
+    const cubeTitle = extendedCube.title || titleize(cubeName);
 
     const isCubeVisible = this.isVisible(extendedCube, true);
 
@@ -335,13 +354,14 @@ export class CubeToMetaTransformer implements CompilerInterface {
                 }))
                 : undefined,
             order: extendedDimDef.order,
+            ...(extendedDimDef.values ? { values: [...extendedDimDef.values] } : {}),
             key: extendedDimDef.keyReference,
             ...(extendedDimDef.links ? { links: extendedDimDef.links.map((link: any) => ({
               name: link.name,
               label: link.label,
               ...(link.dashboard ? { dashboard: typeof link.dashboard === 'function' ? link.dashboard() : link.dashboard } : {}),
               icon: link.icon,
-              target: link.target || 'blank',
+              ...(link.target ? { target: link.target } : {}),
               ...(link.primary ? { primary: true } : {}),
               ...(link.params && Array.isArray(link.params) && link.params.length > 0
                 ? { params: link.params.map((p: any) => (typeof p.key === 'function' ? p.key() : p.key)) }
@@ -435,6 +455,7 @@ export class CubeToMetaTransformer implements CompilerInterface {
     const isCumulative = extendedMetricDef.cumulative || BaseMeasure.isCumulative(extendedMetricDef);
 
     const drillMembersGrouped: { measures: string[]; dimensions: string[] } = { measures: [], dimensions: [] };
+
     for (const member of drillMembersArray) {
       if (this.cubeEvaluator.isMeasure(member)) {
         drillMembersGrouped.measures.push(member);
@@ -461,22 +482,16 @@ export class CubeToMetaTransformer implements CompilerInterface {
       drillMembers: drillMembersArray,
       drillMembersGrouped,
       aliasMember: extendedMetricDef.aliasMember,
-      meta: extendedMetricDef.meta
+      meta: extendedMetricDef.meta,
+      ...(extendedMetricDef.synthetic ? { synthetic: true } : {}),
     };
   }
 
   private title(cubeTitle: string, nameToDef: [string, any], short: boolean): string {
     const prefix = short ? '' : `${cubeTitle} `;
     const def = nameToDef[1] as ExtendedCubeSymbolDefinition;
-    const suffix = def.title || this.titleize(nameToDef[0]);
+    const suffix = def.title || titleize(nameToDef[0]);
     return `${prefix}${suffix}`;
-  }
-
-  private titleize(name: string): string {
-    const titleized = inflection.titleize(inflection.underscore(camelCase(name, { pascalCase: true })));
-    // Capitalize common identifier acronyms so e.g. `userId` reads as "User ID"
-    // rather than "User Id" and an `id` member becomes "ID" instead of "Id".
-    return titleized.replace(/\bId(s?)\b/g, (_match, plural) => `ID${plural}`);
   }
 
   private transformDimensionFormat({ format: formatOrName, type }: ExtendedCubeSymbolDefinition): DimensionFormat | undefined {
@@ -509,9 +524,14 @@ export class CubeToMetaTransformer implements CompilerInterface {
     return formatOrName;
   }
 
-  private transformMeasureFormat(formatOrName: string | undefined): MeasureFormat | undefined {
+  private transformMeasureFormat(formatOrName: string | object | undefined): MeasureFormat | undefined {
     if (!formatOrName) {
       return undefined;
+    }
+
+    if (typeof formatOrName === 'object') {
+      // The format SQL itself is not exposed; other objects come from view include overrides
+      return 'sql' in formatOrName ? { type: 'sql' } : formatOrName as MeasureFormat;
     }
 
     // Resolve named numeric formats (abbr, accounting, number_X, percent_X, etc.)
@@ -546,6 +566,11 @@ export class CubeToMetaTransformer implements CompilerInterface {
         return undefined;
       }
     } else if (type !== 'number') {
+      return undefined;
+    }
+
+    // A dynamic format has no single specifier
+    if (format && typeof format === 'object' && format.type === 'sql') {
       return undefined;
     }
 

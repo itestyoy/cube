@@ -1,4 +1,4 @@
-use super::{Expr, SingleAliasedSource, VisitorContext};
+use super::{Expr, ReferenceSubstitutions, SingleAliasedSource, TimeSeries, VisitorContext};
 use crate::planner::query_tools::QueryTools;
 use crate::planner::sql_templates::PlanSqlTemplates;
 use crate::planner::{BaseJoinCondition, Granularity};
@@ -127,7 +127,17 @@ impl ToDateRollingWindowJoinCondition {
             templates.column_reference(&Some(self.time_series_source.clone()), "date_to")?;
         let date_from = templates.rolling_window_expr_timestamp_cast(&date_from)?;
         let date_to = templates.rolling_window_expr_timestamp_cast(&date_to)?;
-        let grouped_from = self.granularity.apply_to_input_sql(templates, date_from)?;
+        // A calendar period cannot be derived from a timestamp — the series
+        // carries the boundary it read off the calendar cube.
+        let grouped_from = if self.granularity.calendar_sql().is_some() {
+            let period_start = templates.column_reference(
+                &Some(self.time_series_source.clone()),
+                &TimeSeries::period_start_column(self.granularity.granularity()),
+            )?;
+            templates.rolling_window_expr_timestamp_cast(&period_start)?
+        } else {
+            self.granularity.apply_to_input_sql(templates, date_from)?
+        };
         let result = format!("{date_column} >= {grouped_from} and {date_column} <= {date_to}");
         Ok(result)
     }
@@ -236,6 +246,37 @@ impl JoinCondition {
         Self::BaseJoinCondition(base)
     }
 
+    /// Rolling-window conditions compare plain columns: nothing to substitute.
+    pub fn substitute(&self, substitutions: &ReferenceSubstitutions) -> Result<Self, CubeError> {
+        Ok(match self {
+            Self::DimensionJoinCondition(cond) => {
+                Self::DimensionJoinCondition(DimensionJoinCondition {
+                    conditions: cond
+                        .conditions
+                        .iter()
+                        .map(|or_conditions| {
+                            or_conditions
+                                .iter()
+                                .map(|(left, right)| {
+                                    Ok((
+                                        left.substitute(substitutions)?,
+                                        right.substitute(substitutions)?,
+                                    ))
+                                })
+                                .collect::<Result<Vec<_>, CubeError>>()
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    null_check: cond.null_check,
+                })
+            }
+            Self::BaseJoinCondition(cond) => {
+                Self::BaseJoinCondition(cond.substitute(substitutions)?)
+            }
+            Self::RegularRollingWindowJoinCondition(_)
+            | Self::ToDateRollingWindowJoinCondition(_) => self.clone(),
+        })
+    }
+
     pub fn to_sql(
         &self,
         templates: &PlanSqlTemplates,
@@ -243,7 +284,10 @@ impl JoinCondition {
     ) -> Result<String, CubeError> {
         match &self {
             JoinCondition::DimensionJoinCondition(cond) => cond.to_sql(templates, context),
-            JoinCondition::BaseJoinCondition(cond) => cond.to_sql(context, templates),
+            JoinCondition::BaseJoinCondition(cond) => cond.to_sql(
+                context.join_condition_context(cond.joined_cube()),
+                templates,
+            ),
             JoinCondition::RegularRollingWindowJoinCondition(cond) => {
                 cond.to_sql(templates, context)
             }
@@ -290,6 +334,23 @@ impl JoinItem {
 }
 
 impl Join {
+    pub fn substitute(&self, substitutions: &ReferenceSubstitutions) -> Result<Self, CubeError> {
+        Ok(Self {
+            root: self.root.clone(),
+            joins: self
+                .joins
+                .iter()
+                .map(|item| -> Result<_, CubeError> {
+                    Ok(JoinItem {
+                        from: item.from.clone(),
+                        on: item.on.substitute(substitutions)?,
+                        join_type: item.join_type.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+
     pub fn to_sql(
         &self,
         templates: &PlanSqlTemplates,

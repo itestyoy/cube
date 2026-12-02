@@ -32,8 +32,7 @@ use itertools::{EitherOrBoth, Itertools};
 use std::any::Any;
 use std::fmt::Formatter;
 
-use crate::cluster::{Cluster, WorkerPlanningParams};
-use crate::config::TopKAggregateStrategy;
+use crate::cluster::{Cluster, PlanningFlags};
 use crate::metastore::multi_index::MultiPartition;
 use crate::metastore::table::{Table, TablePath};
 use crate::metastore::{
@@ -86,7 +85,10 @@ pub async fn choose_index(
     p: LogicalPlan,
     metastore: &dyn PlanIndexStore,
 ) -> Result<(LogicalPlan, PlanningMeta), DataFusionError> {
-    choose_index_ext(p, metastore, true).await
+    choose_index_ext(
+        p, metastore, /* enable_topk */ true, /* limit_pushdown */ true,
+    )
+    .await
 }
 
 /// Information required to distribute the logical plan into multiple workers.
@@ -124,6 +126,7 @@ pub async fn choose_index_ext(
     p: LogicalPlan,
     metastore: &dyn PlanIndexStore,
     enable_topk: bool,
+    limit_pushdown: bool,
 ) -> Result<(LogicalPlan, PlanningMeta), DataFusionError> {
     // Prepare information to choose the index.
     let mut collector = CollectConstraints::default();
@@ -239,7 +242,7 @@ pub async fn choose_index_ext(
         chosen_indices: &indices,
         next_index: 0,
         enable_topk,
-        can_pushdown_limit: true,
+        can_pushdown_limit: limit_pushdown,
         cluster_send_next_id: 1,
     };
 
@@ -873,13 +876,20 @@ struct ChooseIndexContext {
     /// into [group_by_has_having] at the next aggregate. A `WHERE` below the aggregate is fine, so
     /// this is reset when entering an aggregate.
     filter_above: bool,
+    /// Set once an aggregate has claimed the enclosing `LIMIT`/`ORDER BY`. Everything below that
+    /// aggregate is its input, not the query's output: the pushdown lands on the aggregate nearest
+    /// the scan, so for a deeper one it would truncate the input of the aggregate that actually
+    /// owns the limit.
+    limit_claimed: bool,
 }
 
 impl ChooseIndexContext {
+    /// A limit entering the context starts a new scope, so nothing but the limit itself carries
+    /// over. See [Self::for_unrelated_relation].
     fn update_limit(&self, limit: Option<usize>) -> Self {
         Self {
             limit,
-            ..self.clone()
+            ..Self::default()
         }
     }
     fn update_sort(
@@ -901,22 +911,47 @@ impl ChooseIndexContext {
             ..self.clone()
         }
     }
-    /// Enter an aggregate: record its group-by keys, fold any filter seen above it into
-    /// [group_by_has_having], and reset [filter_above] so a `WHERE` below counts only towards a
-    /// deeper aggregate.
-    fn enter_aggregate(&self, names: Vec<String>) -> Self {
+    /// Enter an aggregate: record its group-by keys (`None` when they are not all plain columns, so
+    /// an outer aggregate's keys are never inherited in their place), fold any filter seen above it
+    /// into [group_by_has_having], and reset [filter_above] so a `WHERE` below counts only towards a
+    /// deeper aggregate. Claims the limit for this aggregate.
+    fn enter_aggregate(&self, names: Option<Vec<String>>) -> Self {
         Self {
-            group_by: Some(names),
+            group_by: names,
             group_by_has_having: self.filter_above,
             filter_above: false,
+            limit_claimed: true,
             ..self.clone()
         }
+    }
+
+    /// The context for a relation the enclosing query's `LIMIT` does not count the rows of. Nothing
+    /// describing that query's output survives, [single_value_filtered_cols] included: a predicate
+    /// above the boundary does not constrain the relation below it, and that set drops columns from
+    /// both sides of the index-prefix check.
+    fn for_unrelated_relation() -> Self {
+        Self::default()
     }
     fn mark_filter_above(&self) -> Self {
         Self {
             filter_above: true,
             ..self.clone()
         }
+    }
+    fn has_usable_sort(&self) -> bool {
+        self.sort.as_ref().map_or(false, |s| !s.is_empty())
+    }
+    fn has_order_by(&self) -> bool {
+        self.unusable_sort || self.has_usable_sort()
+    }
+    // Neither a sort nor an aggregate on the way down, so the limit counts rows that come
+    // straight from the relation below (through filters at most).
+    fn limit_counts_plain_rows(&self) -> bool {
+        !self.has_order_by() && !self.limit_claimed
+    }
+    // A filter needs more input rows than the limit keeps, so it breaks the bound as well.
+    fn limit_bounds_input(&self) -> bool {
+        self.limit_counts_plain_rows() && !self.filter_above
     }
     fn mark_unusable_sort(&self) -> Self {
         Self {
@@ -939,10 +974,14 @@ impl PlanRewriter for ChooseIndex<'_> {
                 // skip: 0,
                 ..
             }) => {
+                // An outer limit tightens this one only while it still counts this one's rows.
+                let inherits_outer = context.limit_bounds_input();
+                let outer_limit = if inherits_outer { context.limit } else { None };
+
                 // None means no update to limit.  Some(x) means call update_limit(x).
                 let maybe_limit_update: Option<Option<usize>> = match limit.get_fetch_type().ok()? {
                     FetchType::Literal(Some(n)) =>
-                    if let Some(existing_limit) = context.limit {
+                    if let Some(existing_limit) = outer_limit {
                         if n < existing_limit {
                             Some(Some(n))
                         } else {
@@ -964,7 +1003,7 @@ impl PlanRewriter for ChooseIndex<'_> {
                         maybe_limit_update
                     } else {
                         // This is the limit (that would be applied or left in place by this function, if there were no skip) "above" the skip:
-                        let existing_limit = maybe_limit_update.as_ref().unwrap_or(&context.limit);
+                        let existing_limit = maybe_limit_update.as_ref().unwrap_or(&outer_limit);
 
                         if let Some(existing_limit_n) = existing_limit {
                             Some(Some(existing_limit_n + skip_n))
@@ -977,10 +1016,10 @@ impl PlanRewriter for ChooseIndex<'_> {
                         Some(None),
                 };
 
-                if let Some(limit_update) = maybe_limit_update {
-                    Some(context.update_limit(limit_update))
-                } else {
-                    None
+                match maybe_limit_update {
+                    Some(limit_update) => Some(context.update_limit(limit_update)),
+                    None if !inherits_outer => Some(ChooseIndexContext::for_unrelated_relation()),
+                    None => None,
                 }
             },
             LogicalPlan::Filter(Filter { predicate, .. }) => {
@@ -1002,9 +1041,18 @@ impl PlanRewriter for ChooseIndex<'_> {
             LogicalPlan::Sort(Sort {
                 expr, input, fetch, ..
             }) => {
-                let base = fetch.as_ref().map(|f| context.update_limit(Some(*f)));
+                let base = match fetch.as_ref() {
+                    Some(f) => context.update_limit(Some(*f)),
+                    // A sort with no fetch below the aggregate that owns the limit orders that
+                    // aggregate's input, not the query's output -- reading it as the query's order
+                    // would flip `reverse` and keep the wrong end of the index. DataFusion drops
+                    // such a sort before we see it (pinned in `test_limit_pushdown_scope`), so this
+                    // makes the invariant structural instead of resting on that.
+                    None if context.limit_claimed => ChooseIndexContext::for_unrelated_relation(),
+                    None => context.clone(),
+                };
                 let (names, sort_is_asc, sort_nulls_first) = sort_to_column_names(expr, input);
-                let base = base.as_ref().unwrap_or(context);
+                let base = &base;
                 Some(if !names.is_empty() {
                     base.update_sort(names, sort_is_asc, sort_nulls_first)
                 } else {
@@ -1013,9 +1061,29 @@ impl PlanRewriter for ChooseIndex<'_> {
             }
             LogicalPlan::Aggregate(Aggregate {
                 group_expr, input, ..
-            }) => group_expr_to_column_names(group_expr, input)
-                .map(|names| context.enter_aggregate(names)),
-            _ => None,
+            }) => {
+                // Only the first aggregate below the limit owns it. A deeper one is the input of
+                // that aggregate, and bounding an input drops rows the owner still needs.
+                let context = if context.limit_claimed {
+                    ChooseIndexContext::for_unrelated_relation()
+                } else {
+                    context.clone()
+                };
+                Some(context.enter_aggregate(group_expr_to_column_names(group_expr, input)))
+            }
+            // Row-preserving: the limit still describes the relation below. `TableScan` is here
+            // because `enter_node`'s result is also what [Self::rewrite] sees for this very node,
+            // so clearing it here would kill every pushdown. `Union` is safe because
+            // `pull_up_cluster_send` rejects a union whose branches are not uniformly cluster
+            // sends, so a branch that skipped this scope cannot reach a worker.
+            LogicalPlan::Projection(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Union(_)
+            | LogicalPlan::TableScan(_) => None,
+            // Anything else is a different relation. This covers both sides of a join:
+            // `rewrite_plan_impl` enters the `Join` node before it splits and hands each side the
+            // context produced here.
+            _ => Some(ChooseIndexContext::for_unrelated_relation()),
         }
     }
 
@@ -1088,9 +1156,8 @@ impl ChooseIndex<'_> {
                         let limit = self.get_limit_for_pushdown(snapshot.sort_on(), ctx);
                         let limit_and_reverse = limit.map(|limit| {
                             // `reverse` reads the index backwards for a descending ORDER BY. A
-                            // group-by-only pushdown (no ORDER BY) reads it forward.
-                            let has_order_by = ctx.sort.as_ref().map_or(false, |s| !s.is_empty());
-                            (limit, has_order_by && !ctx.sort_is_asc)
+                            // pushdown without an ORDER BY reads it forward.
+                            (limit, ctx.has_usable_sort() && !ctx.sort_is_asc)
                         });
 
                         // When the limit can't ride the index (ORDER BY on group columns that
@@ -1208,15 +1275,26 @@ impl ChooseIndex<'_> {
         index_sort_on: Option<&Vec<String>>,
         ctx: &ChooseIndexContext,
     ) -> Option<usize> {
-        if ctx.limit.is_none()
-            || !self.can_pushdown_limit
-            || index_sort_on.is_none()
-            || index_sort_on.unwrap().is_empty()
-        {
+        if ctx.limit.is_none() || !self.can_pushdown_limit {
+            return None;
+        }
+        // A HAVING drops groups on the router after the workers already truncated to their first
+        // `limit` groups, so the result would be short of `limit` rows.
+        if ctx.group_by_has_having {
             return None;
         }
 
         let limit = ctx.limit.unwrap();
+
+        // Neither an ORDER BY nor an aggregate between the limit and the scan: the limit counts
+        // plain scan rows and any `limit` of them answer the query, whatever the index order.
+        if ctx.limit_counts_plain_rows() {
+            return Some(limit);
+        }
+
+        if index_sort_on.is_none() || index_sort_on.unwrap().is_empty() {
+            return None;
+        }
         let index_sort_on = index_sort_on.unwrap();
 
         let can_pushdown = match ctx.sort.as_ref().filter(|s| !s.is_empty()) {
@@ -1243,18 +1321,15 @@ impl ChooseIndex<'_> {
             // No ORDER BY: a grouped aggregate whose group-by keys are a prefix of the index sort
             // key emits complete groups in sort order, so the per-partition limit may descend to
             // the workers' sorted partial aggregate (see add_limit_to_workers). Skipped when an
-            // ORDER BY is present but unusable (it still constrains the output order), or when a
-            // HAVING above the aggregate would drop groups after the workers already truncated.
-            None if !ctx.unusable_sort && !ctx.group_by_has_having => {
-                match ctx.group_by.as_ref().filter(|g| !g.is_empty()) {
-                    Some(group_by) => group_by_is_index_sort_prefix(
-                        group_by,
-                        index_sort_on,
-                        &ctx.single_value_filtered_cols,
-                    ),
-                    None => false,
-                }
-            }
+            // ORDER BY is present but unusable (it still constrains the output order).
+            None if !ctx.unusable_sort => match ctx.group_by.as_ref().filter(|g| !g.is_empty()) {
+                Some(group_by) => group_by_is_index_sort_prefix(
+                    group_by,
+                    index_sort_on,
+                    &ctx.single_value_filtered_cols,
+                ),
+                None => false,
+            },
             None => false,
         };
 
@@ -1969,9 +2044,10 @@ fn pull_up_cluster_send(mut p: LogicalPlan) -> Result<LogicalPlan, DataFusionErr
 pub struct CubeExtensionPlanner {
     pub cluster: Option<Arc<dyn Cluster>>,
     // Set on the workers.
-    pub worker_planning_params: Option<WorkerPlanningParams>,
+    pub worker_partition_count: Option<usize>,
     pub serialized_plan: Arc<PreSerializedPlan>,
-    pub topk_strategy: TopKAggregateStrategy,
+    /// On the router, this node's own configuration; on a worker, what the router sent.
+    pub planning_flags: PlanningFlags,
 }
 
 #[async_trait]
@@ -2116,16 +2192,19 @@ impl CubeExtensionPlanner {
                 limit_and_reverse,
                 worker_sort_and_limit,
                 required_input_ordering,
+                self.planning_flags,
             )?))
         } else {
-            let worker_planning_params = self.worker_planning_params.expect("cluster_send_partition_count must be set when CubeExtensionPlanner::cluster is None");
+            let worker_partition_count = self.worker_partition_count.expect(
+                "worker_partition_count must be set when CubeExtensionPlanner::cluster is None",
+            );
             Ok(Arc::new(WorkerExec::new(
                 input,
                 max_batch_rows,
                 limit_and_reverse,
                 required_input_ordering,
                 worker_sort_and_limit,
-                worker_planning_params,
+                worker_partition_count,
             )))
         }
     }
@@ -2150,13 +2229,11 @@ impl WorkerExec {
         limit_and_reverse: Option<(usize, bool)>,
         required_input_ordering: Option<LexRequirement>,
         worker_sort_and_limit: Option<WorkerSortAndLimit>,
-        worker_planning_params: WorkerPlanningParams,
+        worker_partition_count: usize,
     ) -> WorkerExec {
         // This, importantly, gives us the same PlanProperties as ClusterSendExec.
-        let properties = ClusterSendExec::compute_properties(
-            input.properties(),
-            worker_planning_params.worker_partition_count,
-        );
+        let properties =
+            ClusterSendExec::compute_properties(input.properties(), worker_partition_count);
         WorkerExec {
             input,
             max_batch_rows,
@@ -2271,7 +2348,7 @@ pub mod tests {
     use crate::metastore::table::{Table, TablePath};
     use crate::metastore::{Chunk, Column, ColumnType, IdRow, Index, Partition, Schema};
     use crate::queryplanner::planning::{
-        choose_index, try_extract_cluster_send, PlanIndexStore, Snapshot,
+        choose_index, choose_index_ext, try_extract_cluster_send, PlanIndexStore, Snapshot,
     };
     use crate::queryplanner::pretty_printers::PPOptions;
     use crate::queryplanner::query_executor::ClusterSendExec;
@@ -2282,6 +2359,7 @@ pub mod tests {
     use crate::sql::parser::{CubeStoreParser, Statement};
     use crate::table::{Row, TableValue};
     use crate::CubeError;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::config::ConfigOptions;
     use datafusion::error::DataFusionError;
     use datafusion::execution::{SessionState, SessionStateBuilder};
@@ -2290,6 +2368,143 @@ pub mod tests {
     use datafusion::sql::TableReference;
     use std::collections::HashMap;
     use std::iter::FromIterator;
+
+    #[tokio::test]
+    pub async fn test_union_all_chain_is_flat() {
+        let indices = default_indices();
+        let sql = "SELECT order_id FROM s.Orders \
+             UNION ALL SELECT 1 AS order_id \
+             UNION ALL SELECT customer_id AS order_id FROM s.Customers \
+             UNION ALL SELECT order_customer AS order_id FROM s.Orders";
+
+        // The chain must be flat before type coercion; flattening after it is quadratic.
+        let state = QueryPlannerImpl::make_execution_context(SessionConfig::new()).state();
+        let flatten = &state.analyzer().rules[0];
+        assert_eq!(flatten.name(), "flatten_union");
+        let plan = flatten
+            .analyze(unoptimized_plan(sql, &indices), &ConfigOptions::new())
+            .unwrap();
+        let LogicalPlan::Union(union) = &plan else {
+            panic!("expected a union, got {}", pretty_printers::pp_plan(&plan));
+        };
+        assert_eq!(union.inputs.len(), 4);
+        assert!(union
+            .inputs
+            .iter()
+            .all(|i| !matches!(i.as_ref(), LogicalPlan::Union(_))));
+
+        let plan = initial_plan(sql, &indices);
+        assert_eq!(
+            pretty_printers::pp_plan(&plan),
+            "Union, schema: fields:[s.Orders.order_id], metadata:{}\
+            \n  Scan s.Orders, source: CubeTableLogical, fields: [order_id]\
+            \n  Projection, [order_id]\
+            \n    Empty\
+            \n  Projection, [order_id]\
+            \n    Scan s.Customers, source: CubeTableLogical, fields: [customer_id]\
+            \n  Projection, [order_id]\
+            \n    Scan s.Orders, source: CubeTableLogical, fields: [order_customer]"
+        );
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64);
+
+        // Inputs of different types are coerced level by level, as without the rule.
+        let sql = "SELECT order_id FROM s.Orders \
+             UNION ALL SELECT 1.5 AS order_id \
+             UNION ALL SELECT order_customer AS order_id FROM s.Orders";
+        let plan = flatten
+            .analyze(unoptimized_plan(sql, &indices), &ConfigOptions::new())
+            .unwrap();
+        let LogicalPlan::Union(union) = &plan else {
+            panic!("expected a union, got {}", pretty_printers::pp_plan(&plan));
+        };
+        assert_eq!(union.inputs.len(), 2);
+        assert!(matches!(union.inputs[0].as_ref(), LogicalPlan::Union(_)));
+    }
+
+    #[tokio::test]
+    pub async fn test_prune_union_columns() {
+        let indices = default_indices();
+        let state = QueryPlannerImpl::make_execution_context(SessionConfig::new()).state();
+        let union_widths = |sql: &str| {
+            let plan = state
+                .analyzer()
+                .execute_and_check(
+                    unoptimized_plan(sql, &indices),
+                    state.config_options(),
+                    |_, _| {},
+                )
+                .unwrap();
+            let mut widths = Vec::new();
+            plan.apply(|p| {
+                if let LogicalPlan::Union(u) = p {
+                    widths.push(u.schema.fields().len());
+                    widths.extend(u.inputs.iter().map(|i| i.schema().fields().len()));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            widths
+        };
+        let union = "SELECT * FROM s.Orders UNION ALL SELECT * FROM s.Orders";
+
+        assert_eq!(
+            union_widths(&format!(
+                "SELECT order_customer, SUM(order_amount) FROM ({union}) AS o \
+                 WHERE o.order_city > 1 GROUP BY 1 ORDER BY 2 LIMIT 10"
+            )),
+            vec![3, 3, 3]
+        );
+        assert_eq!(
+            union_widths(&format!("SELECT count(*) FROM ({union}) AS o")),
+            vec![1, 1, 1]
+        );
+        assert_eq!(
+            union_widths(&format!("SELECT * FROM ({union}) AS o")),
+            vec![5, 5, 5]
+        );
+        // Narrowing a distinct union would change what it deduplicates on.
+        assert_eq!(
+            union_widths(
+                "SELECT order_customer FROM (SELECT * FROM s.Orders UNION SELECT * FROM s.Orders) AS o"
+            ),
+            vec![5, 5, 5]
+        );
+        // Same-named columns from both sides of a join.
+        assert_eq!(
+            union_widths(
+                "SELECT order_id FROM (\
+                 SELECT o1.order_id, o2.order_id, o1.order_amount FROM s.Orders o1 \
+                 JOIN s.Orders o2 ON o1.order_id = o2.order_id \
+                 UNION ALL \
+                 SELECT o1.order_id, o2.order_id, o1.order_amount FROM s.Orders o1 \
+                 JOIN s.Orders o2 ON o1.order_id = o2.order_id) AS o"
+            ),
+            vec![1, 1, 1]
+        );
+        // A join reads columns of the union outside the projection chain.
+        assert_eq!(
+            union_widths(&format!(
+                "SELECT customer_name FROM ({union}) AS o \
+                 JOIN s.Customers c ON o.order_customer = c.customer_id"
+            )),
+            vec![5, 5, 5]
+        );
+
+        let plan = initial_plan(
+            &format!("SELECT order_customer, SUM(order_amount) FROM ({union}) AS o GROUP BY 1"),
+            &indices,
+        );
+        assert_eq!(
+            pretty_printers::pp_plan(&plan),
+            "Aggregate\
+            \n  SubqueryAlias\
+            \n    Union, schema: fields:[o.order_customer, o.order_amount], metadata:{}\
+            \n      SubqueryAlias\
+            \n        Scan s.Orders, source: CubeTableLogical, fields: [order_customer, order_amount]\
+            \n      SubqueryAlias\
+            \n        Scan s.Orders, source: CubeTableLogical, fields: [order_customer, order_amount]"
+        );
+    }
 
     #[tokio::test]
     pub async fn test_choose_index() {
@@ -2885,6 +3100,387 @@ pub mod tests {
         );
     }
 
+    /// The limit-pushdown descriptors every `ClusterSend` in the chosen plan carries, as printed
+    /// lines. One line per `ClusterSend`, so a plan with several of them (a nested aggregate, a
+    /// join) shows what each one got.
+    async fn limit_pushdown_of(sql: &str, indices: &TestIndices) -> Vec<String> {
+        limit_pushdown_of_ext(sql, indices, true).await
+    }
+
+    async fn limit_pushdown_of_ext(
+        sql: &str,
+        indices: &TestIndices,
+        limit_pushdown: bool,
+    ) -> Vec<String> {
+        let plan = initial_plan(sql, indices);
+        let plan = choose_index_ext(plan, indices, /* enable_topk */ true, limit_pushdown)
+            .await
+            .unwrap()
+            .0;
+        let mut opts = PPOptions::none();
+        opts.show_limit_pushdown = true;
+        pretty_printers::pp_plan_ext(&plan, &opts)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| l.starts_with("ClusterSend"))
+            .collect()
+    }
+
+    /// A `LIMIT` bounds the rows of the relation it sits on. The worker pushdown lands on the
+    /// aggregate nearest the scan, so it is sound only while that aggregate is the one the limit
+    /// counts the rows of. These are the shapes where it is and is not.
+    #[tokio::test]
+    pub async fn test_limit_pushdown_scope() {
+        let indices = default_indices();
+
+        // Owning aggregate, ORDER BY on the index sort prefix: the limit rides the index.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, sum(order_amount) FROM s.Orders \
+                 GROUP BY 1 ORDER BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]], limit: 10, reverse: false"]
+        );
+
+        // Owning aggregate, ORDER BY on a group column that is not an index prefix: the bounded
+        // worker sort takes over, ordered by the ORDER BY column first then the rest of the key.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, order_customer, sum(order_amount) FROM s.Orders \
+                 GROUP BY 1, 2 ORDER BY 2 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec![
+                "ClusterSend, indices: [[2]], worker_sort: [1 asc nulls last, 0 asc nulls first], worker_fetch: 10"
+            ]
+        );
+
+        // Owning aggregate, bare LIMIT: the total order is the group key in group-by order.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, sum(order_amount) FROM s.Orders GROUP BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]], limit: 10, reverse: false"]
+        );
+
+        // A UNION below the owning aggregate keeps the pushdown: the union of the branches' first
+        // `limit` groups contains the global first `limit`, and the router re-cuts.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, sum(order_amount) FROM \
+                 (SELECT order_id, order_amount FROM s.Orders \
+                  UNION ALL SELECT order_id, order_amount FROM s.Orders) u \
+                 GROUP BY 1 ORDER BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2, 2]], limit: 10, reverse: false"]
+        );
+
+        // Nested aggregate: the limit counts the OUTER aggregate's groups, so bounding the inner
+        // one drops rows the outer one still needs.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, sum(v) FROM \
+                 (SELECT order_id, order_customer, sum(order_amount) v FROM s.Orders \
+                  GROUP BY 1, 2) i \
+                 GROUP BY 1 ORDER BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]]"]
+        );
+
+        // Same with an expression in the inner group key. `group_expr_to_column_names` fails on it,
+        // and the outer aggregate's keys must not be inherited in its place -- the descriptor would
+        // then index the inner aggregate's key by the outer one's positions.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT k, sum(v) FROM \
+                 (SELECT order_id + 1 k, order_customer, sum(order_amount) v FROM s.Orders \
+                  GROUP BY 1, 2) i \
+                 GROUP BY 1 ORDER BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]]"]
+        );
+
+        // An aggregate inside a join branch: the join drops and multiplies rows, so the query's
+        // limit does not bound either input.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT x.order_id, sum(x.v) FROM \
+                 (SELECT order_id, sum(order_amount) v FROM s.Orders GROUP BY 1) x \
+                 JOIN s.Customers c ON x.order_id = c.customer_id \
+                 GROUP BY 1 ORDER BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]]", "ClusterSend, indices: [[0]]",]
+        );
+
+        // An inner LIMIT starts a new scope: the aggregate nearest below it owns that limit, even
+        // though an outer aggregate already claimed an outer one. Bounding the inner aggregate to
+        // its own 5 is sound, so the pushdown stays.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, sum(v) FROM \
+                 (SELECT order_id, sum(order_amount) v FROM s.Orders \
+                  GROUP BY 1 ORDER BY 1 LIMIT 5) i \
+                 GROUP BY 1",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]], limit: 5, reverse: false"]
+        );
+
+        // No aggregate at all: no group key to bound, so no descriptor today either. Pinned so the
+        // scoping change is not mistaken for having removed one.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id FROM s.Orders ORDER BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]]"]
+        );
+
+        // DataFusion drops an ORDER BY inside the aggregate's input before we ever see it, so
+        // there is no inner sort to mistake for the query's order. Pinned so a DataFusion upgrade
+        // that starts keeping it fails here instead of silently flipping `reverse`.
+        for sql in [
+            "SELECT order_id, sum(order_amount) FROM \
+             (SELECT order_id, order_amount FROM s.Orders ORDER BY order_id DESC) i \
+             GROUP BY 1 ORDER BY 1 ASC LIMIT 10",
+            "SELECT order_id, sum(order_amount) FROM \
+             (SELECT order_id, order_amount FROM s.Orders ORDER BY order_id ASC) i \
+             GROUP BY 1 ORDER BY 1 ASC LIMIT 10",
+            "SELECT order_id, sum(order_amount) FROM \
+             (SELECT order_id, order_amount FROM s.Orders) i \
+             GROUP BY 1 ORDER BY 1 ASC LIMIT 10",
+        ] {
+            assert_eq!(
+                limit_pushdown_of(sql, &indices).await,
+                vec!["ClusterSend, indices: [[2]], limit: 10, reverse: false"],
+                "{}",
+                sql
+            );
+        }
+
+        // An inner LIMIT starts a new scope, so the outer ORDER BY DESC does not reach the inner
+        // relation -- reading its index from the tail on account of an order that describes a
+        // different relation.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, sum(v) FROM \
+                 (SELECT order_id, order_customer, sum(order_amount) v FROM s.Orders \
+                  GROUP BY 1, 2 LIMIT 5) i \
+                 GROUP BY 1 ORDER BY order_id DESC LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]], limit: 5, reverse: false"]
+        );
+
+        // The toggle has to actually remove the descriptor. Comparing results with it on and off
+        // cannot show that: they stay equal when the flag is ignored entirely, which is exactly how
+        // a newly threaded parameter fails.
+        assert_eq!(
+            limit_pushdown_of_ext(
+                "SELECT order_id, sum(order_amount) FROM s.Orders \
+                 GROUP BY 1 ORDER BY 1 LIMIT 10",
+                &indices,
+                false
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]]"]
+        );
+        assert_eq!(
+            limit_pushdown_of_ext(
+                "SELECT order_id, order_customer, sum(order_amount) FROM s.Orders \
+                 GROUP BY 1, 2 ORDER BY 2 LIMIT 10",
+                &indices,
+                false
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]]"]
+        );
+
+        // DISTINCT over a UNION feeding an outer aggregate -- the CORE-815 key-grid shape. Already
+        // clean here; pinned so it stays clean.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT m, count(*) FROM \
+                 (SELECT DISTINCT order_id, order_customer m FROM \
+                  (SELECT order_id, order_customer FROM s.Orders \
+                   UNION ALL SELECT order_id, order_customer FROM s.Orders) u) d \
+                 GROUP BY 1 ORDER BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2, 2]]"]
+        );
+    }
+
+    /// A bare `LIMIT` over plain rows is satisfied by any `limit` rows, so every worker may stop at
+    /// `limit` (plus the offset) of its own.
+    #[tokio::test]
+    pub async fn test_limit_pushdown_without_order_by_and_group_by() {
+        let indices = default_indices();
+
+        assert_eq!(
+            limit_pushdown_of("SELECT * FROM s.Orders LIMIT 10", &indices).await,
+            vec!["ClusterSend, indices: [[2]], limit: 10, reverse: false"]
+        );
+
+        assert_eq!(
+            limit_pushdown_of("SELECT * FROM s.Orders LIMIT 10 OFFSET 5", &indices).await,
+            vec!["ClusterSend, indices: [[2]], limit: 15, reverse: false"]
+        );
+
+        // DataFusion copies the limit into every UNION branch, so each one is cut on its own.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, order_amount FROM \
+                 (SELECT * FROM s.Orders UNION ALL SELECT * FROM s.Orders) u LIMIT 10",
+                &indices
+            )
+            .await,
+            vec![
+                "ClusterSend, indices: [[2]], limit: 10, reverse: false",
+                "ClusterSend, indices: [[2]], limit: 10, reverse: false"
+            ]
+        );
+
+        // The filter travels to the workers below the fetch, so the cut counts matching rows.
+        let plan = initial_plan(
+            "SELECT * FROM s.Orders WHERE order_customer = 1 LIMIT 10",
+            &indices,
+        );
+        let plan = choose_index(plan, &indices).await.unwrap().0;
+        let mut opts = PPOptions::none();
+        opts.show_limit_pushdown = true;
+        let lines = pretty_printers::pp_plan_ext(&plan, &opts)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect::<Vec<_>>();
+        let send = lines
+            .iter()
+            .position(|l| l.starts_with("ClusterSend"))
+            .unwrap();
+        let filter = lines.iter().position(|l| l.starts_with("Filter")).unwrap();
+        assert!(lines[send].ends_with("limit: 10, reverse: false"));
+        assert!(send < filter, "{:#?}", lines);
+
+        // The router sorts all rows before it cuts, so a per-worker cut would drop some of them.
+        for sql in [
+            "SELECT * FROM s.Orders ORDER BY order_amount LIMIT 10",
+            "SELECT * FROM s.Orders ORDER BY order_amount + 1 LIMIT 10",
+            "SELECT * FROM s.Orders ORDER BY order_id ASC, order_customer DESC LIMIT 10",
+        ] {
+            assert_eq!(
+                limit_pushdown_of(sql, &indices).await,
+                vec!["ClusterSend, indices: [[2]]"],
+                "{}",
+                sql
+            );
+        }
+
+        // An inner LIMIT below an ORDER BY has to produce all of its own rows for the sort to pick
+        // from, however few the outer limit keeps.
+        for sql in [
+            "SELECT * FROM (SELECT * FROM s.Orders LIMIT 100 OFFSET 50) i \
+             ORDER BY order_amount LIMIT 10",
+            "SELECT * FROM (SELECT * FROM s.Orders LIMIT 100 OFFSET 50) i \
+             ORDER BY order_amount + 1 LIMIT 10",
+        ] {
+            assert_eq!(
+                limit_pushdown_of(sql, &indices).await,
+                vec!["ClusterSend, indices: [[2]], limit: 150, reverse: false"],
+                "{}",
+                sql
+            );
+        }
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT * FROM (SELECT order_id, sum(order_amount) v FROM s.Orders \
+                 GROUP BY 1 LIMIT 100 OFFSET 50) i ORDER BY v LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]], limit: 150, reverse: false"]
+        );
+
+        // Same for a filter or an aggregate between the two limits: the inner one keeps its own
+        // row count, and the outer predicate says nothing about the rows below it.
+        for sql in [
+            "SELECT * FROM (SELECT * FROM s.Orders LIMIT 100) i WHERE order_amount > 5 LIMIT 10",
+            "SELECT order_id, sum(order_amount) FROM (SELECT * FROM s.Orders LIMIT 100) i \
+             GROUP BY 1 LIMIT 10",
+            "SELECT order_id, sum(order_amount) FROM (SELECT * FROM s.Orders LIMIT 100) i \
+             WHERE order_customer = 1 GROUP BY 1 LIMIT 10",
+        ] {
+            assert_eq!(
+                limit_pushdown_of(sql, &indices).await,
+                vec!["ClusterSend, indices: [[2]], limit: 100, reverse: false"],
+                "{}",
+                sql
+            );
+        }
+        // Nothing but projections in between: the tighter limit wins.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id FROM (SELECT * FROM s.Orders LIMIT 100) i LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]], limit: 10, reverse: false"]
+        );
+
+        // The limit counts the rows of the aggregate, not of the scan below it.
+        for sql in [
+            "SELECT count(*) FROM s.Orders LIMIT 10",
+            "SELECT order_id + 1, sum(order_amount) FROM s.Orders GROUP BY 1 LIMIT 10",
+            "SELECT DISTINCT order_amount FROM s.Orders LIMIT 10",
+        ] {
+            let pushdown = limit_pushdown_of(sql, &indices).await;
+            assert_eq!(pushdown.len(), 1, "{}", sql);
+            assert!(!pushdown[0].contains("limit:"), "{}: {:?}", sql, pushdown);
+        }
+
+        // Neither side of a join is bounded by the limit on its output.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT * FROM s.Orders o JOIN s.Customers c \
+                 ON o.order_customer = c.customer_id LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[3], [0]]"]
+        );
+
+        // An aggregate grouped by the index sort prefix owns the limit and rides the index.
+        assert_eq!(
+            limit_pushdown_of(
+                "SELECT order_id, sum(order_amount) FROM s.Orders GROUP BY 1 LIMIT 10",
+                &indices
+            )
+            .await,
+            vec!["ClusterSend, indices: [[2]], limit: 10, reverse: false"]
+        );
+
+        assert_eq!(
+            limit_pushdown_of_ext("SELECT * FROM s.Orders LIMIT 10", &indices, false).await,
+            vec!["ClusterSend, indices: [[2]]"]
+        );
+    }
+
     fn default_indices() -> TestIndices {
         make_test_indices(false)
     }
@@ -3079,6 +3675,13 @@ pub mod tests {
     }
 
     fn initial_plan(s: &str, i: &TestIndices) -> LogicalPlan {
+        QueryPlannerImpl::make_execution_context(SessionConfig::new())
+            .state()
+            .optimize(&unoptimized_plan(s, i))
+            .unwrap()
+    }
+
+    fn unoptimized_plan(s: &str, i: &TestIndices) -> LogicalPlan {
         let statement = match CubeStoreParser::new(s, None)
             .unwrap()
             .parse_statement()
@@ -3088,12 +3691,8 @@ pub mod tests {
             other => panic!("not a statement, actual {:?}", other),
         };
 
-        let plan = SqlToRel::new_with_options(i, sql_to_rel_options())
+        SqlToRel::new_with_options(i, sql_to_rel_options())
             .statement_to_plan(DFStatement::Statement(Box::new(statement)))
-            .unwrap();
-        QueryPlannerImpl::make_execution_context(SessionConfig::new())
-            .state()
-            .optimize(&plan)
             .unwrap()
     }
 

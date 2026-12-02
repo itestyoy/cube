@@ -3,7 +3,7 @@ import { OracleQuery } from '../../src/adapter/OracleQuery';
 import { prepareJsCompiler } from './PrepareCompiler';
 
 describe('OracleQuery', () => {
-  const { compiler, joinGraph, cubeEvaluator } = prepareJsCompiler(`
+  const compilers = prepareJsCompiler(`
     cube(\`visitors\`, {
       sql: \`
       select * from visitors
@@ -112,9 +112,9 @@ describe('OracleQuery', () => {
     `, { adapter: 'oracle' });
 
   it('basic query without subqueries', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.count'
       ],
@@ -136,9 +136,9 @@ describe('OracleQuery', () => {
   });
 
   it('does not use AS keyword in subquery aliases with single rolling window', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.count',
         'visitors.unboundedCount'
@@ -159,14 +159,15 @@ describe('OracleQuery', () => {
     expect(sql).not.toMatch(/\bas\s+q_\d+/);
     
     // Should have q_0 alias (with space around it, indicating no AS).
-    // The native planner quotes the alias ("q_0").
-    expect(sql).toMatch(/\)\s+"?q_0"?/);
+    // The native planner quotes the alias ("q_0") and may reference the
+    // source as a bare CTE name after trivial-subquery collapse.
+    expect(sql).toMatch(/[)\w]\s+"?q_0"?/);
   });
 
   it('does not use AS keyword with multiple rolling window measures (YoY scenario)', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.thisPeriod',
         'visitors.priorPeriod'
@@ -191,13 +192,13 @@ describe('OracleQuery', () => {
     expect(sql).not.toMatch(/\bas\s+q_\d+/);
     
     // Verify pattern is ) q_X not ) AS q_X (the native planner quotes the alias)
-    expect(sql).toMatch(/\)\s+"?q_\d+"?/);
+    expect(sql).toMatch(/[)\w]\s+"?q_\d+"?/);
   });
 
   it('does not use AS keyword in INNER JOIN subqueries', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       dimensions: [
         'SalesManagers.id',
         'SalesManagers.dealsAmount'
@@ -216,9 +217,9 @@ describe('OracleQuery', () => {
   });
 
   it('uses FETCH NEXT syntax instead of LIMIT', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.count'
       ],
@@ -235,10 +236,40 @@ describe('OracleQuery', () => {
     expect(sql).not.toContain('LIMIT');
   });
 
-  it('uses FETCH NEXT syntax with subqueries and rolling windows', async () => {
-    await compiler.compile();
+  it('renders rowLimit: 0 as FETCH NEXT 0 ROWS ONLY', async () => {
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
+      measures: [
+        'visitors.count'
+      ],
+      timezone: 'UTC',
+      rowLimit: 0
+    });
+
+    const sql = query.buildSqlAndParams()[0];
+
+    expect(sql).toContain('FETCH NEXT 0 ROWS ONLY');
+    // A truthy check on rowLimit used to fall back to the default limit here
+    expect(sql).not.toContain('10000');
+    expect(query.groupByDimensionLimit()).toEqual(' FETCH NEXT 0 ROWS ONLY');
+  });
+
+  it('keeps the documented null policy for rowLimit', async () => {
+    await compilers.compile();
+
+    const newQuery = (rowLimit?: number | null) => compilers.createQuery(OracleQuery, { measures: ['visitors.count'], timezone: 'UTC', ...(rowLimit === undefined ? {} : { rowLimit }) });
+
+    // An absent rowLimit keeps the historical default, an explicit null means no limit
+    expect(newQuery().groupByDimensionLimit()).toEqual(' FETCH NEXT 10000 ROWS ONLY');
+    expect(newQuery(null).groupByDimensionLimit()).toEqual('');
+    expect(newQuery(0).groupByDimensionLimit()).toEqual(' FETCH NEXT 0 ROWS ONLY');
+  });
+
+  it('uses FETCH NEXT syntax with subqueries and rolling windows', async () => {
+    await compilers.compile();
+
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.thisPeriod',
         'visitors.priorPeriod'
@@ -265,9 +296,9 @@ describe('OracleQuery', () => {
   });
 
   it('does not use AS keyword with comma-separated subqueries', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.thisPeriod',
         'visitors.priorPeriod'
@@ -280,8 +311,8 @@ describe('OracleQuery', () => {
 
     // Should have multiple subquery aliases without AS (the native planner
     // quotes the aliases and joins subqueries explicitly rather than with commas).
-    expect(sql).toMatch(/\)\s+"?q_0"?/);
-    expect(sql).toMatch(/\)\s+"?q_1"?/);
+    expect(sql).toMatch(/[)\w]\s+"?q_0"?/);
+    expect(sql).toMatch(/[)\w]\s+"?q_1"?/);
     
     // Should NOT have AS before q_ aliases
     expect(sql).not.toMatch(/\bAS\s+q_\d+/i);
@@ -289,9 +320,9 @@ describe('OracleQuery', () => {
   });
 
   it('group by dimensions not indexes', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.count'
       ],
@@ -310,9 +341,9 @@ describe('OracleQuery', () => {
   });
 
   it('handles time dimension without granularity in filter', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.count'
       ],
@@ -332,9 +363,9 @@ describe('OracleQuery', () => {
   });
 
   it('handles time dimension with granularity in SELECT and GROUP BY', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.count'
       ],
@@ -360,9 +391,9 @@ describe('OracleQuery', () => {
   });
 
   it('uses Oracle-specific interval arithmetic', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+    const query = compilers.createQuery(OracleQuery, {
       measures: [
         'visitors.thisPeriod',
         'visitors.priorPeriod'
@@ -385,8 +416,8 @@ describe('OracleQuery', () => {
 
   describe('addInterval', () => {
     it('adds year interval using ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -395,8 +426,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds multiple years using ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -405,8 +436,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds month interval using ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -415,8 +446,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds multiple months using ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -425,8 +456,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds quarter interval using ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -435,8 +466,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds multiple quarters using ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -445,8 +476,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds day interval using NUMTODSINTERVAL', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -455,8 +486,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds multiple days using NUMTODSINTERVAL', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -465,8 +496,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds hour interval using NUMTODSINTERVAL', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -475,8 +506,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds multiple hours using NUMTODSINTERVAL', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -485,8 +516,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds minute interval using NUMTODSINTERVAL', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -495,8 +526,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds multiple minutes using NUMTODSINTERVAL', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -505,8 +536,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds second interval using NUMTODSINTERVAL', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -515,8 +546,8 @@ describe('OracleQuery', () => {
     });
 
     it('adds multiple seconds using NUMTODSINTERVAL', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -525,8 +556,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines year and month into single ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -535,8 +566,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines quarter and month into single ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -545,8 +576,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines year, quarter, and month into single ADD_MONTHS', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -555,8 +586,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines day and hour intervals', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -565,8 +596,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines hour, minute, and second intervals', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -575,8 +606,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines month-based and day-based intervals', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -585,8 +616,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines all interval types', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -595,8 +626,8 @@ describe('OracleQuery', () => {
     });
 
     it('handles complex date expressions', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -607,8 +638,8 @@ describe('OracleQuery', () => {
 
   describe('subtractInterval', () => {
     it('subtracts year interval using ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -617,8 +648,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts multiple years using ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -627,8 +658,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts month interval using ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -637,8 +668,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts multiple months using ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -647,8 +678,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts quarter interval using ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -657,8 +688,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts multiple quarters using ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -667,8 +698,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts day interval using NUMTODSINTERVAL subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -677,8 +708,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts multiple days using NUMTODSINTERVAL subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -687,8 +718,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts hour interval using NUMTODSINTERVAL subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -697,8 +728,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts multiple hours using NUMTODSINTERVAL subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -707,8 +738,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts minute interval using NUMTODSINTERVAL subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -717,8 +748,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts multiple minutes using NUMTODSINTERVAL subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -727,8 +758,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts second interval using NUMTODSINTERVAL subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -737,8 +768,8 @@ describe('OracleQuery', () => {
     });
 
     it('subtracts multiple seconds using NUMTODSINTERVAL subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -747,8 +778,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines year and month into single ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -757,8 +788,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines quarter and month into single ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -767,8 +798,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines year, quarter, and month into single ADD_MONTHS with negative value', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -777,8 +808,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines day and hour intervals with subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -787,8 +818,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines hour, minute, and second intervals with subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -797,8 +828,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines month-based and day-based intervals with subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -807,8 +838,8 @@ describe('OracleQuery', () => {
     });
 
     it('combines all interval types with subtraction', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -817,8 +848,8 @@ describe('OracleQuery', () => {
     });
 
     it('handles complex date expressions', async () => {
-      await compiler.compile();
-      const query = new OracleQuery({ joinGraph, cubeEvaluator, compiler }, {
+      await compilers.compile();
+      const query = compilers.createQuery(OracleQuery, {
         measures: ['visitors.count'],
         timezone: 'UTC'
       });
@@ -828,22 +859,19 @@ describe('OracleQuery', () => {
   });
 
   it('generates TO_TIMESTAMP_TZ with millisecond precision for date range filters', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery(
-      { joinGraph, cubeEvaluator, compiler },
-      {
-        measures: ['visitors.count'],
-        timeDimensions: [
-          {
-            dimension: 'visitors.createdAt',
-            dateRange: ['2024-02-01', '2024-02-02'],
-            granularity: 'day'
-          }
-        ],
-        timezone: 'UTC'
-      }
-    );
+    const query = compilers.createQuery(OracleQuery, {
+      measures: ['visitors.count'],
+      timeDimensions: [
+        {
+          dimension: 'visitors.createdAt',
+          dateRange: ['2024-02-01', '2024-02-02'],
+          granularity: 'day'
+        }
+      ],
+      timezone: 'UTC'
+    });
 
     const [sql, params] = query.buildSqlAndParams();
 
@@ -857,22 +885,19 @@ describe('OracleQuery', () => {
   });
 
   it('generates TRUNC function for day granularity grouping', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery(
-      { joinGraph, cubeEvaluator, compiler },
-      {
-        measures: ['visitors.count'],
-        timeDimensions: [
-          {
-            dimension: 'visitors.createdAt',
-            dateRange: ['2024-01-01', '2024-01-31'],
-            granularity: 'day'
-          }
-        ],
-        timezone: 'UTC'
-      }
-    );
+    const query = compilers.createQuery(OracleQuery, {
+      measures: ['visitors.count'],
+      timeDimensions: [
+        {
+          dimension: 'visitors.createdAt',
+          dateRange: ['2024-01-01', '2024-01-31'],
+          granularity: 'day'
+        }
+      ],
+      timezone: 'UTC'
+    });
 
     const [sql, params] = query.buildSqlAndParams();
 
@@ -883,22 +908,19 @@ describe('OracleQuery', () => {
   });
 
   it('generates TRUNC function for month granularity grouping', async () => {
-    await compiler.compile();
+    await compilers.compile();
 
-    const query = new OracleQuery(
-      { joinGraph, cubeEvaluator, compiler },
-      {
-        measures: ['visitors.count'],
-        timeDimensions: [
-          {
-            dimension: 'visitors.createdAt',
-            dateRange: ['2024-01-01', '2024-12-31'],
-            granularity: 'month'
-          }
-        ],
-        timezone: 'UTC'
-      }
-    );
+    const query = compilers.createQuery(OracleQuery, {
+      measures: ['visitors.count'],
+      timeDimensions: [
+        {
+          dimension: 'visitors.createdAt',
+          dateRange: ['2024-01-01', '2024-12-31'],
+          granularity: 'month'
+        }
+      ],
+      timezone: 'UTC'
+    });
 
     const [sql, params] = query.buildSqlAndParams();
 

@@ -19,20 +19,26 @@ import {
   getRealType,
   hasPreAggregationsEnvVars,
   internalExceptions,
+  INVALID_REQUEST_ID_MESSAGE,
+  isValidRequestId,
+  memoizeByObject,
+  pinPreAggregationsSchema,
+  releasePreAggregationsSchemaPin,
   track,
   FileRepository,
   SchemaFileRepository,
+  withLogRedaction,
 } from '@cubejs-backend/shared';
 
-import type { Application as ExpressApplication } from 'express';
+import type { Application as ExpressApplication, Response as ExpressResponse, NextFunction as ExpressNextFunction } from 'express';
 
 import { BaseDriver, DriverFactoryByDataSource } from '@cubejs-backend/query-orchestrator';
-import type { SubscriptionServer, WebSocketSendMessageFn } from '@cubejs-backend/api-gateway';
+import type { Request as ApiGatewayRequest, SubscriptionServer, WebSocketSendMessageFn } from '@cubejs-backend/api-gateway';
 
 import { RefreshScheduler, ScheduledRefreshOptions } from './RefreshScheduler';
 import { OrchestratorApi, OrchestratorApiOptions } from './OrchestratorApi';
 import { CompilerApi, type CompilerApiOptions } from './CompilerApi';
-import { DevServer } from './DevServer';
+import type { DevServer } from './DevServer';
 import { PostgresLogTransport } from './PostgresLogTransport';
 import { agentCollect } from './agentCollect';
 import { OrchestratorStorage } from './OrchestratorStorage';
@@ -53,6 +59,7 @@ import type {
   ContextToAppIdFn,
   DatabaseType,
   DbTypeInternalFn,
+  DbTypeInternalContext,
   ExternalDbTypeFn,
   OrchestratorOptionsFn,
   OrchestratorInitedOptions,
@@ -63,6 +70,7 @@ import type {
   DriverConfig,
   ScheduledRefreshTimeZonesFn,
   ContextToCubeStoreRouterIdFn,
+  ContextToPreAggregationOrchestratorIdFn,
   LoggerFnParams,
 } from './types';
 import {
@@ -131,6 +139,13 @@ export class CubejsServerCore {
 
   protected readonly orchestratorStorage: OrchestratorStorage = new OrchestratorStorage();
 
+  /**
+   * In-flight orchestrator api builds, by id. Concurrent callers of a cold id must
+   * share one build: `OrchestratorStorage` releases a replaced entry, so a second
+   * build closes the Cube Store connection of the api the first caller is using.
+   */
+  protected readonly buildingOrchestratorApis: Map<string, Promise<OrchestratorApi>> = new Map();
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   protected repositoryFactory: ((context: RequestContext) => SchemaFileRepository) | (() => FileRepository);
 
@@ -144,7 +159,15 @@ export class CubejsServerCore {
 
   protected readonly contextToCubeStoreRouterId: ContextToCubeStoreRouterIdFn | null;
 
+  protected readonly contextToPreAggregationOrchestratorId: ContextToPreAggregationOrchestratorIdFn;
+
   protected readonly preAggregationsSchema: PreAggregationsSchemaFn;
+
+  /**
+   * This instance's share of the process-wide pre-aggregation schema pin, when it took
+   * one. Undefined when it did not, or once shutdown has released it.
+   */
+  private heldPreAggregationsSchemaPin: symbol | undefined;
 
   protected readonly scheduledRefreshTimeZones: ScheduledRefreshTimeZonesFn;
 
@@ -187,10 +210,18 @@ export class CubejsServerCore {
   ) {
     this.coreServerVersion = version;
 
-    this.logger = opts.logger || createLogger(
-      process.env.NODE_ENV === 'production',
+    // Same resolution the gateway and OptsHandler do, so a `devServer: true` embedder
+    // gets the dev logger and unredacted SQL, and a `devServer: false` one gets neither
+    // from the env var alone
+    const devMode = opts.devServer ?? getEnv('devMode');
+
+    const logger = opts.logger || createLogger(
+      !devMode,
       getEnv('logLevel'),
     );
+    // Wraps the log sink only: the agent and telemetry wrappers installed below
+    // sit outside it and forward the original params
+    this.logger = getEnv('logRedaction', devMode) ? withLogRedaction(logger) : logger;
 
     this.optsHandler = new OptsHandler(this, opts, systemOptions);
     this.options = this.optsHandler.getCoreInitializedOptions();
@@ -212,8 +243,10 @@ export class CubejsServerCore {
       dispose: (v) => v.dispose(),
     });
 
+    // A request reaches the context functions through many code paths, while they can be costly
+    // user code, so each runs once per request context
     if (this.options.contextToAppId) {
-      this.contextToAppId = this.options.contextToAppId;
+      this.contextToAppId = memoizeByObject(this.options.contextToAppId);
       this.standalone = false;
     }
 
@@ -223,8 +256,13 @@ export class CubejsServerCore {
       throw new Error('contextToDataSourceId has been deprecated and removed. Use contextToOrchestratorId instead.');
     }
 
-    this.contextToOrchestratorId = this.options.contextToOrchestratorId || (() => 'STANDALONE');
-    this.contextToCubeStoreRouterId = this.options.contextToCubeStoreRouterId;
+    this.contextToOrchestratorId = this.options.contextToOrchestratorId
+      ? memoizeByObject(this.options.contextToOrchestratorId)
+      : () => 'STANDALONE';
+    this.contextToCubeStoreRouterId = this.options.contextToCubeStoreRouterId
+      ? memoizeByObject(this.options.contextToCubeStoreRouterId)
+      : this.options.contextToCubeStoreRouterId;
+    this.contextToPreAggregationOrchestratorId = this.resolveContextToPreAggregationOrchestratorId();
 
     // proactively free up old cache values occasionally
     if (this.options.maxCompilerCacheKeepAlive) {
@@ -278,7 +316,10 @@ export class CubejsServerCore {
     }
 
     if (this.options.devServer) {
-      this.devServer = new DevServer(this, {
+      // Required on demand: DevServer pulls in Babel through the schema converters
+      // eslint-disable-next-line global-require,@typescript-eslint/no-require-imports
+      const { DevServer: DevServerClass } = require('./DevServer') as typeof import('./DevServer');
+      this.devServer = new DevServerClass(this, {
         dockerVersion: getEnv('dockerImageVersion'),
         externalDbTypeFn: this.contextToExternalDbType,
         isReadyForQueryProcessing: this.isReadyForQueryProcessing.bind(this)
@@ -297,7 +338,7 @@ export class CubejsServerCore {
           msg === 'Cube SQL Error'
         ) {
           const props = {
-            error: params.error,
+            error: params.redactedError ?? params.error,
             ...(params.apiType ? { apiType: params.apiType } : {}),
             ...(params.protocol ? { protocol: params.protocol } : {}),
             ...(params.appName ? { appName: params.appName } : {}),
@@ -326,7 +367,7 @@ export class CubejsServerCore {
           }
         } else if (msg === 'Cube SQL Error') {
           const props = {
-            error: params.error,
+            error: params.redactedError ?? params.error,
             apiType: params.apiType,
             protocol: params.protocol,
             ...(params.appName ? { appName: params.appName } : {}),
@@ -348,6 +389,13 @@ export class CubejsServerCore {
       }
 
       this.event('Server Start');
+    }
+
+    // Last in the constructor, so anything that throws above takes no pin; shutdown
+    // releases it
+    if (typeof this.options.preAggregationsSchema === 'string') {
+      this.heldPreAggregationsSchemaPin =
+        pinPreAggregationsSchema(this.options.preAggregationsSchema);
     }
   }
 
@@ -478,7 +526,7 @@ export class CubejsServerCore {
     } else {
       app.get('/', (req, res) => {
         res.status(200)
-          .send('<html><body>Cube.js server is running in production mode. <a href="https://cube.dev/docs/deployment/production-checklist">Learn more about production mode</a>.</body></html>');
+          .send('<html><body>Cube server is running in production mode. <a href="https://docs.cube.dev/cube-core/deployment#production-checklist">Learn more about production mode</a>.</body></html>');
       });
     }
   }
@@ -505,6 +553,7 @@ export class CubejsServerCore {
       this.logger,
       {
         standalone: this.standalone,
+        devServer: this.options.devServer,
         dataSourceStorage: this.orchestratorStorage,
         basePath: this.options.basePath,
         contextRejectionMiddleware: this.contextRejectionMiddleware.bind(this),
@@ -537,7 +586,7 @@ export class CubejsServerCore {
     return new ApiGateway(apiSecret, getCompilerApi, getOrchestratorApi, logger, options);
   }
 
-  protected async contextRejectionMiddleware(req, res, next) {
+  protected async contextRejectionMiddleware(req: ApiGatewayRequest, res: ExpressResponse, next: ExpressNextFunction) {
     if (!this.standalone) {
       const result = await this.contextAcceptor.shouldAcceptHttp(req.context);
       if (!result.accepted) {
@@ -560,12 +609,12 @@ export class CubejsServerCore {
       compilerApi = this.createCompilerApi(
         this.repositoryFactory(context),
         {
-          dbType: async (dataSourceContext) => {
+          dbType: async (dataSourceContext: DbTypeInternalContext) => {
             const dbType = await this.contextToDbType({ ...context, ...dataSourceContext });
             return dbType;
           },
           externalDbType: this.contextToExternalDbType(context),
-          dialectClass: (dialectContext) => (
+          dialectClass: (dialectContext: { dataSource: string; dbType: string }) => (
             this.options.dialectFactory &&
             this.options.dialectFactory({ ...context, ...dialectContext })
           ),
@@ -577,6 +626,7 @@ export class CubejsServerCore {
           allowJsDuplicatePropsInSchema: this.options.allowJsDuplicatePropsInSchema,
           allowNodeRequire: this.options.allowNodeRequire,
           fastReload: this.options.fastReload,
+          onCompiled: () => this.evictCompilersOverMemberBudget(appId),
         },
       );
 
@@ -587,10 +637,77 @@ export class CubejsServerCore {
     return compilerApi;
   }
 
+  /**
+   * Never evicts `keepAppId`, nor the last model holding members, whatever its size:
+   * a model alone over budget would otherwise recompile on every request.
+   */
+  protected evictCompilersOverMemberBudget(keepAppId: string): void {
+    const budget = this.options.maxCompiledMembers;
+
+    if (!budget) {
+      return;
+    }
+
+    let total = 0;
+    let models = 0;
+
+    for (const api of this.compilerCache.values()) {
+      total += api.compiledMemberCount;
+      models += api.compiledMemberCount ? 1 : 0;
+    }
+
+    if (total <= budget) {
+      return;
+    }
+
+    const evicted: string[] = [];
+
+    // rkeys() walks least-recently-used first, so the models that go are the
+    // ones longest unused. peek() rather than get(), which would mark the
+    // model as freshly used and reorder the very list being walked.
+    for (const appId of [...this.compilerCache.rkeys()]) {
+      if (total <= budget) {
+        break;
+      }
+
+      const api = appId === keepAppId ? undefined : this.compilerCache.peek(appId);
+
+      // A model still compiling has no member count yet. Dropping one frees
+      // nothing, and disposing a compile in flight only makes its tenant
+      // start over -- so skip anything with nothing to free.
+      if (api?.compiledMemberCount) {
+        // The floor `keepAppId` gives fails when that app is no longer cached,
+        // e.g. an evicted instance recompiling. Walking LRU first, this keeps
+        // the most recently used model.
+        if (models <= 1) {
+          break;
+        }
+
+        total -= api.compiledMemberCount;
+        models -= 1;
+        this.compilerCache.delete(appId);
+        evicted.push(appId);
+      }
+    }
+
+    if (evicted.length) {
+      this.logger('Compiler cache member budget exceeded', {
+        budget,
+        membersAfterEviction: total,
+        evictedAppIds: evicted.length,
+        compiledAppIds: this.compilerCache.size,
+      });
+    }
+  }
+
   public async resetInstanceState() {
     await this.orchestratorStorage.releaseConnections();
 
     this.orchestratorStorage.clear();
+    // A build still in flight would otherwise keep handing its pre-reset api --
+    // built from the pre-reset context and the env this is about to reload -- to
+    // every caller arriving until it settles.
+    this.buildingOrchestratorApis.clear();
     this.compilerCache.clear();
 
     this.reloadEnvVariables();
@@ -601,6 +718,18 @@ export class CubejsServerCore {
     this.startScheduledRefreshTimer();
   }
 
+  protected resolveContextToPreAggregationOrchestratorId(): ContextToPreAggregationOrchestratorIdFn {
+    if (this.options.contextToPreAggregationOrchestratorId) {
+      return memoizeByObject(this.options.contextToPreAggregationOrchestratorId);
+    }
+
+    if (this.contextToCubeStoreRouterId && getEnv('preAggregationsOrchestratorIdFromRouter')) {
+      return this.contextToCubeStoreRouterId;
+    }
+
+    return this.contextToOrchestratorId;
+  }
+
   public async getOrchestratorApi(context: RequestContext): Promise<OrchestratorApi> {
     const orchestratorId = await this.contextToOrchestratorId(context);
 
@@ -608,6 +737,31 @@ export class CubejsServerCore {
       return this.orchestratorStorage.get(orchestratorId);
     }
 
+    const building = this.buildingOrchestratorApis.get(orchestratorId);
+
+    if (building) {
+      return building;
+    }
+
+    // Registered before the first `await` in the build, so nothing can interleave
+    // between the miss above and this line.
+    const pending = this.buildOrchestratorApi(orchestratorId, context)
+      .finally(() => {
+        // Dropped once settled: a success is in the cache by now, and a failure must
+        // not become the cached answer for this id. Identity-checked because
+        // `resetInstanceState()` clears the map mid-build, after which the entry
+        // belongs to a later caller's build rather than to this one.
+        if (this.buildingOrchestratorApis.get(orchestratorId) === pending) {
+          this.buildingOrchestratorApis.delete(orchestratorId);
+        }
+      });
+
+    this.buildingOrchestratorApis.set(orchestratorId, pending);
+
+    return pending;
+  }
+
+  protected async buildOrchestratorApi(orchestratorId: string, context: RequestContext): Promise<OrchestratorApi> {
     /**
      * Hash table to store promises which will be resolved with the
      * datasource drivers. DriverFactoryByDataSource function is closure
@@ -619,6 +773,12 @@ export class CubejsServerCore {
 
     const contextToDbType: DbTypeInternalFn = this.contextToDbType.bind(this);
     const externalDbType = this.contextToExternalDbType(context);
+    // An orchestrator is cached by its own id, so its pre-aggregation id comes from
+    // the context that built it, as its other per-context options do
+    const preAggregationOrchestratorId = `${await this.contextToPreAggregationOrchestratorId(context)}`;
+    // Every query asks for the type of its data source, and the default `dbType` calls
+    // `driverFactory` to answer, but the answer depends only on this orchestrator's context
+    const dbTypeByDataSource = new Map<string, ReturnType<DbTypeInternalFn>>();
 
     // orchestrator options can be empty, if user didn't define it.
     // so we are adding default and configuring queues concurrency.
@@ -732,13 +892,24 @@ export class CubejsServerCore {
             }
           })();
         }),
-        contextToDbType: async (dataSource) => contextToDbType({
-          ...context,
-          dataSource
-        }),
+        contextToDbType: (dataSource) => {
+          let dbType = dbTypeByDataSource.get(dataSource);
+          if (!dbType) {
+            dbType = Promise.resolve(contextToDbType({ ...context, dataSource }));
+            dbTypeByDataSource.set(dataSource, dbType);
+            dbType.catch(() => dbTypeByDataSource.delete(dataSource));
+          }
+          return dbType;
+        },
         // speedup with cache
         contextToExternalDbType: () => externalDbType,
         redisPrefix: orchestratorId,
+        // Set whenever a pre-aggregation id is configured, even one equal to this orchestrator's,
+        // so it waits for the others sharing it. Unset by default, so `orchestratorOptions.redisPrefix`
+        // still keys the pre-aggregation queues and caches
+        preAggregationsRedisPrefix: this.contextToPreAggregationOrchestratorId !== this.contextToOrchestratorId
+          ? preAggregationOrchestratorId
+          : undefined,
         skipExternalCacheAndQueue: externalDbType === 'cubestore',
         cacheAndQueueDriver: this.options.cacheAndQueueDriver,
         ...orchestratorOptions,
@@ -750,7 +921,7 @@ export class CubejsServerCore {
     return orchestratorApi;
   }
 
-  protected createCompilerApi(repository, options: Record<string, any> = {}) {
+  protected createCompilerApi(repository: SchemaFileRepository, options: Record<string, any> = {}) {
     return new CompilerApi(
       repository,
       options.dbType || this.options.dbType,
@@ -770,6 +941,7 @@ export class CubejsServerCore {
           this.options.allowUngroupedWithoutPrimaryKey ||
           getEnv('allowUngroupedWithoutPrimaryKey'),
       convertTzForRawTimeDimension: getEnv('convertTzForRawTimeDimension'),
+      localRefreshKey: getEnv('refreshKeyLocalTime'),
       compileContext: options.context,
       dialectClass: options.dialectClass,
       externalDialectClass: options.externalDialectClass,
@@ -781,6 +953,7 @@ export class CubejsServerCore {
       compilerCacheSize: this.options.compilerCacheSize || 250,
       maxCompilerCacheKeepAlive: this.options.maxCompilerCacheKeepAlive,
       updateCompilerCacheKeepAlive: this.options.updateCompilerCacheKeepAlive,
+      onCompiled: options.onCompiled,
     };
   }
 
@@ -798,7 +971,7 @@ export class CubejsServerCore {
   /**
    * @internal Please don't use this method directly, use refreshTimer
    */
-  public handleScheduledRefreshInterval = async (options) => {
+  public handleScheduledRefreshInterval = async (options: ScheduledRefreshOptions) => {
     const allContexts = await this.options.scheduledRefreshContexts();
     if (allContexts.length < 1) {
       this.logger('Refresh Scheduler Error', {
@@ -806,14 +979,14 @@ export class CubejsServerCore {
       });
     }
 
-    const contexts = [];
+    const contexts: RequestContext[] = [];
 
     for (const allContext of allContexts) {
       const resContext = this.migrateBackgroundContext(allContext);
       const res = await this.contextAcceptor.shouldAccept(resContext);
 
       if (res.accepted) {
-        contexts.push(resContext || {});
+        contexts.push(resContext || <RequestContext>{});
       }
     }
 
@@ -881,6 +1054,13 @@ export class CubejsServerCore {
           this.warningBackgroundContextShow = false;
         }
       }
+    }
+
+    // Comes from server config, so only warn: rejecting it would stop the tenant's refresh
+    if (result?.requestId && !isValidRequestId(result.requestId)) {
+      this.logger('Refresh Scheduler Warning', {
+        warning: `Invalid requestId ${JSON.stringify(result.requestId)} in scheduled refresh context. ${INVALID_REQUEST_ID_MESSAGE}`,
+      });
     }
 
     return result;
@@ -961,7 +1141,7 @@ export class CubejsServerCore {
     console.error(e.stack || e);
 
     if (e.message && e.message.indexOf('Redis connection to') !== -1) {
-      console.log('🛑 Cube.js Server requires locally running Redis instance to connect to');
+      console.log('🛑 Cube Server requires locally running Redis instance to connect to');
       if (process.platform.indexOf('win') === 0) {
         console.log('💾 To install Redis on Windows please use https://github.com/MicrosoftArchive/redis/releases');
       } else if (process.platform.indexOf('darwin') === 0) {
@@ -984,6 +1164,15 @@ export class CubejsServerCore {
 
   public async shutdown() {
     this.compilerCache.clear();
+
+    // Undefined when this instance never took a share, and cleared here because this
+    // method is public and unguarded: a second call must not release the share again
+    if (this.heldPreAggregationsSchemaPin !== undefined) {
+      const holder = this.heldPreAggregationsSchemaPin;
+
+      this.heldPreAggregationsSchemaPin = undefined;
+      releasePreAggregationsSchemaPin(holder);
+    }
 
     if (this.devServer) {
       if (!process.env.CI) {

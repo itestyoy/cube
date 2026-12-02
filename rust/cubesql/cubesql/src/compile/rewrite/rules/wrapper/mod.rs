@@ -26,6 +26,7 @@ mod sort_expr;
 mod subquery;
 mod udaf_function;
 mod udf_function;
+mod union;
 mod window;
 mod window_function;
 mod wrapper_pull_up;
@@ -43,10 +44,11 @@ use crate::{
     },
     config::ConfigObj,
     singular_eclass,
-    transport::{DataSource, MetaContext},
+    transport::{DataSource, MetaContext, SqlGenerator, CUBE_STORE_DATA_SOURCE},
+    var, var_iter,
 };
 use egg::{Subst, Var};
-use std::{fmt::Display, sync::Arc};
+use std::{fmt::Display, ops::ControlFlow, sync::Arc};
 
 pub struct WrapperRules {
     meta_context: Arc<MetaContext>,
@@ -59,6 +61,7 @@ impl RewriteRules for WrapperRules {
 
         self.cube_scan_wrapper_rules(&mut rules);
         self.join_rules(&mut rules);
+        self.union_rules(&mut rules);
         self.wrapper_pull_up_rules(&mut rules);
         self.aggregate_rules(&mut rules);
         self.aggregate_rules_subquery(&mut rules);
@@ -109,6 +112,16 @@ impl WrapperRules {
 
     fn fun_expr(&self, fun_name: impl Display, args: Vec<impl Display>) -> String {
         fun_expr(fun_name, args, self.config_obj.push_down_pull_up_split())
+    }
+
+    /// Whether scans may be planned over Cube Store pre-aggregations: the rules for that
+    /// are not even registered otherwise, so the rewrite is the same as without them
+    fn pre_aggregations_enabled(&self) -> bool {
+        self.config_obj.sql_push_down_pre_aggregations()
+            && self
+                .meta_context
+                .data_source_to_sql_generator
+                .contains_key(CUBE_STORE_DATA_SOURCE)
     }
 
     fn list_pushdown_pullup_rules(
@@ -209,17 +222,102 @@ impl WrapperRules {
         })
     }
 
-    fn can_rewrite_template(data_source: &DataSource, meta: &MetaContext, template: &str) -> bool {
-        let sql_generator = match data_source {
+    /// The data source a wrapper context is bound to, `None` when unrestricted. Borrowed from
+    /// `meta` rather than the e-graph, so a transform can hold it while resolving members,
+    /// which borrows the e-graph mutably. `Err` when the context cannot be read, or names a
+    /// data source `meta` does not know.
+    fn context_data_source<'meta>(
+        egraph: &CubeEGraph,
+        subst: &mut Subst,
+        input_data_source_var: Var,
+        meta: &'meta MetaContext,
+    ) -> Result<Option<&'meta str>, ()> {
+        let data_source =
+            Self::get_data_source(egraph, subst, input_data_source_var).map_err(|_| ())?;
+        let Some(data_source) = data_source.specific() else {
+            return Ok(None);
+        };
+        meta.data_source_to_sql_generator
+            .get_key_value(data_source)
+            .map(|(data_source, _)| Some(data_source.as_str()))
+            .ok_or(())
+    }
+
+    /// Whether `member` may be pushed into a wrapper context bound to `data_source`, as read
+    /// with [`Self::context_data_source`] (`None` is unrestricted). A scan over a view spanning
+    /// data sources gets one context per data source it reaches, so a pushed down select is
+    /// complete only when every member it references shares one, and that is the data source
+    /// SQL generation resolves to. A member reaching no data source of its own, like a
+    /// synthetic field, fits any.
+    fn member_fits_data_source(
+        data_source: Option<&str>,
+        meta: &MetaContext,
+        member: &str,
+    ) -> bool {
+        let Some(data_source) = data_source else {
+            return true;
+        };
+        // A pre-aggregation in Cube Store holds members of any data source
+        if data_source == CUBE_STORE_DATA_SOURCE {
+            return true;
+        }
+        match meta.data_source_for_member_name(member) {
+            Ok(DataSource::Unrestricted) => true,
+            Ok(DataSource::Specific(member_data_source)) => member_data_source == data_source,
+            Err(_) => false,
+        }
+    }
+
+    /// The SQL generator whose templates a wrapper context renders with. `Break` carries the
+    /// verdict of a template check when there is none to consult: an unrestricted context may
+    /// render anything, while nothing renders for a data source `meta` does not know.
+    fn template_sql_generator<'meta>(
+        data_source: &DataSource,
+        meta: &'meta MetaContext,
+    ) -> ControlFlow<bool, &'meta Arc<dyn SqlGenerator + Send + Sync>> {
+        match data_source {
             DataSource::Specific(data_source) => {
-                let Some(sql_generator) = meta.data_source_to_sql_generator.get(*data_source)
-                else {
-                    return false;
-                };
-                sql_generator
+                match meta.data_source_to_sql_generator.get(*data_source) {
+                    Some(sql_generator) => ControlFlow::Continue(sql_generator),
+                    None => ControlFlow::Break(false),
+                }
             }
             // TODO is it correct?
-            DataSource::Unrestricted => return true,
+            DataSource::Unrestricted => ControlFlow::Break(true),
+        }
+    }
+
+    /// `transform`, additionally refused outside a context rendering for Cube Store when
+    /// `pre_aggregation_only`: the rules that wrap what the split rules made are for the
+    /// plan over a pre-aggregation only
+    fn transform_for_pre_aggregation_only<T>(
+        pre_aggregation_only: bool,
+        input_data_source_var: &'static str,
+        transform: T,
+    ) -> impl Fn(&mut CubeEGraph, &mut Subst) -> bool
+    where
+        T: Fn(&mut CubeEGraph, &mut Subst) -> bool,
+    {
+        let input_data_source_var = var!(input_data_source_var);
+        move |egraph, subst| {
+            if pre_aggregation_only {
+                let is_pre_aggregation = var_iter!(
+                    egraph[subst[input_data_source_var]],
+                    WrapperReplacerContextInputDataSource
+                )
+                .any(|data_source| data_source.as_deref() == Some(CUBE_STORE_DATA_SOURCE));
+                if !is_pre_aggregation {
+                    return false;
+                }
+            }
+            transform(egraph, subst)
+        }
+    }
+
+    fn can_rewrite_template(data_source: &DataSource, meta: &MetaContext, template: &str) -> bool {
+        let sql_generator = match Self::template_sql_generator(data_source, meta) {
+            ControlFlow::Continue(sql_generator) => sql_generator,
+            ControlFlow::Break(verdict) => return verdict,
         };
 
         sql_generator

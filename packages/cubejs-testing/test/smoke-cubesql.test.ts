@@ -11,6 +11,7 @@ import {
   DEFAULT_CONFIG,
   JEST_AFTER_ALL_DEFAULT_TIMEOUT,
   JEST_BEFORE_ALL_DEFAULT_TIMEOUT,
+  stopIfStarted,
 } from './smoke-tests';
 
 describe('SQL API', () => {
@@ -79,9 +80,9 @@ describe('SQL API', () => {
   }, JEST_BEFORE_ALL_DEFAULT_TIMEOUT);
 
   afterAll(async () => {
-    await connection.end();
-    await birdbox.stop();
-    await db.stop();
+    await stopIfStarted('connection', connection && (() => connection.end()));
+    await stopIfStarted('birdbox', birdbox);
+    await stopIfStarted('db', db);
   }, JEST_AFTER_ALL_DEFAULT_TIMEOUT);
 
   describe('Cube SQL over HTTP', () => {
@@ -658,7 +659,7 @@ describe('SQL API', () => {
 
     test('select dimension agg where false', async () => {
       const query =
-          'SELECT MAX("createdAt") AS "max" FROM "BigOrders" WHERE 1 = 0';
+        'SELECT MAX("createdAt") AS "max" FROM "BigOrders" WHERE 1 = 0';
       const res = await connection.query(query);
       expect(res.rows).toEqual([{ max: null }]);
     });
@@ -852,6 +853,52 @@ filter_subq AS (
       expect(res.rows).toMatchSnapshot('join grouped empty members');
     });
 
+    // The sub-query is served from a rollup in the source database, which has to be
+    // built and swapped in although the outer query doesn't read it
+    test('join with grouped query over a source database rollup', async () => {
+      const query = `
+        SELECT
+          o.status AS order_status,
+          s.status AS known_status
+        FROM
+          "SubQueryRollupOrders" o
+          INNER JOIN
+          (
+            SELECT status
+            FROM "SubQueryRollupStatuses"
+            GROUP BY 1
+          ) s
+        ON
+          o.status = s.status
+        GROUP BY 1, 2
+        ORDER BY 1
+        `;
+
+      const res = await connection.query(query);
+      expect(res.rows).toEqual([
+        { order_status: 'new', known_status: 'new' },
+        { order_status: 'shipped', known_status: 'shipped' },
+      ]);
+
+      const dbConnection = new PgClient({
+        host: db.getHost(),
+        port: db.getMappedPort(5432),
+        database: 'test',
+        user: 'test',
+        password: 'test',
+      });
+      await dbConnection.connect();
+
+      try {
+        const tables = await dbConnection.query(
+          "SELECT table_name FROM information_schema.tables WHERE table_name LIKE 'sub_query_rollup_statuses_by_status%'"
+        );
+        expect(tables.rows.length).toBeGreaterThan(0);
+      } finally {
+        await dbConnection.end();
+      }
+    });
+
     test('where segment is false', async () => {
       const query =
         'SELECT value AS val, * FROM "SegmentTest" WHERE segment_eq_1 IS FALSE ORDER BY value;';
@@ -870,6 +917,27 @@ filter_subq AS (
       const res = await connection.query(query);
       expect(res.rows).toMatchSnapshot();
     });
+
+    // A streamed query reads the data source rather than the Cube Store rollup, which can't stream
+    const weeklySessions = async (limit: string) => {
+      const res = await connection.query(`
+        SELECT DATE_TRUNC('week', event_date) AS week, MEASURE(sessions) AS sessions
+        FROM "StreamPreAggTest"
+        WHERE event_date >= '2026-09-01' AND event_date < '2026-10-01'
+        GROUP BY 1
+        ORDER BY 1${limit}`);
+      return res.rows.map((r) => Number(r.sessions));
+    };
+
+    for (const [name, limit] of [
+      ['without LIMIT', ''],
+      ['with LIMIT above the non-streaming row limit', ' LIMIT 50001'],
+      ['with LIMIT at the non-streaming row limit', ' LIMIT 50000'],
+    ]) {
+      test(`query over a Cube Store pre-aggregation in stream mode ${name}`, async () => {
+        expect(await weeklySessions(limit)).toEqual([10, 20, 30]);
+      });
+    }
 
     test('tableau bi fiscal year query', async () => {
       const query = `
@@ -1081,8 +1149,8 @@ filter_subq AS (
     /// Incoming query is consistent: all three references same column
     /// This tests that generated SQL for pushdown remains consistent:
     /// whatever is present in grouping key should be present in window expression
-    /// Interesting part here is that single column (and member expression) contains
-    /// two different TD, one with granularity and one without, and both have to match grouping key
+    /// Interesting part here is that the window refers to two different TD, one with granularity
+    /// and one without; it is computed over the grouped query, so both have to match its columns
     test('member expression with granularity and raw time dimensions', async () => {
       const query = `
         SELECT
@@ -1142,6 +1210,7 @@ filter_subq AS (
 
         // Wait for pg_sleep to appear in pg_stat_activity
         let sleepRunning = false;
+
         for (let i = 0; i < 20; i++) {
           await new Promise(resolve => setTimeout(resolve, 500));
           const { rows } = await pgConn.query(

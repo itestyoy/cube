@@ -48,6 +48,9 @@ Notably, the following tags are used with Docker images:
 - `latest`, always pointing to the latest release.
 - `dev`, always pointing to the bleeding-edge image built for the latest commit.
 
+Images carry signed build provenance and an SBOM; see
+[Verifying Cube images](/cube-core/verifying-images).
+
 ## Versions
 
 Cube is actively developed, and new versions are released frequently.
@@ -87,12 +90,13 @@ List of LTS releases:
 
 | Version | Status | End-of-life date |
 | --- | --- | --- |
+| `v1.6.x` | Active | July 10, 2027 |
 | `v1.4.x` | Active | October 29, 2026 |
 | `v1.0.x` | End-of-life | October 29, 2025 |
 
 ### Documentation
 
-The documentation at [cube.dev/docs](https://cube.dev/docs) always reflects the
+The documentation at [docs.cube.dev](https://docs.cube.dev) always reflects the
 latest released version.
 
 To obtain the documentation for a specific version:
@@ -124,4 +128,4 @@ open http://localhost:3000
 [ref-infrastructure]: /admin/deployment/infrastructure
 [ref-workspace]: /admin/workspace
 [ref-deployment]: /admin/deployment
-[ref-update-channels]: /admin/deployment/index#update-channels
+[ref-update-channels]: /admin/deployment#update-channels

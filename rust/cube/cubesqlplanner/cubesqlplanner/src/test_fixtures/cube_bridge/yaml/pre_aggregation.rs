@@ -43,10 +43,8 @@ pub struct YamlPreAggregationDefinition {
     #[allow(dead_code)]
     incremental: Option<bool>,
     #[serde(default)]
-    #[allow(dead_code)]
     build_range_start: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     build_range_end: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -155,13 +153,19 @@ impl YamlPreAggregationDefinition {
                 .rollup_references_opt(rollup_references)
                 .time_dimension_references(time_dimension_references)
                 .indexes(indexes)
+                .build_range_start(self.build_range_start)
+                .build_range_end(self.build_range_end)
                 .build(),
         )
     }
 }
 
 fn build_array_references(members: Vec<String>) -> Result<Rc<dyn MemberSql>, CubeError> {
-    MockMemberSql::pre_agg_array_refs(members).map(|m| m as Rc<dyn MemberSql>)
+    if members.iter().any(|m| m.contains('{')) {
+        MockMemberSql::pre_agg_array_templates(members).map(|m| m as Rc<dyn MemberSql>)
+    } else {
+        MockMemberSql::pre_agg_array_refs(members).map(|m| m as Rc<dyn MemberSql>)
+    }
 }
 
 fn build_single_reference(member: String) -> Result<Rc<dyn MemberSql>, CubeError> {

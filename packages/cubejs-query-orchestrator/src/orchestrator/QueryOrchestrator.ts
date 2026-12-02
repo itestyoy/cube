@@ -6,11 +6,19 @@ import {
   QuerySchemasResult,
   QueryTablesResult,
   QueryColumnsResult,
-  QueryKey
+  QueryKey,
+  QueryStageStateResponse
 } from '@cubejs-backend/base-driver';
+import type { QueryDef } from '@cubejs-backend/base-driver';
 
-import { QueryCache, QueryBody, TempTable, PreAggTableToTempTable, QueryWithParams, CacheKey } from './QueryCache';
-import { PreAggregations, PreAggregationDescription, getLastUpdatedAtTimestamp } from './PreAggregations';
+import { QueryCache, Query, QueryBody, TempTable, QueryWithParams, CacheKey, QueryCacheOptions } from './QueryCache';
+import {
+  PreAggregations,
+  PreAggregationDescription,
+  PreAggregationsOptions,
+  VersionEntry,
+  getLastUpdatedAtTimestamp
+} from './PreAggregations';
 import { DriverFactory, DriverFactoryByDataSource } from './DriverFactory';
 import { QueryStream } from './QueryStream';
 
@@ -31,11 +39,17 @@ export enum MetadataOperationType {
 export interface QueryOrchestratorOptions {
   externalDriverFactory?: DriverFactory;
   cacheAndQueueDriver?: CacheAndQueryDriverType;
-  queryCacheOptions?: any;
-  preAggregationsOptions?: any;
+  queryCacheOptions?: Partial<QueryCacheOptions>;
+  preAggregationsOptions?: Partial<PreAggregationsOptions>;
   rollupOnlyMode?: boolean;
   continueWaitTimeout?: number;
   skipExternalCacheAndQueue?: boolean;
+  /**
+   * Prefix of every pre-aggregation cache key and queue: builds, touches, versions and
+   * refresh keys. Defaults to the orchestrator's own prefix. When set, even to that prefix,
+   * the orchestrator waits for the others sharing it before it drops untouched tables.
+   */
+  preAggregationsRedisPrefix?: string;
 }
 
 function detectQueueAndCacheDriver(options: QueryOrchestratorOptions): CacheAndQueryDriverType {
@@ -52,6 +66,9 @@ function detectQueueAndCacheDriver(options: QueryOrchestratorOptions): CacheAndQ
     return 'redis';
   }
 
+  // Deliberately NOT the dev mode decision: 'cubestore' throws without a
+  // cubeStoreDriverFactory, so aligning this on getEnv('devMode') would fail startup
+  // for instances that have no Cube Store configured
   if (getEnv('nodeEnv') === 'production') {
     return 'cubestore';
   }
@@ -61,6 +78,12 @@ function detectQueueAndCacheDriver(options: QueryOrchestratorOptions): CacheAndQ
 
 export class QueryOrchestrator {
   protected queryCache: QueryCache;
+
+  /**
+   * The cache pre-aggregations keep their keys and queues in. It is `queryCache` unless
+   * `preAggregationsRedisPrefix` sets another prefix.
+   */
+  protected readonly preAggregationsQueryCache: QueryCache;
 
   protected readonly preAggregations: PreAggregations;
 
@@ -97,27 +120,30 @@ export class QueryOrchestrator {
         throw new Error('It`s not possible to use Cube Store as queue/cache driver without using it as external');
       }
 
-      throw new Error('Cube Store was specified as queue/cache driver. Please set CUBEJS_CUBESTORE_HOST and CUBEJS_CUBESTORE_PORT variables. Please see https://cube.dev/docs/deployment/production-checklist#set-up-cube-store to learn more.');
+      throw new Error('Cube Store was specified as queue/cache driver. Please set CUBEJS_CUBESTORE_HOST and CUBEJS_CUBESTORE_PORT variables. Please see https://docs.cube.dev/cube-core/deployment#set-up-cube-store to learn more.');
     } : undefined;
 
-    this.queryCache = new QueryCache(
-      this.redisPrefix,
-      driverFactory,
-      this.logger,
-      {
-        externalDriverFactory,
-        cacheAndQueueDriver,
-        cubeStoreDriverFactory,
-        continueWaitTimeout,
-        skipExternalCacheAndQueue,
-        ...options.queryCacheOptions,
-      }
-    );
+    const queryCacheOptions = {
+      externalDriverFactory,
+      cacheAndQueueDriver,
+      cubeStoreDriverFactory,
+      continueWaitTimeout,
+      skipExternalCacheAndQueue,
+      ...options.queryCacheOptions,
+    };
+    const preAggregationsRedisPrefix = options.preAggregationsRedisPrefix || this.redisPrefix;
+
+    this.queryCache = new QueryCache(this.redisPrefix, driverFactory, this.logger, queryCacheOptions);
+    // Orchestrators that share a pre-aggregation prefix share its touches, versions and
+    // refresh keys, so one's cleanup sees the tables the others use
+    this.preAggregationsQueryCache = preAggregationsRedisPrefix === this.redisPrefix
+      ? this.queryCache
+      : new QueryCache(preAggregationsRedisPrefix, driverFactory, this.logger, queryCacheOptions);
     this.preAggregations = new PreAggregations(
-      this.redisPrefix,
+      preAggregationsRedisPrefix,
       this.driverFactory,
       this.logger,
-      this.queryCache,
+      this.preAggregationsQueryCache,
       {
         externalDriverFactory,
         cacheAndQueueDriver,
@@ -125,6 +151,7 @@ export class QueryOrchestrator {
         continueWaitTimeout,
         skipExternalCacheAndQueue,
         ...options.preAggregationsOptions,
+        sharedCacheOrchestratorId: options.preAggregationsRedisPrefix ? this.redisPrefix : undefined,
       }
     );
   }
@@ -157,6 +184,10 @@ export class QueryOrchestrator {
     const queryQueue = await this.queryCache.getQueue(datasource);
     if (queryQueue) {
       await queryQueue.reconcileQueue();
+    }
+
+    if (this.preAggregationsQueryCache !== this.queryCache) {
+      await (await this.preAggregationsQueryCache.getQueue(datasource)).reconcileQueue();
     }
   }
 
@@ -194,6 +225,17 @@ export class QueryOrchestrator {
       preAggregationsTablesToTempTables,
       values,
     } = await this.preAggregations.loadAllPreAggregationsIfNeeded(query);
+    // A streamed query reads no Cube Store pre-aggregation, so without a rollup in the
+    // data source it would query the source itself
+    if (this.rollupOnlyMode && preAggregationsTablesToTempTables.length === 0) {
+      throw new Error(
+        'No pre-aggregation stored in the data source serves this streamed query, a streamed ' +
+        'query can\'t read Cube Store pre-aggregations, and rollup only mode doesn\'t allow ' +
+        'querying the data source. If a Cube Store pre-aggregation matches the query, add a ' +
+        'LIMIT at or below CUBESQL_NON_STREAMING_QUERY_MAX_ROW_LIMIT to the outermost query, ' +
+        'outside any join, or turn off CUBESQL_STREAM_MODE, which caps results at that limit.'
+      );
+    }
     query.values = values || query.values;
     const _stream = await this.queryCache.cachedQueryResult(
       query,
@@ -222,18 +264,16 @@ export class QueryOrchestrator {
       };
     }
 
-    const usedPreAggregations = R.pipe<
-      PreAggTableToTempTable[],
-      Record<string, TempTable>,
-      Record<string, unknown>
-    >(
-      R.fromPairs,
-      R.mapObjIndexed((pa: TempTable) => ({
+    const usedPreAggregations: Record<string, unknown> = R.mapObjIndexed(
+      (pa: TempTable) => ({
         targetTableName: pa.targetTableName,
         refreshKeyValues: pa.refreshKeyValues,
         lastUpdatedAt: pa.lastUpdatedAt,
-      })),
-    )(preAggregationsTablesToTempTables);
+        preAggregationId: pa.preAggregationId,
+        type: pa.type,
+      }),
+      R.fromPairs(preAggregationsTablesToTempTables),
+    );
 
     if (this.rollupOnlyMode && Object.keys(usedPreAggregations).length === 0) {
       throw new Error(
@@ -252,7 +292,7 @@ export class QueryOrchestrator {
       // /cubejs-system/v1/pre-aggregations/jobs endpoint).
       if (queryBody.isJob) {
         return preAggregationsTablesToTempTables.map((pa) => ({
-          preAggregation: queryBody.preAggregations[0].preAggregationId,
+          preAggregation: pa[1].preAggregationId || queryBody.preAggregations[0].preAggregationId,
           tableName: pa[0],
           ...pa[1],
         }));
@@ -288,14 +328,14 @@ export class QueryOrchestrator {
     };
   }
 
-  public async loadRefreshKeys(query) {
+  public async loadRefreshKeys(query: QueryBody) {
     return this.queryCache.loadRefreshKeysFromQuery(query);
   }
 
-  public async queryStage(queryBody: any) {
-    const preAggregationsQueryStageStateByDataSource = {};
+  public async queryStage(queryBody: QueryBody) {
+    const preAggregationsQueryStageStateByDataSource: Record<string, Promise<QueryStageStateResponse>> = {};
 
-    const preAggregationsQueryStageState = async (dataSource) => {
+    const preAggregationsQueryStageState = async (dataSource: string) => {
       if (!preAggregationsQueryStageStateByDataSource[dataSource]) {
         const queue = await this.preAggregations.getQueue(dataSource);
         preAggregationsQueryStageStateByDataSource[dataSource] = queue.fetchQueryStageState();
@@ -340,7 +380,7 @@ export class QueryOrchestrator {
     }
   }
 
-  public resultFromCacheIfExists(queryBody: any) {
+  public resultFromCacheIfExists(queryBody: QueryBody) {
     return this.queryCache.resultFromCacheIfExists(queryBody);
   }
 
@@ -355,11 +395,16 @@ export class QueryOrchestrator {
   }
 
   public async cleanup() {
-    return this.queryCache.cleanup();
+    await this.queryCache.cleanup();
+
+    if (this.preAggregationsQueryCache !== this.queryCache) {
+      await this.preAggregationsQueryCache.cleanup();
+    }
   }
 
   public async getPreAggregationVersionEntries(
-    preAggregations: { preAggregation: any, partitions: any[]}[],
+    // any: schema-compiler's PreAggregationInfo, which this package cannot import
+    preAggregations: { preAggregation: any, partitions: PreAggregationDescription[] }[],
     preAggregationsSchema: string,
     requestId: string,
   ) {
@@ -374,11 +419,11 @@ export class QueryOrchestrator {
       requestId
     );
 
-    const flatFn = (arrResult: any[], arrItem: any[]) => ([...arrResult, ...arrItem]);
+    const flatFn = <T>(arrResult: T[], arrItem: T[]): T[] => ([...arrResult, ...arrItem]);
     const structureVersionsByTableName = preAggregations
       .map(p => p.partitions)
       .reduce(flatFn, [])
-      .reduce((obj, partition) => {
+      .reduce<Record<string, string>>((obj, partition) => {
         if (partition) {
           obj[partition.tableName] = PreAggregations.structureVersion(partition);
         }
@@ -393,8 +438,10 @@ export class QueryOrchestrator {
           const structureVersion = structureVersionsByTableName[versionEntry.table_name];
           return structureVersion && versionEntry.structure_version === structureVersion;
         })
-        .reduce((obj, versionEntry) => {
-          if (!obj[versionEntry.table_name]) obj[versionEntry.table_name] = [];
+        .reduce<Record<string, VersionEntry[]>>((obj, versionEntry) => {
+          if (!obj[versionEntry.table_name]) {
+            obj[versionEntry.table_name] = [];
+          }
           obj[versionEntry.table_name].push(versionEntry);
           return obj;
         }, {})
@@ -402,7 +449,9 @@ export class QueryOrchestrator {
   }
 
   public async getPreAggregationPreview(requestId: string, preAggregation: PreAggregationDescription) {
-    if (!preAggregation) return [];
+    if (!preAggregation) {
+      return [];
+    }
     const [query] = preAggregation.previewSql;
     const { external } = preAggregation;
 
@@ -419,11 +468,11 @@ export class QueryOrchestrator {
     return data || [];
   }
 
-  public async expandPartitionsInPreAggregations(queryBody) {
+  public async expandPartitionsInPreAggregations(queryBody: Query) {
     return this.preAggregations.expandPartitionsInPreAggregations(queryBody);
   }
 
-  public async checkPartitionsBuildRangeCache(queryBody) {
+  public async checkPartitionsBuildRangeCache(queryBody: QueryBody) {
     return this.preAggregations.checkPartitionsBuildRangeCache(queryBody);
   }
 
@@ -446,9 +495,13 @@ export class QueryOrchestrator {
   }
 
   public async cancelQueryByRequestId(requestId: string) {
-    const cancelled = [];
+    const cancelled: QueryDef[] = [];
 
-    for (const queue of Object.values(this.queryCache.getQueues())) {
+    const queryCaches = this.preAggregationsQueryCache === this.queryCache
+      ? [this.queryCache]
+      : [this.queryCache, this.preAggregationsQueryCache];
+
+    for (const queue of queryCaches.flatMap(queryCache => Object.values(queryCache.getQueues()))) {
       cancelled.push(...await queue.cancelQueryByRequestId(requestId));
     }
 
@@ -463,7 +516,11 @@ export class QueryOrchestrator {
     return this.preAggregations.updateRefreshEndReached();
   }
 
-  private createMetadataQuery(operation: string, params: Record<string, any>): QueryWithParams {
+  public async markRefreshActive() {
+    return this.preAggregations.markRefreshActive();
+  }
+
+  private createMetadataQuery(operation: string, params: Record<string, unknown>): QueryWithParams {
     return [
       `METADATA:${operation}`,
       // TODO (@MikeNitsenko): Metadata queries need object params like [{ schema, table }]
@@ -475,7 +532,7 @@ export class QueryOrchestrator {
 
   private async queryDataSourceMetadata<T>(
     operation: MetadataOperationType,
-    params: Record<string, any>,
+    params: Record<string, unknown>,
     dataSource: string = 'default',
     options: {
       requestId?: string;

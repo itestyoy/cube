@@ -3,6 +3,8 @@ title: Cube Core
 description: "Connect any Postgres-compatible client or BI tool to Cube using the Postgres-protocol SQL API."
 ---
 
+import DevModeWarningShort from '/snippets/dev-mode-warning-short.mdx';
+
  SQL API
 
 The SQL API enables Cube to deliver data over the [Postgres-compatible
@@ -104,7 +106,7 @@ rewriting][link-egraphs] library) to analyze incoming SQL queries and find the b
 query plan out of a wide variety of possible plans to execute.
 
 <Frame>
-  <img src="https://ucarecdn.com/70646e5a-12bd-45a3-84ad-004de11ed536/" />
+  <img src="https://static.cube.dev/docs/reference/core-data-apis/sql-api/index/70646e5a.png" />
 </Frame>
 
 Overall, query planning is a seamless process. 
@@ -117,7 +119,7 @@ There are trade-offs associated with each query type:
 | ---- | ---- | ---- | ---- |
 | [Regular queries][ref-regular-queries] | ✅ Used | ✅ Used | 🟡 Very limited |
 | [Queries with post-processing][ref-queries-wpp] | ✅ Used | ✅ Used | 🟡 Limited |
-| [Queries with pushdown][ref-queries-wpd] | ✅ Used | ❌ Not used | ✅ Extensive |
+| [Queries with pushdown][ref-queries-wpd] | ✅ Used | 🟡 Partially used | ✅ Extensive |
 
 <Info>
 
@@ -178,10 +180,12 @@ services:
 After running it with `docker compose up`, you can finally connect and execute
 an [example request](#transport).
 
+<DevModeWarningShort />
+
 ### Cube Cloud
 
 **SQL API is enabled by default.** To find your SQL API endpoint and credentials
-in Cube Cloud, go to the **Overview** page, click **API credentials**,
+in Cube Cloud, go to the **Status** page, click **API credentials**,
 and choose the **SQL API** tab.
 
 By default, the SQL API is enabled on port 5432, the user name is `cube`, and
@@ -214,12 +218,45 @@ explicit `LIMIT`, increase `CUBEJS_DB_QUERY_DEFAULT_LIMIT` as needed.
 
 </Info>
 
+Queries that are not streamed are capped by
+[`CUBESQL_NON_STREAMING_QUERY_MAX_ROW_LIMIT`](/reference/configuration/environment-variables#cubesql_non_streaming_query_max_row_limit),
+which defaults to the value of `CUBEJS_DB_QUERY_LIMIT`. It also acts as the threshold
+above which a query is streamed rather than loaded in a single batch.
+
+Streamed queries read the data source rather than pre-aggregations in Cube Store, which
+can't stream. See
+[`CUBESQL_STREAM_MODE`](/reference/configuration/environment-variables#cubesql_stream_mode)
+for details.
+
 ### Session limit
 
 Each concurrent connection to the SQL API consumes some resources and attempting
 to establish too many connections at once can lead to an out-of-memory crash.
 You can use the [`CUBEJS_MAX_SESSIONS`](/reference/configuration/environment-variables#cubejs_max_sessions) environment variable to adjust the session
 limit.
+
+### Connection lifetime
+
+In Cube cloud platform deployments, the SQL API closes a connection once it is
+older than about 10 minutes. Each connection gets a slightly different lifetime,
+from 8 to 12 minutes, so connections opened together don't all close at once.
+This lets new connections reach API instances added by
+[autoscaling][ref-autoscaling]. The lifetime may change, so don't rely on the
+exact value.
+
+A connection is never closed while a query is running or a transaction is open;
+it is closed only once it is idle. The client then gets the standard Postgres
+`FATAL` error with the `57P01` (`admin_shutdown`) code, the same one a Postgres
+server sends when it shuts down.
+
+Most BI tools, drivers, and connection pools reconnect on this error on their
+own. If you manage connections yourself:
+
+- Reconnect when a connection is closed, or use a connection pool that
+  validates connections before it hands them out.
+- Don't rely on session state across long idle periods. Values set with the
+  [`SET` command][ref-set-command] and prepared statements don't carry over to
+  the new connection, so set them again after reconnecting.
 
 ## Cache control
 
@@ -238,15 +275,13 @@ SET cube_cache = 'must-revalidate';
 ### `Can't find rewrite`
 
 [Query planning](#query-planning) is a resource-intensive task, and sometimes you can get the following
-error: `Error during rewrite: Can't find rewrite due to 10002 AST node limit reached.`
+error: `Error during rewrite: Can't find rewrite due to 100002 AST node limit reached.`
 Use the following environment variables to allocate more resources for query planning:
 `CUBESQL_REWRITE_MAX_NODES`, `CUBESQL_REWRITE_MAX_ITERATIONS`, `CUBESQL_REWRITE_TIMEOUT`.
 
 
 [link-postgres]: https://www.postgresql.org
-[ref-dax-api]: /reference/dax-api
-[ref-mdx-api]: /reference/mdx-api
-[ref-sls]: /docs/integrations/semantic-layer-sync
+[ref-mdx-api]: /reference/core-data-apis/mdx-api
 [ref-sql-api-auth]: /reference/core-data-apis/sql-api/security
 [ref-config-checksqlauth]: /reference/configuration/config#checksqlauth
 [ref-config-canswitchsqluser]: /reference/configuration/config#canswitchsqluser
@@ -261,7 +296,7 @@ Use the following environment variables to allocate more resources for query pla
 [ref-deepnote]: /admin/connect-to-data/visualization-tools/deepnote
 [ref-sql-query-format]: /reference/core-data-apis/sql-api/query-format
 [ref-ref-sql-api]: /reference/core-data-apis/sql-api/reference
-[ref-data-model-concepts]: /docs/data-modeling/concepts
+[ref-data-model-concepts]: /docs/data-modeling/overview
 [ref-regular-queries]: /reference/core-data-apis/queries#regular-query
 [ref-queries-wpp]: /reference/core-data-apis/queries#query-with-post-processing
 [ref-queries-wpd]: /reference/core-data-apis/queries#query-with-pushdown
@@ -280,3 +315,4 @@ Use the following environment variables to allocate more resources for query pla
 [ref-caching]: /docs/pre-aggregations
 [ref-rest-cache-control]: /reference/core-data-apis/rest-api#cache-control
 [ref-set-command]: /reference/core-data-apis/sql-api/reference#set
+[ref-autoscaling]: /admin/deployment/scalability#auto-scaling-of-api-instances

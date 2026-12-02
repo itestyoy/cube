@@ -21,11 +21,12 @@ use crate::table::redistribute::redistribute;
 use crate::table::{Row, TableValue};
 use crate::CubeError;
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use datafusion::arrow::array::UInt64Array;
-use datafusion::arrow::compute::{concat_batches, SortOptions};
-use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::compute::{concat_batches, CastOptions, SortOptions};
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::util::display::FormatOptions;
 use datafusion::config::TableParquetOptions;
 use datafusion::cube_ext;
 use datafusion::datasource::listing::PartitionedFile;
@@ -40,7 +41,8 @@ use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::common::collect;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::expressions::{Column, Literal};
+use datafusion::physical_plan::expressions::{CastExpr, Column, Literal};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr, SendableRecordBatchStream};
@@ -66,6 +68,13 @@ pub trait CompactionService: DIService + Send + Sync {
     ) -> Result<(), CubeError>;
     async fn compact_in_memory_chunks(&self, partition_id: u64) -> Result<(), CubeError>;
     async fn compact_node_in_memory_chunks(&self, node: String) -> Result<(), CubeError>;
+    /// Deactivates the node's active in-memory chunks created before `started_at` whose data
+    /// the node no longer holds, and marks their replay handles so the data is ingested again.
+    async fn deactivate_lost_in_memory_chunks(
+        &self,
+        node: String,
+        started_at: DateTime<Utc>,
+    ) -> Result<(), CubeError>;
     /// Split multi-partition that has too many rows. Figures out the keys based on stored data.
     async fn split_multi_partition(&self, multi_partition_id: u64) -> Result<(), CubeError>;
     /// Process partitions that were added concurrently with multi-split.
@@ -310,7 +319,7 @@ impl CompactionServiceImpl {
             )
             .await?;
             let batches = collect(batches_stream).await?;
-            let batch = concat_batches(&schema, &batches).unwrap();
+            let batch = concat_batches(&schema, &batches)?;
 
             let oldest_insert_at = group_chunks
                 .iter()
@@ -413,7 +422,7 @@ impl CompactionServiceImpl {
             self.meta_store.deactivate_chunks(old_chunk_ids).await?;
             return Ok(());
         }
-        let batch = concat_batches(&schema, &batches).unwrap();
+        let batch = concat_batches(&schema, &batches)?;
 
         let (chunk, file_size) = self
             .chunk_store
@@ -429,6 +438,35 @@ impl CompactionServiceImpl {
             .await?;
 
         Ok(())
+    }
+
+    async fn deactivate_lost_partition_in_memory_chunks(
+        &self,
+        node: &str,
+        partition: IdRow<Partition>,
+        chunks: Vec<IdRow<Chunk>>,
+    ) -> Result<(), CubeError> {
+        let mut lost = Vec::new();
+        for chunk in chunks {
+            if !self
+                .chunk_store
+                .has_in_memory_chunk(chunk.clone(), partition.clone())
+                .await?
+            {
+                lost.push((chunk, false));
+            }
+        }
+        if lost.is_empty() {
+            return Ok(());
+        }
+        log::info!(
+            "Deactivating {} in-memory chunks of partition {} missing on node {}",
+            lost.len(),
+            partition.get_id(),
+            node
+        );
+        self.deactivate_and_mark_failed_chunks_for_replay(lost)
+            .await
     }
 
     async fn deactivate_and_mark_failed_chunks_for_replay(
@@ -849,7 +887,7 @@ impl CompactionService for CompactionServiceImpl {
         Ok(())
     }
 
-    #[tracing::instrument(level = "trace", skip(self))]
+    #[tracing::instrument(level = "trace", skip_all)]
     async fn compact_node_in_memory_chunks(&self, node: String) -> Result<(), CubeError> {
         let candidates = self
             .meta_store
@@ -868,6 +906,39 @@ impl CompactionService for CompactionServiceImpl {
             .await
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(())
+    }
+
+    async fn deactivate_lost_in_memory_chunks(
+        &self,
+        node: String,
+        started_at: DateTime<Utc>,
+    ) -> Result<(), CubeError> {
+        let candidates = self
+            .meta_store
+            .get_partitions_for_in_memory_compaction(node.clone())
+            .await?;
+        for (partition, _, _, chunks) in candidates.into_iter() {
+            let partition_id = partition.get_id();
+            // A chunk of the running process leaves the memory once it is compacted, so only
+            // chunks from before the start can be told lost by their absence.
+            let chunks = chunks
+                .into_iter()
+                .filter(|c| c.get_row().created_at().map_or(true, |t| t < started_at))
+                .collect::<Vec<_>>();
+            // A compaction job of the same partition can deactivate these chunks first, which
+            // fails the whole write. The other partitions still have to be cleaned up.
+            if let Err(e) = self
+                .deactivate_lost_partition_in_memory_chunks(&node, partition, chunks)
+                .await
+            {
+                log::error!(
+                    "Error deactivating lost in-memory chunks of partition {}: {}",
+                    partition_id,
+                    e
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1555,6 +1626,66 @@ pub(crate) async fn write_chunks_split_into_children(
         .unwrap())
 }
 
+/// Wraps `plan` into a projection that casts every column whose type diverged from `schema`
+/// back to the declared type. DataFusion widens some aggregate output types (e.g. a decimal
+/// SUM gains 10 digits of precision), while chunk data must keep the index schema.
+pub fn cast_plan_to_schema(
+    plan: Arc<dyn ExecutionPlan>,
+    schema: &Arc<Schema>,
+) -> Result<Arc<dyn ExecutionPlan>, CubeError> {
+    let plan_schema = plan.schema();
+    if plan_schema.fields().len() != schema.fields().len() {
+        return Err(CubeError::internal(format!(
+            "Cannot cast plan schema {} to {}: different number of columns",
+            plan_schema, schema
+        )));
+    }
+    let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::with_capacity(schema.fields().len());
+    let mut needs_cast = false;
+    for (i, target) in schema.fields().iter().enumerate() {
+        let source = plan_schema.field(i);
+        let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(source.name().as_str(), i));
+        let expr: Arc<dyn PhysicalExpr> = if source.data_type() == target.data_type() {
+            col
+        } else {
+            // Only a precision change of a decimal aggregate is a known-legitimate
+            // divergence. Anything else means the plan output no longer lines up with
+            // the index columns positionally, and casting it would silently corrupt
+            // the stored data — fail loudly instead.
+            let same_scale_decimals = match (source.data_type(), target.data_type()) {
+                (DataType::Decimal128(_, s1), DataType::Decimal128(_, s2)) => s1 == s2,
+                _ => false,
+            };
+            if !same_scale_decimals {
+                return Err(CubeError::internal(format!(
+                    "Cannot cast column {} of type {} to column {} of type {}: only a decimal precision change is expected here",
+                    source.name(),
+                    source.data_type(),
+                    target.name(),
+                    target.data_type()
+                )));
+            }
+            needs_cast = true;
+            // safe: false so a value that doesn't fit the declared type (e.g. a sum
+            // overflowing the declared decimal precision) fails the job instead of
+            // silently becoming NULL.
+            Arc::new(CastExpr::new(
+                col,
+                target.data_type().clone(),
+                Some(CastOptions {
+                    safe: false,
+                    format_options: FormatOptions::default(),
+                }),
+            ))
+        };
+        exprs.push((expr, target.name().clone()));
+    }
+    if !needs_cast {
+        return Ok(plan);
+    }
+    Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
+}
+
 /// Builds a `SendableRecordBatchStream` merging the persistent partition data `l` with the
 /// already-sorted chunk inputs `r` (one sorted ExecutionPlan per chunk). Inputs are merged with a
 /// k-way `SortPreservingMergeExec` instead of being concatenated and re-sorted.
@@ -1608,8 +1739,9 @@ pub async fn merge_chunks(
             aggregates,
             vec![None; aggregates_len],
             res.clone(),
-            schema,
+            schema.clone(),
         )?);
+        res = cast_plan_to_schema(res, &schema)?;
     } else if let Some(key_columns) = unique_key_columns {
         res = Arc::new(LastRowByUniqueKeyExec::try_new(
             res.clone(),
@@ -1675,7 +1807,7 @@ mod tests {
     use crate::table::parquet::CubestoreMetadataCacheFactoryImpl;
     use crate::table::{cmp_same_types, Row, TableValue};
     use cuberockstore::rocksdb::{Options, DB};
-    use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::physical_plan::collect;
@@ -1925,6 +2057,139 @@ mod tests {
         assert_eq!(result, expected);
 
         RocksMetaStore::cleanup_test_metastore("compaction");
+    }
+
+    #[tokio::test]
+    async fn deactivate_lost_in_memory_chunks() {
+        let name = "deactivate_lost_in_memory_chunks";
+        let (remote_fs, metastore) = RocksMetaStore::prepare_test_metastore(name);
+        let config = Config::test(name);
+        let node = config.config_obj().server_name().clone();
+        let mut cluster = MockCluster::new();
+        cluster.expect_server_name().return_const(node.clone());
+        let node_to_move = node.clone();
+        cluster
+            .expect_node_name_by_partition()
+            .returning(move |_i| node_to_move.clone());
+        let chunk_store = ChunkStore::new(
+            metastore.clone(),
+            remote_fs.clone(),
+            Arc::new(cluster),
+            config.config_obj(),
+            CubestoreMetadataCacheFactoryImpl::new(Arc::new(BasicMetadataCacheFactory::new())),
+            10,
+        );
+        metastore
+            .create_schema("foo".to_string(), false)
+            .await
+            .unwrap();
+        let cols = vec![Column::new("name".to_string(), ColumnType::String, 0)];
+        metastore
+            .create_table(
+                "foo".to_string(),
+                "bar".to_string(),
+                cols.clone(),
+                None,
+                None,
+                vec![],
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(vec!["name".to_string()]),
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let partition = metastore.get_partition(1).await.unwrap();
+        let index = metastore
+            .get_index(partition.get_row().get_index_id())
+            .await
+            .unwrap();
+        let replay_handle = metastore
+            .create_replay_handle_from_seq_pointers(1, None)
+            .await
+            .unwrap();
+
+        let mut chunks = Vec::new();
+        for _ in 0..2 {
+            let chunk = metastore
+                .create_chunk(partition.get_id(), 1, None, None, true)
+                .await
+                .unwrap();
+            metastore
+                .swap_chunks(
+                    Vec::new(),
+                    vec![(chunk.get_id(), None)],
+                    Some(replay_handle.get_id()),
+                )
+                .await
+                .unwrap();
+            chunks.push(chunk);
+        }
+        let (held, lost) = (&chunks[0], &chunks[1]);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let started_at = Utc::now();
+        let created_after_start = metastore
+            .create_chunk(partition.get_id(), 1, None, None, true)
+            .await
+            .unwrap();
+        metastore
+            .swap_chunks(
+                Vec::new(),
+                vec![(created_after_start.get_id(), None)],
+                Some(replay_handle.get_id()),
+            )
+            .await
+            .unwrap();
+        chunk_store
+            .add_memory_chunk(
+                chunk_file_name(held.get_id(), held.get_row().suffix()),
+                RecordBatch::new_empty(Arc::new(arrow_schema(index.get_row()))),
+            )
+            .await
+            .unwrap();
+
+        let compaction_service = CompactionServiceImpl::new(
+            metastore.clone(),
+            chunk_store.clone(),
+            remote_fs,
+            config.config_obj(),
+            CubestoreMetadataCacheFactoryImpl::new(Arc::new(BasicMetadataCacheFactory::new())),
+        );
+        compaction_service
+            .deactivate_lost_in_memory_chunks(node, started_at)
+            .await
+            .unwrap();
+
+        assert!(metastore
+            .get_chunk(held.get_id())
+            .await
+            .unwrap()
+            .get_row()
+            .active());
+        assert!(!metastore
+            .get_chunk(lost.get_id())
+            .await
+            .unwrap()
+            .get_row()
+            .active());
+        assert!(metastore
+            .get_chunk(created_after_start.get_id())
+            .await
+            .unwrap()
+            .get_row()
+            .active());
+        let handles = metastore.all_replay_handles().await.unwrap();
+        assert!(handles[0].get_row().has_failed_to_persist_chunks());
+
+        RocksMetaStore::cleanup_test_metastore(name);
     }
 
     #[tokio::test]
@@ -2309,6 +2574,14 @@ mod tests {
             Column::new("foo".to_string(), ColumnType::String, 0),
             Column::new("boo".to_string(), ColumnType::Int, 1),
             Column::new("sum_int".to_string(), ColumnType::Int, 2),
+            Column::new(
+                "sum_dec".to_string(),
+                ColumnType::Decimal {
+                    scale: 5,
+                    precision: 18,
+                },
+                3,
+            ),
         ];
         let table = metastore
             .create_table(
@@ -2325,7 +2598,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(vec![("sum".to_string(), "sum_int".to_string())]),
+                Some(vec![
+                    ("sum".to_string(), "sum_int".to_string()),
+                    ("sum".to_string(), "sum_dec".to_string()),
+                ]),
                 None,
                 None,
                 false,
@@ -2356,6 +2632,11 @@ mod tests {
             ])),
             Arc::new(Int64Array::from(vec![1, 10, 2, 20, 10])),
             Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+            Arc::new(
+                Decimal128Array::from(vec![100000_i128, 200000, 300000, 400000, 500000])
+                    .with_precision_and_scale(18, 5)
+                    .unwrap(),
+            ),
         ];
         let data2: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from(vec![
@@ -2368,6 +2649,18 @@ mod tests {
             ])),
             Arc::new(Int64Array::from(vec![1, 10, 2, 20, 10, 30])),
             Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50, 60])),
+            Arc::new(
+                Decimal128Array::from(vec![
+                    1000000_i128,
+                    2000000,
+                    3000000,
+                    4000000,
+                    5000000,
+                    6000000,
+                ])
+                .with_precision_and_scale(18, 5)
+                .unwrap(),
+            ),
         ];
 
         let (chunk, _) = chunk_store
@@ -2458,7 +2751,21 @@ mod tests {
         let boos = Arc::new(Int64Array::from(vec![1, 10, 2, 20, 10, 30]));
 
         let sums = Arc::new(Int64Array::from(vec![11, 22, 33, 44, 55, 60]));
-        let expected: Vec<ArrayRef> = vec![foos, boos, sums];
+        // The decimal sum's DataFusion output is wider than the declared Decimal128(18, 5);
+        // compaction must cast it back to the index schema.
+        let dec_sums = Arc::new(
+            Decimal128Array::from(vec![
+                1100000_i128,
+                2200000,
+                3300000,
+                4400000,
+                5500000,
+                6000000,
+            ])
+            .with_precision_and_scale(18, 5)
+            .unwrap(),
+        );
+        let expected: Vec<ArrayRef> = vec![foos, boos, sums, dec_sums];
 
         assert_eq!(res_data.columns(), &expected);
 

@@ -1,10 +1,13 @@
 import moment from 'moment-timezone';
-import { parseSqlInterval, getEnv } from '@cubejs-backend/shared';
-import { BaseQuery } from './BaseQuery';
+import { escapeIdentifierMySql, parseSqlInterval, getEnv, SQL_INTERVAL_UNITS } from '@cubejs-backend/shared';
+import { BaseQuery, type BaseQueryOptions, type DateJoinConditionFn } from './BaseQuery';
+import type { Compilers } from '../compiler/PrepareCompiler';
 import { BaseFilter } from './BaseFilter';
+import type { FilterToWhere, QueryFilterTreeItem } from './QueryTypes';
+import type { PreAggregationForQuery } from './PreAggregations';
+import type { FixedRollingWindow } from '../compiler/CubeEvaluator';
 import { BaseMeasure } from './BaseMeasure';
-import { BaseSegment } from './BaseSegment';
-import { BaseGroupFilter } from './BaseGroupFilter';
+import { BaseTimeDimension } from './BaseTimeDimension';
 
 const GRANULARITY_TO_INTERVAL: Record<string, string> = {
   day: 'day',
@@ -18,32 +21,26 @@ const GRANULARITY_TO_INTERVAL: Record<string, string> = {
 };
 
 class CubeStoreFilter extends BaseFilter {
-  public likeIgnoreCase(column, not, param, type: string) {
+  public likeIgnoreCase(column: string, not: boolean, param: unknown, type: string) {
     const p = (!type || type === 'contains' || type === 'ends') ? '%' : '';
     const s = (!type || type === 'contains' || type === 'starts') ? '%' : '';
     return `${column}${not ? ' NOT' : ''} ILIKE CONCAT('${p}', ${this.allocateParam(param)}, '${s}')`;
   }
 }
 
-type RollingWindow = {
-  trailing?: string | 'unbounded';
-  leading?: string | 'unbounded';
-  offset?: 'start' | 'end';
-};
-
 export class CubeStoreQuery extends BaseQuery {
-  private readonly cubeStoreRollingWindowJoin: boolean;
+  protected readonly cubeStoreRollingWindowJoin: boolean;
 
-  public constructor(compilers, options) {
+  public constructor(compilers: Compilers, options: BaseQueryOptions) {
     super(compilers, options);
     this.cubeStoreRollingWindowJoin = getEnv('cubeStoreRollingWindowJoin');
   }
 
-  public newFilter(filter) {
+  public newFilter(filter: QueryFilterTreeItem) {
     return new CubeStoreFilter(this, filter);
   }
 
-  public convertTz(field) {
+  public convertTz(field: string) {
     return `CONVERT_TZ(${field}, '${moment().tz(this.timezone).format('Z')}')`;
   }
 
@@ -51,7 +48,7 @@ export class CubeStoreQuery extends BaseQuery {
     return 'to_timestamp(?)';
   }
 
-  public timeStampCast(value) {
+  public timeStampCast(value: string) {
     return `CAST(${value} as TIMESTAMP)`;
   }
 
@@ -59,7 +56,7 @@ export class CubeStoreQuery extends BaseQuery {
     return 'YYYY-MM-DDTHH:mm:ss.SSS';
   }
 
-  public dateTimeCast(value) {
+  public dateTimeCast(value: string) {
     return `to_timestamp(${value})`;
   }
 
@@ -91,6 +88,17 @@ export class CubeStoreQuery extends BaseQuery {
    * intervals relative to origin timestamp point.
    */
   public dateBin(interval: string, source: string, origin: string): string {
+    const intervalParsed = parseSqlInterval(interval);
+    const months = SQL_INTERVAL_UNITS.slice(0, SQL_INTERVAL_UNITS.indexOf('week'));
+    const hasMonths = months.some(unit => intervalParsed[unit]);
+    const hasDayTime = SQL_INTERVAL_UNITS.slice(SQL_INTERVAL_UNITS.indexOf('week'))
+      .some(unit => intervalParsed[unit]);
+
+    // DATE_BIN mixes no month component with a day or time one, unlike DATE_ADD / DATE_SUB.
+    if (hasMonths && hasDayTime) {
+      throw new Error(`Cannot transform interval expression "${interval}" to CubeStore dialect`);
+    }
+
     return `DATE_BIN(INTERVAL ${this.formatInterval(interval)}, ${this.dateTimeCast(source)}, ${this.dateTimeCast(`'${origin}'`)})`;
   }
 
@@ -100,60 +108,23 @@ export class CubeStoreQuery extends BaseQuery {
    */
   private formatInterval(interval: string): string {
     const intervalParsed = parseSqlInterval(interval);
-    const intKeys = Object.keys(intervalParsed).length;
+    const parts = SQL_INTERVAL_UNITS
+      .filter(unit => intervalParsed[unit])
+      .map(unit => `${intervalParsed[unit]} ${unit.toUpperCase()}`);
 
-    if (intervalParsed.year && intKeys === 1) {
-      return `'${intervalParsed.year} YEAR'`;
-    } else if (intervalParsed.year && intervalParsed.month && intKeys === 2) {
-      return `'${intervalParsed.year} YEAR ${intervalParsed.month} MONTH'`;
-    } else if (intervalParsed.year && intervalParsed.month && intervalParsed.quarter && intKeys === 3) {
-      return `'${intervalParsed.year} YEAR ${intervalParsed.quarter} QUARTER ${intervalParsed.month} MONTH'`;
-    } else if (intervalParsed.quarter && intKeys === 1) {
-      return `'${intervalParsed.quarter} QUARTER'`;
-    } else if (intervalParsed.quarter && intervalParsed.month && intKeys === 2) {
-      return `'${intervalParsed.quarter} QUARTER ${intervalParsed.month} MONTH'`;
-    } else if (intervalParsed.month && intKeys === 1) {
-      return `'${intervalParsed.month} MONTH'`;
-    } else if (intervalParsed.week && intKeys === 1) {
-      return `'${intervalParsed.week} WEEK'`;
-    } else if (intervalParsed.week && intervalParsed.day && intKeys === 2) {
-      return `'${intervalParsed.week} WEEK ${intervalParsed.day} DAY'`;
-    } else if (intervalParsed.week && intervalParsed.day && intervalParsed.hour && intKeys === 3) {
-      return `'${intervalParsed.week} WEEK ${intervalParsed.day} DAY ${intervalParsed.hour} HOUR'`;
-    } else if (intervalParsed.week && intervalParsed.day && intervalParsed.hour && intervalParsed.minute && intKeys === 4) {
-      return `'${intervalParsed.week} WEEK ${intervalParsed.day} DAY ${intervalParsed.hour} HOUR ${intervalParsed.minute} MINUTE'`;
-    } else if (intervalParsed.week && intervalParsed.day && intervalParsed.hour && intervalParsed.minute && intervalParsed.second && intKeys === 5) {
-      return `'${intervalParsed.week} WEEK ${intervalParsed.day} DAY ${intervalParsed.hour} HOUR ${intervalParsed.minute} MINUTE ${intervalParsed.second} SECOND'`;
-    } else if (intervalParsed.day && intKeys === 1) {
-      return `'${intervalParsed.day} DAY'`;
-    } else if (intervalParsed.day && intervalParsed.hour && intKeys === 2) {
-      return `'${intervalParsed.day} DAY ${intervalParsed.hour} HOUR'`;
-    } else if (intervalParsed.day && intervalParsed.hour && intervalParsed.minute && intKeys === 3) {
-      return `'${intervalParsed.day} DAY ${intervalParsed.hour} HOUR ${intervalParsed.minute} MINUTE'`;
-    } else if (intervalParsed.day && intervalParsed.hour && intervalParsed.minute && intervalParsed.second && intKeys === 4) {
-      return `'${intervalParsed.day} DAY ${intervalParsed.hour} HOUR ${intervalParsed.minute} MINUTE ${intervalParsed.second} SECOND'`;
-    } else if (intervalParsed.hour && intKeys === 1) {
-      return `'${intervalParsed.hour} HOUR'`;
-    } else if (intervalParsed.hour && intervalParsed.minute && intKeys === 2) {
-      return `'${intervalParsed.hour} HOUR ${intervalParsed.minute} MINUTE'`;
-    } else if (intervalParsed.hour && intervalParsed.minute && intervalParsed.second && intKeys === 3) {
-      return `'${intervalParsed.hour} HOUR ${intervalParsed.minute} MINUTE ${intervalParsed.second} SECOND'`;
-    } else if (intervalParsed.minute && intKeys === 1) {
-      return `'${intervalParsed.minute} MINUTE'`;
-    } else if (intervalParsed.minute && intervalParsed.second && intKeys === 2) {
-      return `'${intervalParsed.minute} MINUTE ${intervalParsed.second} SECOND'`;
+    // Sub-second units have no representation here.
+    if (!parts.length || parts.length !== Object.keys(intervalParsed).length) {
+      throw new Error(`Cannot transform interval expression "${interval}" to CubeStore dialect`);
     }
 
-    // No need to support microseconds.
-
-    throw new Error(`Cannot transform interval expression "${interval}" to CubeStore dialect`);
+    return `'${parts.join(' ')}'`;
   }
 
-  public escapeColumnName(name) {
-    return `\`${name}\``;
+  public escapeColumnName(name: string) {
+    return escapeIdentifierMySql(name);
   }
 
-  public seriesSql(timeDimension) {
+  public seriesSql(timeDimension: BaseTimeDimension) {
     return timeDimension.timeSeries().map(
       ([from, to]) => `select to_timestamp('${from}') date_from, to_timestamp('${to}') date_to`
     ).join(' UNION ALL ');
@@ -171,7 +142,7 @@ export class CubeStoreQuery extends BaseQuery {
     return `IF(${sql}, 1, 0)`;
   }
 
-  public hllMerge(sql) {
+  public hllMerge(sql: string) {
     return `merge(${sql})`;
   }
 
@@ -196,7 +167,7 @@ export class CubeStoreQuery extends BaseQuery {
     regularMeasures: BaseMeasure[],
     multipliedMeasures: BaseMeasure[],
     cumulativeMeasures: Array<[boolean, BaseMeasure]>,
-    preAggregationForQuery: any
+    preAggregationForQuery: PreAggregationForQuery
   ) {
     const hasDateRange = this.timeDimensions.filter(d => !d.dateRange && d.granularity).length === 0;
     if ((this.cubeStoreRollingWindowJoin && hasDateRange) || !cumulativeMeasures.length) {
@@ -209,11 +180,17 @@ export class CubeStoreQuery extends BaseQuery {
     const timeDimension = this.timeDimensions.find(d => d.granularity || d.dateRange);
     const timeDimensionWithGranularity = timeDimension?.granularity ? timeDimension : null;
     const baseQueryAlias = this.cubeAlias('base');
-    const maxRollingWindow = cumulativeMeasuresWithoutMultiplied.reduce((a, b) => this.maxRollingWindow(a, b.rollingWindowDefinition()), <RollingWindow><unknown>null);
+    const maxRollingWindow = cumulativeMeasuresWithoutMultiplied
+      .map(m => m.rollingWindowDefinition())
+      .reduce((a, b) => this.maxRollingWindow(a, b));
     const commonDateCondition =
       this.rollingWindowDateJoinCondition(maxRollingWindow.trailing, maxRollingWindow.leading, maxRollingWindow.offset);
-    const filters: (BaseSegment | BaseFilter | BaseGroupFilter)[] = [...this.segments, ...this.filters, ...(
-      timeDimension?.dateRange && this.dateFromStartToEndConditionSql(commonDateCondition, true, true) || []
+    const filters: FilterToWhere[] = [...this.segments, ...this.filters, ...(
+      timeDimension?.dateRange && this.dateFromStartToEndConditionSql(
+        commonDateCondition,
+        true,
+        true
+      ) || []
     )];
     const rollupGranularity = this.preAggregations?.castGranularity(preAggregationForQuery.preAggregation.granularity) || 'day';
     const granularityOverride = timeDimensionWithGranularity &&
@@ -242,18 +219,25 @@ export class CubeStoreQuery extends BaseQuery {
     );
   }
 
-  public overTimeSeriesSelectRollup(cumulativeMeasures, otherMeasures, baseQuery, baseQueryAlias, timeDimension, preAggregationForQuery) {
+  public overTimeSeriesSelectRollup(
+    cumulativeMeasures: BaseMeasure[],
+    otherMeasures: BaseMeasure[],
+    baseQuery: string,
+    baseQueryAlias: string,
+    timeDimension: BaseTimeDimension | null,
+    preAggregationForQuery: PreAggregationForQuery
+  ) {
     const cumulativeDimensions = this.dimensions.map(s => s.cumulativeSelectColumns()).filter(c => !!c).join(', ');
     const partitionByClause = this.dimensions.length ? `PARTITION BY ${cumulativeDimensions}` : '';
     const groupByDimensionClause = otherMeasures.length && timeDimension ? ` GROUP BY DIMENSION ${timeDimension.dimensionSql()}` : '';
     const rollingWindowOrGroupByClause = timeDimension ?
-      ` ROLLING_WINDOW DIMENSION ${timeDimension.aliasName()}${partitionByClause}${groupByDimensionClause} FROM ${this.timeGroupedColumn(timeDimension.granularity, timeDimension.localDateTimeFromOrBuildRangeParam())} TO ${this.timeGroupedColumn(timeDimension.granularity, timeDimension.localDateTimeToOrBuildRangeParam())} EVERY INTERVAL '1 ${timeDimension.granularity}'` :
+      ` ROLLING_WINDOW DIMENSION ${timeDimension.aliasName()}${partitionByClause}${groupByDimensionClause} FROM ${this.timeGroupedColumn(timeDimension.granularity!, timeDimension.localDateTimeFromOrBuildRangeParam())} TO ${this.timeGroupedColumn(timeDimension.granularity!, timeDimension.localDateTimeToOrBuildRangeParam())} EVERY INTERVAL '1 ${timeDimension.granularity}'` :
       this.groupByClause();
     const forSelect = this.overTimeSeriesForSelectRollup(cumulativeMeasures, otherMeasures, timeDimension, preAggregationForQuery);
     return `SELECT ${forSelect} FROM (${baseQuery}) ${baseQueryAlias}${rollingWindowOrGroupByClause}`;
   }
 
-  public toInterval(interval) {
+  public toInterval(interval: string) {
     if (interval === 'unbounded') {
       return 'UNBOUNDED';
     } else {
@@ -261,13 +245,7 @@ export class CubeStoreQuery extends BaseQuery {
     }
   }
 
-  public maxRollingWindow(a: RollingWindow, b: RollingWindow): RollingWindow {
-    if (!a) {
-      return b;
-    }
-    if (!b) {
-      return a;
-    }
+  public maxRollingWindow(a: FixedRollingWindow, b: FixedRollingWindow): FixedRollingWindow {
     let trailing;
     if (a.trailing === 'unbounded' || b.trailing === 'unbounded') {
       trailing = 'unbounded';
@@ -302,7 +280,12 @@ export class CubeStoreQuery extends BaseQuery {
     };
   }
 
-  public overTimeSeriesForSelectRollup(cumulativeMeasures, otherMeasures, timeDimension, preAggregationForQuery) {
+  public overTimeSeriesForSelectRollup(
+    cumulativeMeasures: BaseMeasure[],
+    otherMeasures: BaseMeasure[],
+    timeDimension: BaseTimeDimension | null,
+    preAggregationForQuery: PreAggregationForQuery
+  ) {
     const rollupMeasures = this.preAggregations.rollupMeasures(preAggregationForQuery);
     const renderedReference = rollupMeasures.map(measure => {
       const m = this.newMeasure(measure);
@@ -316,7 +299,11 @@ export class CubeStoreQuery extends BaseQuery {
           const rollingMeasure = `ROLLING(${measureSql} ${preceding && following ? 'RANGE BETWEEN ' : 'RANGE '}${preceding}${preceding && following ? ' AND ' : ''}${following}${offset})`;
           return this.topAggregateWrap(m.measureDefinition(), rollingMeasure);
         } else {
-          const conditionFn = m.isCumulative() ? this.dateFromStartToEndConditionSql(m.dateJoinCondition(), true, true)[0] : timeDimension;
+          const conditionFn = m.isCumulative() ? this.dateFromStartToEndConditionSql(
+            m.dateJoinCondition() as [BaseTimeDimension, DateJoinConditionFn][],
+            true,
+            true
+          )[0] : timeDimension;
           return this.evaluateSymbolSqlWithContext(
             () => {
               const aliasName = m.aliasName();
@@ -358,11 +345,27 @@ export class CubeStoreQuery extends BaseQuery {
     templates.operators.is_not_distinct_from = 'IS NOT DISTINCT FROM';
     templates.expressions.wrap_segment_select = 'IF({{ expr }}, 1, 0)';
     templates.expressions.wrap_segment_filter = '{{ expr }} = 1';
+    // CONCAT rather than `||`: Cube Store before v1.6 rejects `||` with "Unsupported SQL binary
+    // operator StringConcat", and a deployment may run an older Cube Store than its Cube API.
+    // Matches what the legacy planner emits (`concatStringsSql`, `CubeStoreFilter.likeIgnoreCase`).
+    // ILIKE is already case-insensitive in Cube Store, so the value isn't wrapped in LOWER.
+    templates.expressions.concat_strings = 'CONCAT({{ strings | join(\', \' ) }})';
+    templates.filters.like_pattern = 'CONCAT({% if start_wild %}\'%\'{% else %}\'\'{% endif %}, {{ value }}, {% if end_wild %}\'%\'{% else %}\'\'{% endif %})';
     // CubeStore has no native FULL OUTER JOIN (it is emulated via LEFT JOIN chains), and its
     // distributed join executor assumes the left-most table is the split root, so RIGHT/FULL
     // across partitioned tables is unsafe. Don't push those join types down to CubeStore.
     delete templates.join_types.full;
     delete templates.join_types.right;
+    templates.functions.SPLITPART = 'SPLIT_PART({{ args_concat }})';
+    delete templates.functions.WIDTH_BUCKET;
+    // Multi-stage results are combined as UNION ALL + GROUP BY instead of a keys
+    // grid LEFT JOINed to every measure subquery: CTEs are inlined, so the grid
+    // would read each of them twice. A bare NULL unifies with any column type.
+    templates.tesseract.full_key_aggregate_union_null = 'NULL';
     return templates;
+  }
+
+  protected override unionFullKeyAggregateEnabled(): boolean {
+    return getEnv('tesseractCubeStoreUnionFullKeyAggregate');
   }
 }

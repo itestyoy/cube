@@ -4,6 +4,7 @@ mod cost;
 pub mod language;
 pub mod rewriter;
 pub mod rules;
+pub mod shared_list;
 
 use self::analysis::{LogicalPlanData, MemberNameToExpr};
 use crate::compile::rewrite::{
@@ -58,6 +59,20 @@ impl Display for LikeType {
 pub enum WrappedSelectType {
     Projection,
     Aggregate,
+}
+
+/// Whether a `CubeScan` sits inside a `CubeScanWrapper`, and then where the SQL the
+/// wrapper renders on top of it reads from
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
+pub enum ScanWrapping {
+    None,
+    /// Cube generates the SQL of the scan for its data source, and the wrapper renders
+    /// in that dialect
+    DataSource,
+    /// Cube generates the SQL of the scan over a Cube Store pre-aggregation, and the
+    /// wrapper renders in the Cube Store dialect. It is one plan among the others for the
+    /// same scan: extraction drops it when Cube says it matches no pre-aggregation
+    PreAggregation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
@@ -294,6 +309,15 @@ crate::plan_to_language! {
             join_type: JoinType,
         },
 
+        // A set operation over inputs that are all pushed down to the same data source.
+        // Unlike `Union`, which is post processing in DataFusion, this one renders as a
+        // `UNION` in the generated SQL and is evaluated by the data source itself.
+        WrappedUnion {
+            inputs: Vec<LogicalPlan>,
+            distinct: bool,
+            alias: Option<String>,
+        },
+
         CubeScan {
             alias_to_cube: Vec<(String, String)>,
             members: Vec<LogicalPlan>,
@@ -303,7 +327,7 @@ crate::plan_to_language! {
             offset: Option<usize>,
             split: bool,
             can_pushdown_join: bool,
-            wrapped: bool,
+            wrapped: ScanWrapping,
             ungrouped: bool,
             join_hints: Vec<Vec<String>>,
         },
@@ -311,9 +335,18 @@ crate::plan_to_language! {
             input: Arc<LogicalPlan>,
             finalized: bool,
         },
+        // A pulled up form of a subquery of a wrapped select, rendered as the plan it holds.
+        // The forms of a subquery are kept in a class of their own, apart from the plans and
+        // scans of the subquery, one per data source of the query the subquery is pulled into
+        WrappedSubquery {
+            input: Arc<LogicalPlan>,
+            input_data_source: Arc<LogicalPlan>,
+        },
         AllMembers {
             cube: String,
             alias: String,
+            // The query reads every column of the scan, as `SELECT *` does
+            selected: bool,
         },
         Distinct {
             input: Arc<LogicalPlan>,
@@ -482,6 +515,8 @@ crate::plan_to_language! {
             // Data source restriction for SQL generation imposed by `input` of LP node being rewritten
             // Will be provided from top, when wrapping new LP node, and for initial CubeScan wrap
             // `None` means it is not restricted yet, any data source could work here
+            // A scan over a view spanning data sources gets one context per data source it
+            // reaches, and only members of that data source are pushed into each of them
             input_data_source: Option<String>,
         },
         WrapperPushdownReplacer {
@@ -557,6 +592,26 @@ crate::plan_to_language! {
 }
 
 // trace_macros!(false);
+
+/// Positions of `WrappedSelect` children, for code that reads the node instead of matching it
+/// with a pattern. Keep in sync with the `WrappedSelect` definition above.
+pub const WRAPPED_SELECT_SELECT_TYPE: usize = 0;
+pub const WRAPPED_SELECT_PROJECTION_EXPR: usize = 1;
+pub const WRAPPED_SELECT_SUBQUERIES: usize = 2;
+pub const WRAPPED_SELECT_GROUP_EXPR: usize = 3;
+pub const WRAPPED_SELECT_AGGR_EXPR: usize = 4;
+pub const WRAPPED_SELECT_WINDOW_EXPR: usize = 5;
+pub const WRAPPED_SELECT_FROM: usize = 6;
+pub const WRAPPED_SELECT_JOINS: usize = 7;
+pub const WRAPPED_SELECT_FILTER_EXPR: usize = 8;
+pub const WRAPPED_SELECT_HAVING_EXPR: usize = 9;
+pub const WRAPPED_SELECT_LIMIT: usize = 10;
+pub const WRAPPED_SELECT_OFFSET: usize = 11;
+pub const WRAPPED_SELECT_ORDER_EXPR: usize = 12;
+pub const WRAPPED_SELECT_ALIAS: usize = 13;
+pub const WRAPPED_SELECT_DISTINCT: usize = 14;
+pub const WRAPPED_SELECT_PUSH_TO_CUBE: usize = 15;
+pub const WRAPPED_SELECT_UNGROUPED_SCAN: usize = 16;
 
 #[macro_export]
 macro_rules! var_iter {
@@ -818,6 +873,27 @@ where
     .unwrap()
 }
 
+/// [`transforming_rewrite`] whose transform yields any number of substitutions, each applied
+/// as its own instance of the applier pattern and unioned with the matched class. For a
+/// match that has several valid outcomes at once, like a scan over a view spanning data
+/// sources that gets one wrapper context per data source.
+pub fn transforming_rewrite_multi<T>(
+    name: &str,
+    searcher: String,
+    applier: String,
+    transform_fn: T,
+) -> CubeRewrite
+where
+    T: Fn(&mut CubeEGraph, &Subst) -> Vec<Subst> + Sync + Send + 'static,
+{
+    Rewrite::new(
+        name.to_string(),
+        searcher.parse::<Pattern<LogicalPlanLanguage>>().unwrap(),
+        MultiTransformingPattern::new(applier.as_str(), transform_fn),
+    )
+    .unwrap()
+}
+
 pub fn transforming_rewrite_with_root<T>(
     name: &str,
     searcher: String,
@@ -885,6 +961,10 @@ where
     .unwrap()
 }
 
+/// Every combination of one match per element of a list. `substs` holds the matches of
+/// every element back to back, `prevs` links each match to a match of the previous element
+/// that agrees with it on the top level variables, and `start` marks the last element's range,
+/// so walking `prevs` from there spells out a combination.
 struct ListMatches {
     len: usize,
     substs: Vec<Subst>,
@@ -911,6 +991,14 @@ impl ListMatches {
     }
 }
 
+/// Every match of every element of a list, kept apart per element rather than combined,
+/// for an applier that builds each element from all of its matches at once: the
+/// combinations are not needed there, and their count is the product of the alternatives.
+/// One group per assignment of the top level variables, an element's matches at its index.
+struct ListElemMatches {
+    groups: Vec<Vec<Vec<Subst>>>,
+}
+
 #[derive(Clone, PartialEq)]
 pub enum ListType {
     ProjectionExpr,
@@ -926,7 +1014,10 @@ pub enum ListType {
     WrappedSelectGroupExpr,
     WrappedSelectAggrExpr,
     WrappedSelectWindowExpr,
+    WrappedSelectJoins,
     CubeScanMembers,
+    UnionInputs,
+    WrappedUnionInputs,
 }
 
 impl ListType {
@@ -947,7 +1038,10 @@ impl ListType {
             Self::WrappedSelectGroupExpr => wrapped_select_group_expr_empty_tail(),
             Self::WrappedSelectAggrExpr => wrapped_select_aggr_expr_empty_tail(),
             Self::WrappedSelectWindowExpr => wrapped_select_window_expr_empty_tail(),
+            Self::WrappedSelectJoins => wrapped_select_joins_empty_tail(),
             Self::CubeScanMembers => cube_scan_members_empty_tail(),
+            Self::UnionInputs => union_inputs_empty_tail(),
+            Self::WrappedUnionInputs => wrapped_union_inputs_empty_tail(),
         }
     }
 }
@@ -964,6 +1058,13 @@ struct ListNodeSearcher {
     list_pattern: Pattern<LogicalPlanLanguage>,
     elem_pattern: Pattern<LogicalPlanLanguage>,
     top_level_elem_vars: Vec<Var>,
+    /// Lists shorter than this do not match. A set operation needs it: one query is not a
+    /// union, and folding a `Distinct` into a single-query one would drop the deduplication
+    /// with no operator to render it on.
+    min_elements: usize,
+    /// Report the matches of every element as [`ListElemMatches`] instead of combining them
+    /// into [`ListMatches`]. Only for an applier that consumes them per element.
+    per_elem: bool,
 }
 
 impl ListNodeSearcher {
@@ -974,7 +1075,19 @@ impl ListNodeSearcher {
             list_pattern: list_pattern.parse().unwrap(),
             elem_pattern: elem_pattern.parse().unwrap(),
             top_level_elem_vars: vec![],
+            min_elements: 1,
+            per_elem: false,
         }
+    }
+
+    fn with_per_elem_matches(mut self) -> Self {
+        self.per_elem = true;
+        self
+    }
+
+    fn with_min_elements(mut self, min_elements: usize) -> Self {
+        self.min_elements = min_elements;
+        self
     }
 
     fn with_top_level_elem_vars(mut self, vars: &[&str]) -> Self {
@@ -1031,8 +1144,17 @@ impl ListNodeSearcher {
             ListType::WrappedSelectWindowExpr => {
                 matches!(node, LogicalPlanLanguage::WrappedSelectWindowExpr(_))
             }
+            ListType::WrappedSelectJoins => {
+                matches!(node, LogicalPlanLanguage::WrappedSelectJoins(_))
+            }
             ListType::CubeScanMembers => {
                 matches!(node, LogicalPlanLanguage::CubeScanMembers(_))
+            }
+            ListType::UnionInputs => {
+                matches!(node, LogicalPlanLanguage::UnionInputs(_))
+            }
+            ListType::WrappedUnionInputs => {
+                matches!(node, LogicalPlanLanguage::WrappedUnionInputs(_))
             }
         }
     }
@@ -1047,7 +1169,12 @@ impl ListNodeSearcher {
         let list_id = list_subst[self.list_var];
         for node in egraph[list_id].iter() {
             let list_children = node.children();
-            if !self.match_node(node) || list_children.is_empty() {
+            if !self.match_node(node) || list_children.len() < self.min_elements.max(1) {
+                continue;
+            }
+
+            if self.per_elem {
+                self.search_elem_matches(egraph, limit, list_children, list_subst, output);
                 continue;
             }
 
@@ -1096,6 +1223,57 @@ impl ListNodeSearcher {
                 subst.data = Some(Arc::new(list_matches));
                 output.push(subst);
             }
+        }
+    }
+
+    /// Collect the matches of every element into [`ListElemMatches`]: grouped by the values
+    /// of the top level variables, so a group holds only matches that agree on them, and
+    /// dropped when any element has no match in it. `limit` caps the matches of every
+    /// element and ends its search there; the combining path caps only its first element.
+    fn search_elem_matches(
+        &self,
+        egraph: &CubeEGraph,
+        limit: usize,
+        list_children: &[Id],
+        list_subst: &Subst,
+        output: &mut Vec<Subst>,
+    ) {
+        let mut groups: Vec<(Vec<Option<Id>>, Vec<Vec<Subst>>)> = vec![];
+        for (index, &list_child) in list_children.iter().enumerate() {
+            let mut kept = 0;
+            self.elem_pattern
+                .search_eclass_with_fn(egraph, list_child, |subst| {
+                    if kept >= limit {
+                        return Err(());
+                    }
+                    kept += 1;
+                    let key = self
+                        .top_level_elem_vars
+                        .iter()
+                        .map(|&v| subst.get(v).copied())
+                        .collect::<Vec<_>>();
+                    let group = match groups.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, group)) => group,
+                        None => {
+                            groups.push((key, vec![vec![]; list_children.len()]));
+                            &mut groups.last_mut().unwrap().1
+                        }
+                    };
+                    group[index].push(subst.clone());
+                    Ok(())
+                })
+                .unwrap_or_default();
+        }
+
+        let groups = groups
+            .into_iter()
+            .map(|(_, group)| group)
+            .filter(|group| group.iter().all(|substs| !substs.is_empty()))
+            .collect::<Vec<_>>();
+        if !groups.is_empty() {
+            let mut subst = list_subst.clone();
+            subst.data = Some(Arc::new(ListElemMatches { groups }));
+            output.push(subst);
         }
     }
 }
@@ -1195,7 +1373,10 @@ impl ListNodeApplierList {
             ListType::WrappedSelectGroupExpr => LogicalPlanLanguage::WrappedSelectGroupExpr(list),
             ListType::WrappedSelectAggrExpr => LogicalPlanLanguage::WrappedSelectAggrExpr(list),
             ListType::WrappedSelectWindowExpr => LogicalPlanLanguage::WrappedSelectWindowExpr(list),
+            ListType::WrappedSelectJoins => LogicalPlanLanguage::WrappedSelectJoins(list),
             ListType::CubeScanMembers => LogicalPlanLanguage::CubeScanMembers(list),
+            ListType::UnionInputs => LogicalPlanLanguage::UnionInputs(list),
+            ListType::WrappedUnionInputs => LogicalPlanLanguage::WrappedUnionInputs(list),
         }
     }
 }
@@ -1206,9 +1387,37 @@ pub struct ListApplierListPattern {
     elem_pattern: String,
 }
 
+type ListNodeTransform = Box<dyn Fn(&mut CubeEGraph, &mut Subst) -> bool + Sync + Send>;
+
 struct ListNodeApplier {
     list_pattern: PatternAst<LogicalPlanLanguage>,
     lists: Vec<ListNodeApplierList>,
+    /// Runs once the substitution carries the list's own variables, so it can build nodes
+    /// the pattern cannot spell out. Returning false drops this match.
+    transform: Option<ListNodeTransform>,
+    /// The variables the transform inserts. Only these are exempt from egg's check that the
+    /// searcher binds every variable the applier uses, so a typo anywhere else in the
+    /// applier still fails when the rule is built rather than when it first matches.
+    transform_vars: Vec<Var>,
+    /// Build every list element from the class all of the element's matches resolve to,
+    /// instead of building one list per combination of matches. The searcher has to report
+    /// [`ListElemMatches`] for this. Every list gets one node per group of matches, so the
+    /// elements' alternatives never multiply the nodes of the list or of anything built on
+    /// top of it.
+    per_elem: bool,
+}
+
+impl ListNodeApplier {
+    fn with_transform(mut self, transform: ListNodeTransform, transform_vars: &[&str]) -> Self {
+        self.transform = Some(transform);
+        self.transform_vars = transform_vars.iter().map(|v| v.parse().unwrap()).collect();
+        self
+    }
+
+    fn with_per_elem_matches(mut self) -> Self {
+        self.per_elem = true;
+        self
+    }
 }
 
 impl ListNodeApplier {
@@ -1233,6 +1442,9 @@ impl ListNodeApplier {
         lists: impl IntoIterator<Item = ListApplierListPattern>,
     ) -> Self {
         Self {
+            transform: None,
+            transform_vars: vec![],
+            per_elem: false,
             list_pattern: list_pattern.parse().unwrap(),
             lists: lists
                 .into_iter()
@@ -1259,6 +1471,14 @@ impl Applier<LogicalPlanLanguage, LogicalPlanAnalysis> for ListNodeApplier {
             .data
             .as_ref()
             .expect("no data, did you use ListNodeSearcher?");
+
+        if self.per_elem {
+            let elem_matches = data
+                .downcast_ref::<ListElemMatches>()
+                .expect("wrong data type, did you use ListNodeSearcher::with_per_elem_matches?");
+            return self.apply_per_elem(egraph, eclass, subst, elem_matches);
+        }
+
         let list_matches = data.downcast_ref::<ListMatches>().expect("wrong data type");
 
         let mut subst = subst.clone();
@@ -1278,6 +1498,11 @@ impl Applier<LogicalPlanLanguage, LogicalPlanAnalysis> for ListNodeApplier {
             }
             let mut subst = subst.clone();
             subst.extend(list_substs[0].iter());
+            if let Some(transform) = &self.transform {
+                if !transform(egraph, &mut subst) {
+                    return;
+                }
+            }
             let new_id = egraph.add_instantiation(&self.list_pattern, &subst);
             if egraph.union(eclass, new_id) {
                 result_ids.push(new_id);
@@ -1294,7 +1519,73 @@ impl Applier<LogicalPlanLanguage, LogicalPlanAnalysis> for ListNodeApplier {
             vars.extend(list.elem_pattern.vars());
             vars.retain(|v| *v != list.new_list_var); // this is bound by the applier itself
         }
+        vars.retain(|v| !self.transform_vars.contains(v)); // and these by the transform
         vars
+    }
+}
+
+impl ListNodeApplier {
+    /// Instantiate every list once per group. An element's node is instantiated from each of
+    /// its matches and all of them have to resolve to one class, which is what the list
+    /// holds: that is the case with the searcher's own element pattern, where every match
+    /// maps back to the class the element was matched in, and anything else would put
+    /// unrelated plans into one class, so it is asserted. The transform and the list pattern
+    /// see the top level variables and the element variables of the first match of the
+    /// first element, so they must not depend on which alternative of an element that is.
+    fn apply_per_elem(
+        &self,
+        egraph: &mut CubeEGraph,
+        mut eclass: Id,
+        subst: &Subst,
+        elem_matches: &ListElemMatches,
+    ) -> Vec<Id> {
+        let mut result_ids = vec![];
+        for group in &elem_matches.groups {
+            let mut subst = subst.clone();
+            for list in &self.lists {
+                let new_list = group
+                    .iter()
+                    .map(|elem_substs| {
+                        let instantiate = |egraph: &mut CubeEGraph, elem_subst: &Subst| {
+                            let mut subst = subst.clone();
+                            subst.extend(elem_subst.iter());
+                            egraph.add_instantiation(&list.elem_pattern, &subst)
+                        };
+                        let elem = instantiate(egraph, &elem_substs[0]);
+                        let elem = egraph.find(elem);
+                        // The other alternatives are instantiated only to be checked, so
+                        // only where the check runs
+                        if cfg!(debug_assertions) {
+                            for elem_subst in &elem_substs[1..] {
+                                let id = instantiate(egraph, elem_subst);
+                                assert_eq!(
+                                    egraph.find(id),
+                                    elem,
+                                    "the applier's element pattern must be the searcher's, \
+                                     so every alternative resolves to the element's class"
+                                );
+                            }
+                        }
+                        elem
+                    })
+                    .collect();
+
+                subst.insert(list.new_list_var, egraph.add(list.make_node(new_list)));
+            }
+            subst.extend(group[0][0].iter());
+            if let Some(transform) = &self.transform {
+                if !transform(egraph, &mut subst) {
+                    continue;
+                }
+            }
+            let new_id = egraph.add_instantiation(&self.list_pattern, &subst);
+            if egraph.union(eclass, new_id) {
+                result_ids.push(new_id);
+                eclass = new_id;
+            }
+        }
+
+        result_ids
     }
 }
 
@@ -1465,6 +1756,20 @@ fn agg_fun_expr(
     distinct: impl Display,
     within_group: impl Display,
 ) -> String {
+    agg_fun_expr_var_arg(
+        fun_name,
+        list_expr("AggregateFunctionExprArgs", args),
+        distinct,
+        within_group,
+    )
+}
+
+fn agg_fun_expr_var_arg(
+    fun_name: impl Display,
+    arg_list: impl Display,
+    distinct: impl Display,
+    within_group: impl Display,
+) -> String {
     let prefix = if fun_name.to_string().starts_with("?") {
         ""
     } else {
@@ -1472,12 +1777,16 @@ fn agg_fun_expr(
     };
     format!(
         "(AggregateFunctionExpr {}{} {} {} {})",
-        prefix,
-        fun_name,
-        list_expr("AggregateFunctionExprArgs", args),
-        distinct,
-        within_group,
+        prefix, fun_name, arg_list, distinct, within_group,
     )
+}
+
+fn agg_fun_expr_args(left: impl Display, right: impl Display) -> String {
+    format!("(AggregateFunctionExprArgs {} {})", left, right)
+}
+
+fn agg_fun_expr_args_empty_tail() -> String {
+    "AggregateFunctionExprArgs".to_string()
 }
 
 fn agg_fun_expr_within_group(left: impl Display, right: impl Display) -> String {
@@ -1641,13 +1950,29 @@ fn wrapped_select_join(input: impl Display, expr: impl Display, join_type: impl 
     format!("(WrappedSelectJoin {} {} {})", input, expr, join_type)
 }
 
-#[allow(dead_code)]
-fn wrapped_select_joins(left: impl Display, right: impl Display) -> String {
-    format!("(WrappedSelectJoins {} {})", left, right)
+/// A flat join list of a `WrappedSelect`, in the order the query joins them in
+fn wrapped_select_joins(joins: Vec<impl Display>) -> String {
+    flat_list_expr("WrappedSelectJoins", joins, true)
 }
 
 fn wrapped_select_joins_empty_tail() -> String {
-    "WrappedSelectJoins".to_string()
+    wrapped_select_joins(Vec::<String>::new())
+}
+
+fn wrapped_union(inputs: impl Display, distinct: impl Display, alias: impl Display) -> String {
+    format!("(WrappedUnion {inputs} {distinct} {alias})")
+}
+
+fn union(inputs: impl Display, alias: impl Display) -> String {
+    format!("(Union {inputs} {alias})")
+}
+
+fn union_inputs_empty_tail() -> String {
+    "(UnionInputs)".to_string()
+}
+
+fn wrapped_union_inputs_empty_tail() -> String {
+    "(WrappedUnionInputs)".to_string()
 }
 
 fn wrapped_select_filter_expr(left: impl Display, right: impl Display) -> String {
@@ -2147,8 +2472,8 @@ fn cube_scan_members_empty_tail() -> String {
     format!("CubeScanMembers")
 }
 
-fn all_members(cube: impl Display, alias: impl Display) -> String {
-    format!("(AllMembers {} {})", cube, alias)
+fn all_members(cube: impl Display, alias: impl Display, selected: impl Display) -> String {
+    format!("(AllMembers {} {} {})", cube, alias, selected)
 }
 
 fn cube_scan_filters(left: impl Display, right: impl Display) -> String {
@@ -2276,6 +2601,10 @@ fn cube_scan(
 
 fn cube_scan_wrapper(input: impl Display, finalized: impl Display) -> String {
     format!("(CubeScanWrapper {} {})", input, finalized)
+}
+
+fn wrapped_subquery(input: impl Display, input_data_source: impl Display) -> String {
+    format!("(WrappedSubquery {} {})", input, input_data_source)
 }
 
 fn multi_fact_join_wrapper(input: impl Display, join_members: impl Display) -> String {
@@ -2444,6 +2773,114 @@ where
     }
 }
 
+pub struct MultiTransformingPattern<T>
+where
+    T: Fn(&mut CubeEGraph, &Subst) -> Vec<Subst>,
+{
+    pattern: Pattern<LogicalPlanLanguage>,
+    substitutions: T,
+}
+
+impl<T> MultiTransformingPattern<T>
+where
+    T: Fn(&mut CubeEGraph, &Subst) -> Vec<Subst>,
+{
+    pub fn new(pattern: &str, substitutions: T) -> Self {
+        Self {
+            pattern: pattern.parse().unwrap(),
+            substitutions,
+        }
+    }
+}
+
+impl<T> Applier<LogicalPlanLanguage, LogicalPlanAnalysis> for MultiTransformingPattern<T>
+where
+    T: Fn(&mut CubeEGraph, &Subst) -> Vec<Subst>,
+{
+    fn apply_one(
+        &self,
+        egraph: &mut CubeEGraph,
+        eclass: Id,
+        subst: &Subst,
+        searcher_ast: Option<&PatternAst<LogicalPlanLanguage>>,
+        rule_name: Symbol,
+    ) -> Vec<Id> {
+        (self.substitutions)(egraph, subst)
+            .iter()
+            .flat_map(|subst| {
+                self.pattern
+                    .apply_one(egraph, eclass, subst, searcher_ast, rule_name)
+            })
+            .collect()
+    }
+}
+
+/// `list_rewrite_with_lists_and_vars` with a transform. The transform runs once the
+/// substitution carries the list's own variables — including the `top_level_elem_vars`
+/// every element agreed on — so it can build what a pattern cannot: a cleared replacer
+/// context, an alias converted to another node type.
+pub fn transforming_list_rewrite_with_lists_and_vars<T>(
+    name: &str,
+    list_type: ListType,
+    searcher: ListPattern,
+    applier_pattern: &str,
+    lists: impl IntoIterator<Item = ListApplierListPattern>,
+    top_level_elem_vars: &[&str],
+    min_elements: usize,
+    transform_vars: &[&str],
+    transform_fn: T,
+) -> CubeRewrite
+where
+    T: Fn(&mut CubeEGraph, &mut Subst) -> bool + Sync + Send + 'static,
+{
+    let searcher = ListNodeSearcher::new(
+        list_type,
+        &searcher.list_var,
+        &searcher.pattern,
+        &searcher.elem,
+    )
+    .with_top_level_elem_vars(top_level_elem_vars)
+    .with_min_elements(min_elements);
+    let applier = ListNodeApplier::from_lists(applier_pattern, lists)
+        .with_transform(Box::new(transform_fn), transform_vars);
+    Rewrite::new(name.to_string(), searcher, applier).unwrap()
+}
+
+/// `transforming_list_rewrite_with_lists_and_vars` for a list whose elements have many
+/// alternatives each: rather than one list per combination of alternatives, their product,
+/// every list element is built from all of the element's alternatives at once, so the list,
+/// and everything the rewrite builds on it, is a single node no matter how many forms each
+/// element takes. See [`ListNodeApplier::apply_per_elem`] for what the element pattern of
+/// an applier list may be.
+pub fn transforming_list_rewrite_per_elem_with_lists_and_vars<T>(
+    name: &str,
+    list_type: ListType,
+    searcher: ListPattern,
+    applier_pattern: &str,
+    lists: impl IntoIterator<Item = ListApplierListPattern>,
+    top_level_elem_vars: &[&str],
+    min_elements: usize,
+    transform_vars: &[&str],
+    transform_fn: T,
+) -> CubeRewrite
+where
+    T: Fn(&mut CubeEGraph, &mut Subst) -> bool + Sync + Send + 'static,
+{
+    let searcher = ListNodeSearcher::new(
+        list_type,
+        &searcher.list_var,
+        &searcher.pattern,
+        &searcher.elem,
+    )
+    .with_top_level_elem_vars(top_level_elem_vars)
+    .with_min_elements(min_elements)
+    .with_per_elem_matches();
+    let applier = ListNodeApplier::from_lists(applier_pattern, lists)
+        .with_transform(Box::new(transform_fn), transform_vars)
+        .with_per_elem_matches();
+    Rewrite::new(name.to_string(), searcher, applier).unwrap()
+}
+
 pub fn transform_original_expr_to_alias(
     alias_expr_var: &'static str,
 ) -> impl Fn(&mut CubeEGraph, Id, &mut Subst) -> bool {
@@ -2483,4 +2920,101 @@ pub fn extract_exprlist_from_groupping_set(exprs: &Vec<Expr>) -> Vec<Expr> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_select_positions_match_definition() {
+        let expr: egg::RecExpr<LogicalPlanLanguage> = wrapped_select(
+            "WrappedSelectSelectType:Aggregate",
+            wrapped_select_projection_expr_empty_tail(),
+            wrapped_select_subqueries_empty_tail(),
+            wrapped_select_group_expr_empty_tail(),
+            wrapped_select_aggr_expr_empty_tail(),
+            wrapped_select_window_expr_empty_tail(),
+            // Any node of a type no other slot holds
+            "CubeScanWrapperFinalized:false",
+            wrapped_select_joins_empty_tail(),
+            wrapped_select_filter_expr_empty_tail(),
+            wrapped_select_having_expr_empty_tail(),
+            "WrappedSelectLimit:None",
+            "WrappedSelectOffset:None",
+            wrapped_select_order_expr_empty_tail(),
+            "WrappedSelectAlias:None",
+            "WrappedSelectDistinct:false",
+            "WrappedSelectPushToCube:false",
+            "WrappedSelectUngroupedScan:false",
+        )
+        .parse()
+        .unwrap();
+
+        let LogicalPlanLanguage::WrappedSelect(params) = expr.as_ref().last().unwrap() else {
+            panic!("not a WrappedSelect");
+        };
+        assert_eq!(params.len(), 17, "a child was added or removed");
+        let at = |position: usize| &expr[params[position]];
+        use LogicalPlanLanguage as L;
+        assert!(matches!(
+            at(WRAPPED_SELECT_SELECT_TYPE),
+            L::WrappedSelectSelectType(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_PROJECTION_EXPR),
+            L::WrappedSelectProjectionExpr(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_SUBQUERIES),
+            L::WrappedSelectSubqueries(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_GROUP_EXPR),
+            L::WrappedSelectGroupExpr(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_AGGR_EXPR),
+            L::WrappedSelectAggrExpr(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_WINDOW_EXPR),
+            L::WrappedSelectWindowExpr(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_FROM),
+            L::CubeScanWrapperFinalized(_)
+        ));
+        assert!(matches!(at(WRAPPED_SELECT_JOINS), L::WrappedSelectJoins(_)));
+        assert!(matches!(
+            at(WRAPPED_SELECT_FILTER_EXPR),
+            L::WrappedSelectFilterExpr(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_HAVING_EXPR),
+            L::WrappedSelectHavingExpr(_)
+        ));
+        assert!(matches!(at(WRAPPED_SELECT_LIMIT), L::WrappedSelectLimit(_)));
+        assert!(matches!(
+            at(WRAPPED_SELECT_OFFSET),
+            L::WrappedSelectOffset(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_ORDER_EXPR),
+            L::WrappedSelectOrderExpr(_)
+        ));
+        assert!(matches!(at(WRAPPED_SELECT_ALIAS), L::WrappedSelectAlias(_)));
+        assert!(matches!(
+            at(WRAPPED_SELECT_DISTINCT),
+            L::WrappedSelectDistinct(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_PUSH_TO_CUBE),
+            L::WrappedSelectPushToCube(_)
+        ));
+        assert!(matches!(
+            at(WRAPPED_SELECT_UNGROUPED_SCAN),
+            L::WrappedSelectUngroupedScan(_)
+        ));
+    }
 }

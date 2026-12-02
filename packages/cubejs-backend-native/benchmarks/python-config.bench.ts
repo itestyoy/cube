@@ -25,7 +25,6 @@ describe('Python Configuration Loading', () => {
     // Load file contents once for all benchmarks
     const configPath = path.join(process.cwd(), 'benchmarks', 'fixtures', 'config.py');
     const configAsyncPath = path.join(process.cwd(), 'benchmarks', 'fixtures', 'config-async.py');
-    const oldConfigPath = path.join(process.cwd(), 'test', 'old-config.py');
 
     [configContent, configAsyncContent] = await Promise.all([
       fs.readFile(configPath, 'utf8'),
@@ -82,7 +81,7 @@ describe('Python Configuration Loading', () => {
     // It should help to identify any potential issues with GIL
     'checkAuth - sync version (parallel 50x)': async () => {
       await Promise.all(
-          Array.from({ length: 50 }, () => configPy.checkAuth!({ requestId: 'sync-bench' }, 'SYNC_TOKEN'))
+        Array.from({ length: 50 }, () => configPy.checkAuth!({ requestId: 'sync-bench' }, 'SYNC_TOKEN'))
       );
     },
 
@@ -93,7 +92,7 @@ describe('Python Configuration Loading', () => {
     // It should help to identify any potential issues with GIL
     'checkAuth - async version (parallel 50x)': async () => {
       await Promise.all(
-          Array.from({ length: 50 }, () => configAsyncPy.checkAuth!({ requestId: 'async-bench' }, 'ASYNC_TOKEN'))
+        Array.from({ length: 50 }, () => configAsyncPy.checkAuth!({ requestId: 'async-bench' }, 'ASYNC_TOKEN'))
       );
     },
 

@@ -1,7 +1,7 @@
 ######################################################################
 # Base image                                                         #
 ######################################################################
-FROM node:24.18.0-trixie-slim AS base
+FROM node:24.22.3-trixie-slim AS base
 
 ARG IMAGE_VERSION=dev
 
@@ -13,15 +13,26 @@ ENV CI=0
 RUN DEBIAN_FRONTEND=noninteractive \
     && apt-get update \
     && apt-get install -y --no-install-recommends libssl3t64 curl \
-       cmake python3 gcc g++ make cmake openjdk-21-jdk-headless unzip \
+       cmake python3.13 gcc g++ make cmake openjdk-21-jdk-headless unzip \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.13 1 \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.13 1 \
     && rm -rf /var/lib/apt/lists/*
 
 ENV CUBESTORE_SKIP_POST_INSTALL=true
 ENV NODE_ENV=development
+# Use the image's Node headers to avoid concurrent node-gyp downloads and copies.
+ENV npm_config_nodedir=/usr/local
+# Pinned so the BuildKit cache mounts below share one path.
+ENV YARN_GLOBAL_FOLDER=/usr/local/share/.cache/yarn4
+# Only some workspaces are copied in, so the install has to prune yarn.lock; Yarn 4 would refuse
+# whenever CI is set (even CI=0).
+ENV YARN_ENABLE_IMMUTABLE_INSTALLS=false
 
 WORKDIR /cubejs
 
 COPY package.json .
+COPY .yarnrc.yml .
+COPY .yarn/releases .yarn/releases
 COPY lerna.json .
 COPY yarn.lock .
 COPY tsconfig.base.json .
@@ -40,7 +51,6 @@ COPY packages/cubejs-backend-cloud/package.json packages/cubejs-backend-cloud/pa
 COPY packages/cubejs-api-gateway/package.json packages/cubejs-api-gateway/package.json
 COPY packages/cubejs-athena-driver/package.json packages/cubejs-athena-driver/package.json
 COPY packages/cubejs-bigquery-driver/package.json packages/cubejs-bigquery-driver/package.json
-COPY packages/cubejs-cli/package.json packages/cubejs-cli/package.json
 COPY packages/cubejs-clickhouse-driver/package.json packages/cubejs-clickhouse-driver/package.json
 COPY packages/cubejs-crate-driver/package.json packages/cubejs-crate-driver/package.json
 COPY packages/cubejs-dremio-driver/package.json packages/cubejs-dremio-driver/package.json
@@ -70,9 +80,9 @@ COPY packages/cubejs-ksql-driver/package.json packages/cubejs-ksql-driver/packag
 COPY packages/cubejs-dbt-schema-extension/package.json packages/cubejs-dbt-schema-extension/package.json
 COPY packages/cubejs-jdbc-driver/package.json packages/cubejs-jdbc-driver/package.json
 COPY packages/cubejs-vertica-driver/package.json packages/cubejs-vertica-driver/package.json
+COPY packages/cubejs-templates/package.json packages/cubejs-templates/package.json
 
 # We dont need client libraries
-#COPY packages/cubejs-templates/package.json packages/cubejs-templates/package.json
 #COPY packages/cubejs-client-core/package.json packages/cubejs-client-core/package.json
 #COPY packages/cubejs-client-react/package.json packages/cubejs-client-react/package.json
 #COPY packages/cubejs-client-vue3/package.json packages/cubejs-client-vue3/package.json
@@ -80,28 +90,32 @@ COPY packages/cubejs-vertica-driver/package.json packages/cubejs-vertica-driver/
 #COPY packages/cubejs-client-ws-transport/package.json packages/cubejs-client-ws-transport/package.json
 #COPY packages/cubejs-playground/package.json packages/cubejs-playground/package.json
 
-RUN yarn policies set-version v1.22.22
-RUN yarn config set network-timeout 120000 -g
+# Stub post-install: the real one requires the driver's dist/, which doesn't exist before build.
+COPY packages/cubejs-databricks-jdbc-driver/package.json packages/cubejs-databricks-jdbc-driver/package.json
+RUN mkdir packages/cubejs-databricks-jdbc-driver/bin
+RUN echo '#!/usr/bin/env node' > packages/cubejs-databricks-jdbc-driver/bin/post-install
+
+FROM base AS deps
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn4,sharing=locked \
+    yarn install
 
 ######################################################################
 # Databricks driver dependencies                                     #
 ######################################################################
 FROM base AS prod_base_dependencies
-COPY packages/cubejs-databricks-jdbc-driver/package.json packages/cubejs-databricks-jdbc-driver/package.json
-RUN mkdir packages/cubejs-databricks-jdbc-driver/bin
-RUN echo '#!/usr/bin/env node' > packages/cubejs-databricks-jdbc-driver/bin/post-install
-RUN yarn install --prod
+# Binding a file from deps only orders this after the full install, which warms the cache; Yarn still downloads if the mount was evicted.
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn4,sharing=locked \
+    --mount=type=bind,from=deps,source=/cubejs/yarn.lock,target=/tmp/deps-installed \
+    yarn workspaces focus --all --production
 
 FROM prod_base_dependencies AS prod_dependencies
+# No reinstall: node_modules links the workspace, so the real post-install just replaces the stub.
 COPY packages/cubejs-databricks-jdbc-driver/bin packages/cubejs-databricks-jdbc-driver/bin
-RUN yarn install --prod --ignore-scripts
 
 ######################################################################
 # Build dependencies                                                 #
 ######################################################################
-FROM base AS build
-
-RUN yarn install
+FROM deps AS build
 
 # Backend
 COPY rust/cubestore/ rust/cubestore/
@@ -114,7 +128,6 @@ COPY packages/cubejs-backend-cloud/ packages/cubejs-backend-cloud/
 COPY packages/cubejs-api-gateway/ packages/cubejs-api-gateway/
 COPY packages/cubejs-athena-driver/ packages/cubejs-athena-driver/
 COPY packages/cubejs-bigquery-driver/ packages/cubejs-bigquery-driver/
-COPY packages/cubejs-cli/ packages/cubejs-cli/
 COPY packages/cubejs-clickhouse-driver/ packages/cubejs-clickhouse-driver/
 COPY packages/cubejs-crate-driver/ packages/cubejs-crate-driver/
 COPY packages/cubejs-dremio-driver/ packages/cubejs-dremio-driver/
@@ -145,9 +158,9 @@ COPY packages/cubejs-dbt-schema-extension/ packages/cubejs-dbt-schema-extension/
 COPY packages/cubejs-jdbc-driver/ packages/cubejs-jdbc-driver/
 COPY packages/cubejs-databricks-jdbc-driver/ packages/cubejs-databricks-jdbc-driver/
 COPY packages/cubejs-vertica-driver/ packages/cubejs-vertica-driver/
+COPY packages/cubejs-templates/ packages/cubejs-templates/
 
 # We dont need client libraries
-#COPY packages/cubejs-templates/ packages/cubejs-templates/
 #COPY packages/cubejs-client-core/ packages/cubejs-client-core/
 #COPY packages/cubejs-client-react/ packages/cubejs-client-react/
 #COPY packages/cubejs-client-vue3/ packages/cubejs-client-vue3/
@@ -168,23 +181,24 @@ FROM base AS final
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y ca-certificates python3.13 libpython3.13-dev \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.13 1 \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.13 1 \
     && apt-get clean
 
 COPY --from=build /cubejs .
 COPY --from=prod_dependencies /cubejs .
 
-COPY packages/cubejs-docker/bin/cubejs-dev /usr/local/bin/cubejs
-
 # By default Node dont search in parent directory from /cube/conf, @todo Reaserch a little bit more
-ENV NODE_PATH /cube/conf/node_modules:/cube/node_modules
+ENV NODE_PATH=/cube/conf/node_modules:/cube/node_modules
 ENV PYTHONUNBUFFERED=1
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
 RUN ln -s  /cubejs/packages/cubejs-docker /cube
 RUN ln -s  /cubejs/rust/cubestore/bin/cubestore-dev /usr/local/bin/cubestore-dev
+RUN ln -s  /cubejs/packages/cubejs-server/bin/server /usr/local/bin/cubejs-server
 
 WORKDIR /cube/conf
 
 EXPOSE 4000
 
-CMD ["cubejs", "server"]
+CMD ["cubejs-server"]

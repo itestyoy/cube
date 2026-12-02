@@ -3,17 +3,17 @@ use crate::{
     compile::{
         engine::df::{
             scan::{CubeScanNode, CubeScanOptions, MemberField},
-            wrapper::{CubeScanWrapperNode, WrappedSelectNode},
+            wrapper::{CubeScanWrapperNode, WrappedSelectNode, WrappedUnionNode},
         },
         rewrite::{
             analysis::LogicalPlanAnalysis,
             extract_exprlist_from_groupping_set,
             rewriter::{CubeEGraph, Rewriter},
             AggregateFunctionExprDistinct, AggregateFunctionExprFun, AggregateSplit,
-            AggregateUDFExprDistinct, AggregateUDFExprFun, AliasExprAlias, AnyExprAll, AnyExprOp,
-            BetweenExprNegated, BinaryExprOp, CastExprDataType, ChangeUserMemberValue,
-            ColumnExprColumn, CubeScanAliasToCube, CubeScanJoinHints, CubeScanLimit,
-            CubeScanOffset, CubeScanUngrouped, CubeScanWrapped, DimensionName,
+            AggregateUDFExprDistinct, AggregateUDFExprFun, AliasExprAlias, AllMembersSelected,
+            AnyExprAll, AnyExprOp, BetweenExprNegated, BinaryExprOp, CastExprDataType,
+            ChangeUserMemberValue, ColumnExprColumn, CubeScanAliasToCube, CubeScanJoinHints,
+            CubeScanLimit, CubeScanOffset, CubeScanUngrouped, CubeScanWrapped, DimensionName,
             EmptyRelationDerivedSourceTableName, EmptyRelationIsWrappable,
             EmptyRelationProduceOneRow, FilterMemberMember, FilterMemberOp, FilterMemberValues,
             FilterOpOp, GroupingSetExprType, GroupingSetType, InListExprNegated,
@@ -23,14 +23,21 @@ use crate::{
             LiteralMemberValue, LogicalPlanLanguage, MeasureName, MemberErrorError, OrderAsc,
             OrderMember, OuterColumnExprColumn, OuterColumnExprDataType, ProjectionAlias,
             ProjectionSplit, QueryParamIndex, ScalarFunctionExprFun, ScalarUDFExprFun,
-            ScalarVariableExprDataType, ScalarVariableExprVariable, SegmentMemberMember,
-            SortExprAsc, SortExprNullsFirst, SubqueryTypes, TableScanFetch, TableScanProjection,
-            TableScanSourceTableName, TableScanTableName, TableUDFExprFun, TimeDimensionDateRange,
-            TimeDimensionGranularity, TimeDimensionName, TryCastExprDataType, UnionAlias,
-            ValuesValues, WindowFunctionExprFun, WindowFunctionExprWindowFrame, WrappedSelectAlias,
-            WrappedSelectDistinct, WrappedSelectJoinJoinType, WrappedSelectLimit,
-            WrappedSelectOffset, WrappedSelectPushToCube, WrappedSelectSelectType,
-            WrappedSelectType,
+            ScalarVariableExprDataType, ScalarVariableExprVariable, ScanWrapping,
+            SegmentMemberMember, SortExprAsc, SortExprNullsFirst, SubqueryTypes, TableScanFetch,
+            TableScanProjection, TableScanSourceTableName, TableScanTableName, TableUDFExprFun,
+            TimeDimensionDateRange, TimeDimensionGranularity, TimeDimensionName,
+            TryCastExprDataType, UnionAlias, ValuesValues, WindowFunctionExprFun,
+            WindowFunctionExprWindowFrame, WrappedSelectAlias, WrappedSelectDistinct,
+            WrappedSelectJoinJoinType, WrappedSelectLimit, WrappedSelectOffset,
+            WrappedSelectPushToCube, WrappedSelectSelectType, WrappedSelectType,
+            WrappedSelectUngroupedScan, WrappedUnionAlias, WrappedUnionDistinct,
+            WRAPPED_SELECT_AGGR_EXPR, WRAPPED_SELECT_ALIAS, WRAPPED_SELECT_DISTINCT,
+            WRAPPED_SELECT_FILTER_EXPR, WRAPPED_SELECT_FROM, WRAPPED_SELECT_GROUP_EXPR,
+            WRAPPED_SELECT_HAVING_EXPR, WRAPPED_SELECT_JOINS, WRAPPED_SELECT_LIMIT,
+            WRAPPED_SELECT_OFFSET, WRAPPED_SELECT_ORDER_EXPR, WRAPPED_SELECT_PROJECTION_EXPR,
+            WRAPPED_SELECT_PUSH_TO_CUBE, WRAPPED_SELECT_SELECT_TYPE, WRAPPED_SELECT_SUBQUERIES,
+            WRAPPED_SELECT_UNGROUPED_SCAN, WRAPPED_SELECT_WINDOW_EXPR,
         },
         CubeContext,
     },
@@ -51,13 +58,13 @@ use datafusion::{
         plan::{Aggregate, Extension, Filter, Join, Projection, Sort, TableUDFs, Window},
         replace_col_to_expr, Column, CrossJoin, DFField, DFSchema, DFSchemaRef, Distinct,
         EmptyRelation, Expr, ExprRewritable, ExprRewriter, GroupingSet, Like, Limit, LogicalPlan,
-        LogicalPlanBuilder, Repartition, Subquery, TableScan, Union,
+        LogicalPlanBuilder, Operator, Repartition, Subquery, TableScan, Union,
     },
     physical_plan::planner::DefaultPhysicalPlanner,
     scalar::ScalarValue,
     sql::planner::ContextProvider,
 };
-use egg::{Id, RecExpr};
+use egg::{Id, Language, RecExpr};
 use itertools::Itertools;
 use serde_json::json;
 use std::{
@@ -152,6 +159,20 @@ macro_rules! add_binary_expr_list_node {
     }};
 }
 
+/// A flat list node: every element is a child of one node. Lists are flat here, and the
+/// cons cells `add_plan_list_node!` builds are legacy.
+macro_rules! add_plan_flat_list_node {
+    ($converter:expr, $value_expr:expr, $query_params:expr, $ctx:expr, $field_variant:ident) => {{
+        let list = $value_expr
+            .iter()
+            .map(|expr| $converter.add_logical_plan_replace_params(expr, $query_params, $ctx))
+            .collect::<Result<Vec<_>, _>>()?;
+        $converter
+            .graph
+            .add(LogicalPlanLanguage::$field_variant(list))
+    }};
+}
+
 macro_rules! add_plan_list_node {
     ($converter:expr, $value_expr:expr, $query_params:expr, $ctx:expr, $field_variant:ident) => {{
         let list = $value_expr
@@ -185,6 +206,44 @@ static EXCLUDED_PARAM_VALUES: LazyLock<HashSet<ScalarValue>> = LazyLock::new(|| 
     .collect()
 });
 
+/// Chains of ORs at least this long are added balanced, see [`add_balanced_or`]
+const MIN_BALANCED_OR_CHAIN: usize = 4;
+
+/// The operands of a chain of ORs, left to right, however the chain nests
+fn or_chain_operands(expr: &Expr) -> Vec<&Expr> {
+    let mut operands = Vec::new();
+    let mut stack = vec![expr];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::BinaryExpr {
+                left,
+                op: Operator::Or,
+                right,
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            _ => operands.push(expr),
+        }
+    }
+    operands
+}
+
+/// A chain of ORs as a balanced tree of its operands, in their order: rules walking an
+/// expression go one level down per iteration, so a chain as deep as it is long costs an
+/// iteration per operand. ANDs keep their nesting, the date range rules pair up neighbors
+fn add_balanced_or(graph: &mut CubeEGraph, operands: &[Id]) -> Id {
+    if let [operand] = operands {
+        return *operand;
+    }
+    // The left half takes the middle operand: three operands keep the nesting SQL gives them
+    let (left, right) = operands.split_at(operands.len().div_ceil(2));
+    let left = add_balanced_or(graph, left);
+    let right = add_balanced_or(graph, right);
+    let op = add_expr_data_node!(graph, Operator::Or, BinaryExprOp);
+    graph.add(LogicalPlanLanguage::BinaryExpr([left, op, right]))
+}
+
 pub struct LogicalPlanToLanguageConverter {
     graph: CubeEGraph,
     cube_context: Arc<CubeContext>,
@@ -194,6 +253,8 @@ pub struct LogicalPlanToLanguageConverter {
 #[derive(Default, Clone)]
 pub struct LogicalPlanToLanguageContext {
     subquery_source_table_name: Option<String>,
+    // Set once a node other than `Limit` has been passed on the way down from the root
+    below_top: bool,
 }
 
 impl LogicalPlanToLanguageConverter {
@@ -244,8 +305,15 @@ impl LogicalPlanToLanguageConverter {
             Expr::Literal(value) => {
                 if let Some(ref mut query_params) = query_params {
                     if !EXCLUDED_PARAM_VALUES.contains(value) && !value.is_null() {
-                        let param_index = query_params.len();
-                        query_params.insert(param_index, value.clone());
+                        // Equal values share a param, so equal subplans share e-classes
+                        let param_index = match query_params.iter().find(|(_, v)| *v == value) {
+                            Some((index, _)) => *index,
+                            None => {
+                                let index = query_params.len();
+                                query_params.insert(index, value.clone());
+                                index
+                            }
+                        };
                         let index = add_expr_data_node!(graph, param_index, QueryParamIndex);
                         graph.add(LogicalPlanLanguage::QueryParam([index]))
                     } else {
@@ -271,6 +339,23 @@ impl LogicalPlanToLanguageConverter {
                 graph.add(LogicalPlanLanguage::AnyExpr([left, op, right, all]))
             }
             Expr::BinaryExpr { left, op, right } => {
+                if *op == Operator::Or {
+                    let operands = or_chain_operands(expr);
+                    if operands.len() >= MIN_BALANCED_OR_CHAIN {
+                        let operands = operands
+                            .into_iter()
+                            .map(|operand| {
+                                Self::add_expr_replace_params(
+                                    graph,
+                                    operand,
+                                    query_params,
+                                    flat_list,
+                                )
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        return Ok(add_balanced_or(graph, &operands));
+                    }
+                }
                 let left = Self::add_expr_replace_params(graph, left, query_params, flat_list)?;
                 let op = add_expr_data_node!(graph, op, BinaryExprOp);
                 let right = Self::add_expr_replace_params(graph, right, query_params, flat_list)?;
@@ -562,6 +647,21 @@ impl LogicalPlanToLanguageConverter {
         })
     }
 
+    /// A projection of every column of a table scan in order, which is how `SELECT *` plans
+    fn is_select_star(node: &Projection) -> bool {
+        let scan = match node.input.as_ref() {
+            LogicalPlan::Filter(Filter { input, .. }) => input.as_ref(),
+            input => input,
+        };
+        let input_fields = node.input.schema().fields();
+        matches!(scan, LogicalPlan::TableScan(_))
+            && node.alias.is_none()
+            && node.expr.len() == input_fields.len()
+            && node.expr.iter().zip(input_fields).all(
+                |(expr, field)| matches!(expr, Expr::Column(c) if *c == field.qualified_column()),
+            )
+    }
+
     pub fn add_logical_plan(&mut self, plan: &LogicalPlan) -> Result<Id, CubeError> {
         self.add_logical_plan_replace_params(
             plan,
@@ -576,11 +676,30 @@ impl LogicalPlanToLanguageConverter {
         query_params: &mut Option<HashMap<usize, ScalarValue>>,
         ctx: &LogicalPlanToLanguageContext,
     ) -> Result<Id, CubeError> {
+        let top = !ctx.below_top;
+        let below_top_ctx;
+        let ctx = if matches!(plan, LogicalPlan::Limit(_)) {
+            ctx
+        } else {
+            below_top_ctx = LogicalPlanToLanguageContext {
+                below_top: true,
+                ..ctx.clone()
+            };
+            &below_top_ctx
+        };
         Ok(match plan {
             LogicalPlan::Projection(node) => {
+                // `SELECT *` of the query stays a wildcard: rules pushing its columns one by one
+                // would add nodes per member of the scan. Anything above it but a limit would
+                // need the columns pushed down to the data source
+                let wildcard = vec![Expr::Wildcard];
                 let expr = add_binary_expr_list_node!(
                     &mut self.graph,
-                    node.expr,
+                    if self.flat_list && top && Self::is_select_star(node) {
+                        &wildcard
+                    } else {
+                        &node.expr
+                    },
                     query_params,
                     ProjectionExpr,
                     self.flat_list
@@ -698,7 +817,8 @@ impl LogicalPlanToLanguageConverter {
                 self.graph.add(LogicalPlanLanguage::Repartition([input]))
             }
             LogicalPlan::Union(node) => {
-                let inputs = add_plan_list_node!(self, node.inputs, query_params, ctx, UnionInputs);
+                let inputs =
+                    add_plan_flat_list_node!(self, node.inputs, query_params, ctx, UnionInputs);
                 let alias = add_data_node!(self, node.alias, UnionAlias);
                 self.graph.add(LogicalPlanLanguage::Union([inputs, alias]))
             }
@@ -996,6 +1116,57 @@ pub fn is_expr_node(node: &LogicalPlanLanguage) -> bool {
     }
 }
 
+/// A select that only joins subqueries to its `from`: no columns, filters, grouping, ordering,
+/// limit or alias of its own, and nothing pushed to Cube
+fn is_plain_join_select(
+    node_by_id: &impl Index<Id, Output = LogicalPlanLanguage>,
+    params: &[Id],
+) -> bool {
+    let empty = |position: usize| node_by_id[params[position]].children().is_empty();
+    matches!(
+        node_by_id[params[WRAPPED_SELECT_SELECT_TYPE]],
+        LogicalPlanLanguage::WrappedSelectSelectType(WrappedSelectSelectType(
+            WrappedSelectType::Projection
+        ))
+    ) && [
+        WRAPPED_SELECT_PROJECTION_EXPR,
+        WRAPPED_SELECT_SUBQUERIES,
+        WRAPPED_SELECT_GROUP_EXPR,
+        WRAPPED_SELECT_AGGR_EXPR,
+        WRAPPED_SELECT_WINDOW_EXPR,
+        WRAPPED_SELECT_FILTER_EXPR,
+        WRAPPED_SELECT_HAVING_EXPR,
+        WRAPPED_SELECT_ORDER_EXPR,
+    ]
+    .iter()
+    .all(|position| empty(*position))
+        && !empty(WRAPPED_SELECT_JOINS)
+        && matches!(
+            node_by_id[params[WRAPPED_SELECT_LIMIT]],
+            LogicalPlanLanguage::WrappedSelectLimit(WrappedSelectLimit(None))
+        )
+        && matches!(
+            node_by_id[params[WRAPPED_SELECT_OFFSET]],
+            LogicalPlanLanguage::WrappedSelectOffset(WrappedSelectOffset(None))
+        )
+        && matches!(
+            node_by_id[params[WRAPPED_SELECT_ALIAS]],
+            LogicalPlanLanguage::WrappedSelectAlias(WrappedSelectAlias(None))
+        )
+        && matches!(
+            node_by_id[params[WRAPPED_SELECT_DISTINCT]],
+            LogicalPlanLanguage::WrappedSelectDistinct(WrappedSelectDistinct(false))
+        )
+        && matches!(
+            node_by_id[params[WRAPPED_SELECT_PUSH_TO_CUBE]],
+            LogicalPlanLanguage::WrappedSelectPushToCube(WrappedSelectPushToCube(false))
+        )
+        && matches!(
+            node_by_id[params[WRAPPED_SELECT_UNGROUPED_SCAN]],
+            LogicalPlanLanguage::WrappedSelectUngroupedScan(WrappedSelectUngroupedScan(false))
+        )
+}
+
 pub fn node_to_expr(
     node: &LogicalPlanLanguage,
     cube_context: &CubeContext,
@@ -1291,7 +1462,18 @@ impl LanguageToLogicalPlanConverter {
         Ok(match node {
             LogicalPlanLanguage::Projection(params) => {
                 let expr = match_expr_list_node!(node_by_id, to_expr, params[0], ProjectionExpr);
+                let expr = dedup_exprs(expr);
                 let input = Arc::new(self.to_logical_plan(params[1])?);
+                let expr = if expr == [Expr::Wildcard] {
+                    input
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|f| Expr::Column(f.qualified_column()))
+                        .collect()
+                } else {
+                    expr
+                };
                 let expr =
                     replace_qualified_col_with_flat_name_if_missing(expr, input.schema(), true)?;
                 let alias = match_data_node!(node_by_id, params[2], ProjectionAlias);
@@ -1348,6 +1530,8 @@ impl LanguageToLogicalPlanConverter {
                     match_expr_list_node!(node_by_id, to_expr, params[1], AggregateGroupExpr);
                 let aggr_expr =
                     match_expr_list_node!(node_by_id, to_expr, params[2], AggregateAggrExpr);
+                let group_expr = dedup_exprs(group_expr);
+                let aggr_expr = dedup_exprs(aggr_expr);
                 let group_expr = normalize_cols(
                     replace_qualified_col_with_flat_name_if_missing(
                         group_expr,
@@ -1590,7 +1774,11 @@ impl LanguageToLogicalPlanConverter {
                     match_data_node!(node_by_id, cube_scan_params[0], CubeScanAliasToCube);
                 let members = match_list_node!(node_by_id, cube_scan_params[1], CubeScanMembers);
                 let order = match_list_node!(node_by_id, cube_scan_params[3], CubeScanOrder);
-                let wrapped = match_data_node!(node_by_id, cube_scan_params[8], CubeScanWrapped);
+                let wrapped = match_data_node!(node_by_id, cube_scan_params[8], CubeScanWrapped)
+                    != ScanWrapping::None;
+                let pre_aggregation =
+                    match_data_node!(node_by_id, cube_scan_params[8], CubeScanWrapped)
+                        == ScanWrapping::PreAggregation;
                 // TODO filters
                 // TODO
                 let mut query = V1LoadRequestQuery::new();
@@ -1745,53 +1933,59 @@ impl LanguageToLogicalPlanConverter {
                             let error = match_data_node!(node_by_id, params[0], MemberErrorError);
                             return Err(CubeError::rewrite(error.to_string()));
                         }
-                        LogicalPlanLanguage::AllMembers(_) => {
-                            if !wrapped {
+                        LogicalPlanLanguage::AllMembers(params) => {
+                            let selected =
+                                match_data_node!(node_by_id, params[2], AllMembersSelected);
+                            if !wrapped && !selected {
                                 return Err(CubeError::rewrite(
                                     "Can't detect Cube query and it may be not supported yet"
                                         .to_string(),
                                 ));
-                            } else {
-                                for (alias, cube) in alias_to_cube.iter() {
-                                    let cube = self
-                                        .cube_context
-                                        .meta
-                                        .find_cube_with_name(cube)
-                                        .ok_or_else(|| {
-                                            CubeError::rewrite(format!(
-                                                "Can't find cube '{}'",
-                                                cube
-                                            ))
-                                        })?;
-                                    for column in cube.get_columns() {
-                                        if self
-                                            .cube_context
-                                            .meta
-                                            .is_synthetic_field(column.member_name())
-                                        {
-                                            fields.push((
-                                                DFField::new(
-                                                    Some(&alias),
-                                                    column.get_name(),
-                                                    column.get_column_type().to_arrow(),
-                                                    true,
-                                                ),
-                                                MemberField::Literal(ScalarValue::Utf8(None)),
-                                            ));
+                            }
+                            for (alias, cube) in alias_to_cube.iter() {
+                                let cube = self
+                                    .cube_context
+                                    .meta
+                                    .find_cube_with_name(cube)
+                                    .ok_or_else(|| {
+                                        CubeError::rewrite(format!("Can't find cube '{}'", cube))
+                                    })?;
+                                let measures = cube
+                                    .measures
+                                    .iter()
+                                    .map(|m| m.name.as_str())
+                                    .collect::<HashSet<_>>();
+                                let dimensions = cube
+                                    .dimensions
+                                    .iter()
+                                    .map(|d| d.name.as_str())
+                                    .collect::<HashSet<_>>();
+                                for column in cube.get_columns() {
+                                    let member = column.member_name();
+                                    let member_field =
+                                        if self.cube_context.meta.is_synthetic_field(member) {
+                                            MemberField::Literal(ScalarValue::Utf8(None))
+                                        } else if wrapped {
+                                            MemberField::regular(member.to_string())
+                                        } else if measures.contains(member.as_str()) {
+                                            query_measures.push(member.to_string());
+                                            MemberField::regular(member.to_string())
+                                        } else if dimensions.contains(member.as_str()) {
+                                            query_dimensions.push(member.to_string());
+                                            MemberField::regular(member.to_string())
                                         } else {
-                                            fields.push((
-                                                DFField::new(
-                                                    Some(&alias),
-                                                    column.get_name(),
-                                                    column.get_column_type().to_arrow(),
-                                                    true,
-                                                ),
-                                                MemberField::regular(
-                                                    column.member_name().to_string(),
-                                                ),
-                                            ));
-                                        }
-                                    }
+                                            // A segment selected as a column reads as NULL
+                                            MemberField::Literal(ScalarValue::Boolean(None))
+                                        };
+                                    fields.push((
+                                        DFField::new(
+                                            Some(&alias),
+                                            column.get_name(),
+                                            column.get_column_type().to_arrow(),
+                                            true,
+                                        ),
+                                        member_field,
+                                    ));
                                 }
                             }
                         }
@@ -1821,9 +2015,28 @@ impl LanguageToLogicalPlanConverter {
                     for f in filters {
                         match f {
                             LogicalPlanLanguage::FilterOp(params) => {
-                                let filters =
-                                    match_list_node!(node_by_id, params[0], FilterOpFilters);
                                 let op = match_data_node!(node_by_id, params[1], FilterOpOp);
+                                // An operand with the same operator is spliced in: `(a OR b) OR c`
+                                // is one `or` of three filters
+                                let mut filters = Vec::new();
+                                let mut operands =
+                                    match_list_node!(node_by_id, params[0], FilterOpFilters);
+                                operands.reverse();
+                                while let Some(operand) = operands.pop() {
+                                    if let LogicalPlanLanguage::FilterOp(nested) = &operand {
+                                        if match_data_node!(node_by_id, nested[1], FilterOpOp) == op
+                                        {
+                                            let nested = match_list_node!(
+                                                node_by_id,
+                                                nested[0],
+                                                FilterOpFilters
+                                            );
+                                            operands.extend(nested.into_iter().rev());
+                                            continue;
+                                        }
+                                    }
+                                    filters.push(operand);
+                                }
                                 let is_and_op = op == "and";
                                 let (filters, segments, change_user) = to_filter(
                                     query_time_dimensions,
@@ -1974,6 +2187,55 @@ impl LanguageToLogicalPlanConverter {
                     ));
                 }
 
+                let ungrouped =
+                    match_data_node!(node_by_id, cube_scan_params[9], CubeScanUngrouped);
+
+                // Members only the order uses are selected when the scan loads, if they come from
+                // the scan's cubes. A grouped scan only takes measures, as a dimension would change
+                // its grouping
+                let mut order_measures = Vec::new();
+                let mut order_dimensions = Vec::new();
+                if !wrapped {
+                    let meta = &self.cube_context.meta;
+                    for order_member in query_order.iter().map(|o| &o[0]).unique() {
+                        let selected = query_measures.contains(order_member)
+                            || query_dimensions.contains(order_member)
+                            || query_time_dimensions.iter().any(|td| {
+                                &td.dimension == order_member && td.granularity.is_some()
+                            });
+                        let scan_cube = order_member.split('.').next().is_some_and(|cube| {
+                            alias_to_cube.iter().any(|(_, scan_cube)| scan_cube == cube)
+                        });
+                        if selected || !scan_cube {
+                            continue;
+                        }
+                        // A member from another data source (through a view) would fail the load
+                        let loaded = query_measures
+                            .iter()
+                            .chain(&query_dimensions)
+                            .map(String::as_str)
+                            .chain(query_time_dimensions.iter().map(|td| td.dimension.as_str()))
+                            .chain(
+                                order_measures
+                                    .iter()
+                                    .chain(&order_dimensions)
+                                    .map(String::as_str),
+                            );
+                        if meta
+                            .data_source_for_member_names(loaded.chain([order_member.as_str()]))
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        if meta.find_measure_with_name(order_member).is_some() {
+                            order_measures.push(order_member.clone());
+                        } else if ungrouped && meta.find_dimension_with_name(order_member).is_some()
+                        {
+                            order_dimensions.push(order_member.clone());
+                        }
+                    }
+                }
+
                 query.measures = Some(query_measures.into_iter().unique().collect());
                 query.dimensions = Some(query_dimensions.into_iter().unique().collect());
                 query.time_dimensions = if query_time_dimensions.len() > 0 {
@@ -2041,9 +2303,6 @@ impl LanguageToLogicalPlanConverter {
                     .unique_by(|(f, _)| f.qualified_name())
                     .collect();
 
-                let ungrouped =
-                    match_data_node!(node_by_id, cube_scan_params[9], CubeScanUngrouped);
-
                 if ungrouped {
                     query.ungrouped = Some(true);
                 }
@@ -2100,13 +2359,12 @@ impl LanguageToLogicalPlanConverter {
                             .into_iter()
                             .map(|(f, m)| {
                                 if let MemberField::Member(member) = &m {
-                                    let mut metadata =
-                                        f.field().metadata().cloned().unwrap_or_default();
+                                    let mut metadata = f.field().metadata().clone();
                                     metadata
                                         .insert("member_name".to_string(), member.member.clone());
                                     DFField::from_qualified(
                                         f.qualifier().unwrap_or(&"".to_string()),
-                                        f.field().clone().with_metadata(Some(metadata)),
+                                        f.field().clone().with_metadata(metadata),
                                     )
                                 } else {
                                     f
@@ -2123,6 +2381,9 @@ impl LanguageToLogicalPlanConverter {
                         max_records,
                         cache_mode: *cache_mode,
                         throw_continue_wait,
+                        pre_aggregation,
+                        order_measures,
+                        order_dimensions,
                     },
                     alias_to_cube.into_iter().map(|(_, c)| c).unique().collect(),
                     self.span_id.clone(),
@@ -2143,29 +2404,65 @@ impl LanguageToLogicalPlanConverter {
                 })
             }
             LogicalPlanLanguage::WrappedSelect(params) => {
-                let select_type = match_data_node!(node_by_id, params[0], WrappedSelectSelectType);
-                let projection_expr = match_expr_list_node!(
+                let select_type = match_data_node!(
+                    node_by_id,
+                    params[WRAPPED_SELECT_SELECT_TYPE],
+                    WrappedSelectSelectType
+                );
+                let projection_expr = dedup_exprs(match_expr_list_node!(
                     node_by_id,
                     to_expr,
-                    params[1],
+                    params[WRAPPED_SELECT_PROJECTION_EXPR],
                     WrappedSelectProjectionExpr
+                ));
+                let subqueries = match_list_node_ids!(
+                    node_by_id,
+                    params[WRAPPED_SELECT_SUBQUERIES],
+                    WrappedSelectSubqueries
+                )
+                .into_iter()
+                .map(|j| {
+                    let input = Arc::new(self.to_logical_plan(j)?);
+                    Ok(input)
+                })
+                .collect::<Result<Vec<_>, CubeError>>()?;
+                let group_expr = dedup_exprs(match_expr_list_node!(
+                    node_by_id,
+                    to_expr,
+                    params[WRAPPED_SELECT_GROUP_EXPR],
+                    WrappedSelectGroupExpr
+                ));
+                let aggr_expr = dedup_exprs(match_expr_list_node!(
+                    node_by_id,
+                    to_expr,
+                    params[WRAPPED_SELECT_AGGR_EXPR],
+                    WrappedSelectAggrExpr
+                ));
+                let window_expr = match_expr_list_node!(
+                    node_by_id,
+                    to_expr,
+                    params[WRAPPED_SELECT_WINDOW_EXPR],
+                    WrappedSelectWindowExpr
                 );
-                let subqueries =
-                    match_list_node_ids!(node_by_id, params[2], WrappedSelectSubqueries)
-                        .into_iter()
-                        .map(|j| {
-                            let input = Arc::new(self.to_logical_plan(j)?);
-                            Ok(input)
-                        })
-                        .collect::<Result<Vec<_>, CubeError>>()?;
-                let group_expr =
-                    match_expr_list_node!(node_by_id, to_expr, params[3], WrappedSelectGroupExpr);
-                let aggr_expr =
-                    match_expr_list_node!(node_by_id, to_expr, params[4], WrappedSelectAggrExpr);
-                let window_expr =
-                    match_expr_list_node!(node_by_id, to_expr, params[5], WrappedSelectWindowExpr);
-                let from = Arc::new(self.to_logical_plan(params[6])?);
-                let joins = match_list_node!(node_by_id, params[7], WrappedSelectJoins)
+                // The rewrite nests a select per join of a chain; render the stack as one select
+                // joining all of them, without recursing into each level
+                let mut from_id = params[WRAPPED_SELECT_FROM];
+                let mut join_lists = vec![params[WRAPPED_SELECT_JOINS]];
+                if is_plain_join_select(node_by_id, params) {
+                    while let LogicalPlanLanguage::WrappedSelect(inner) = &node_by_id[from_id] {
+                        if !is_plain_join_select(node_by_id, inner) {
+                            break;
+                        }
+                        join_lists.push(inner[WRAPPED_SELECT_JOINS]);
+                        from_id = inner[WRAPPED_SELECT_FROM];
+                    }
+                }
+                let from = Arc::new(self.to_logical_plan(from_id)?);
+                let mut join_nodes = vec![];
+                for join_list in join_lists.into_iter().rev() {
+                    join_nodes.extend(match_list_node!(node_by_id, join_list, WrappedSelectJoins));
+                }
+                let joins = join_nodes
                     .into_iter()
                     .map(|j| {
                         if let LogicalPlanLanguage::WrappedSelectJoin(params) = j {
@@ -2180,18 +2477,43 @@ impl LanguageToLogicalPlanConverter {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
 
-                let filter_expr =
-                    match_expr_list_node!(node_by_id, to_expr, params[8], WrappedSelectFilterExpr);
-                let having_expr =
-                    match_expr_list_node!(node_by_id, to_expr, params[9], WrappedSelectHavingExpr);
-                let limit = match_data_node!(node_by_id, params[10], WrappedSelectLimit);
-                let offset = match_data_node!(node_by_id, params[11], WrappedSelectOffset);
-                let order_expr =
-                    match_expr_list_node!(node_by_id, to_expr, params[12], WrappedSelectOrderExpr);
-                let alias = match_data_node!(node_by_id, params[13], WrappedSelectAlias);
-                let distinct = match_data_node!(node_by_id, params[14], WrappedSelectDistinct);
-                let push_to_cube =
-                    match_data_node!(node_by_id, params[15], WrappedSelectPushToCube);
+                let filter_expr = match_expr_list_node!(
+                    node_by_id,
+                    to_expr,
+                    params[WRAPPED_SELECT_FILTER_EXPR],
+                    WrappedSelectFilterExpr
+                );
+                let having_expr = match_expr_list_node!(
+                    node_by_id,
+                    to_expr,
+                    params[WRAPPED_SELECT_HAVING_EXPR],
+                    WrappedSelectHavingExpr
+                );
+                let limit =
+                    match_data_node!(node_by_id, params[WRAPPED_SELECT_LIMIT], WrappedSelectLimit);
+                let offset = match_data_node!(
+                    node_by_id,
+                    params[WRAPPED_SELECT_OFFSET],
+                    WrappedSelectOffset
+                );
+                let order_expr = match_expr_list_node!(
+                    node_by_id,
+                    to_expr,
+                    params[WRAPPED_SELECT_ORDER_EXPR],
+                    WrappedSelectOrderExpr
+                );
+                let alias =
+                    match_data_node!(node_by_id, params[WRAPPED_SELECT_ALIAS], WrappedSelectAlias);
+                let distinct = match_data_node!(
+                    node_by_id,
+                    params[WRAPPED_SELECT_DISTINCT],
+                    WrappedSelectDistinct
+                );
+                let push_to_cube = match_data_node!(
+                    node_by_id,
+                    params[WRAPPED_SELECT_PUSH_TO_CUBE],
+                    WrappedSelectPushToCube
+                );
 
                 let filter_expr = normalize_cols(
                     replace_qualified_col_with_flat_name_if_missing(
@@ -2308,15 +2630,26 @@ impl LanguageToLogicalPlanConverter {
                     without_window_fields.clone(),
                     HashMap::new(),
                 )?);
+                // The name DataFusion derived for a window expression is what a filter or a
+                // projection above this select refers to it by, and it is built out of the
+                // expression as it was written. Take it before flattening qualified columns:
+                // that rewrite aliases a column back to its unqualified name, which renames
+                // the window column - `LAG(ta_3.ca_1) OVER (...)` becomes `LAG(ca_1) OVER
+                // (...)` - and leaves everything above pointing at a field that is no longer
+                // in the schema.
+                let window_expr_names = window_expr
+                    .iter()
+                    .map(|e| e.name(&without_window_fields_schema))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let window_expr_rebased = replace_qualified_col_with_flat_name_if_missing(
                     window_expr,
                     &without_window_fields_schema,
                     true,
                 )?
-                .iter()
-                .map(|e| {
-                    let original_expr_name = e.name(&without_window_fields_schema)?;
-                    let new_expr = match replace_col_to_expr(e.clone(), &replace_map)? {
+                .into_iter()
+                .zip(window_expr_names)
+                .map(|(e, original_expr_name)| {
+                    let new_expr = match replace_col_to_expr(e, &replace_map)? {
                         Expr::Alias(expr, _) => Expr::Alias(expr, original_expr_name),
                         expr => Expr::Alias(Box::new(expr), original_expr_name),
                     };
@@ -2335,13 +2668,10 @@ impl LanguageToLogicalPlanConverter {
                     // TODO support joins schema
                     without_window_fields
                         .into_iter()
-                        .chain(
-                            exprlist_to_fields_from_schema(
-                                window_expr_rebased.iter(),
-                                &schema_with_subqueries,
-                            )?
-                            .into_iter(),
-                        )
+                        .chain(exprlist_to_fields_from_schema(
+                            window_expr_rebased.iter(),
+                            &schema_with_subqueries,
+                        )?)
                         .collect(),
                     HashMap::new(),
                 )?;
@@ -2373,6 +2703,32 @@ impl LanguageToLogicalPlanConverter {
                     )),
                 })
             }
+            LogicalPlanLanguage::WrappedUnion(params) => {
+                let inputs = match_list_node_ids!(node_by_id, params[0], WrappedUnionInputs)
+                    .into_iter()
+                    .map(|n| self.to_logical_plan(n).map(Arc::new))
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let distinct: bool = match_data_node!(node_by_id, params[1], WrappedUnionDistinct);
+                let alias: Option<String> =
+                    match_data_node!(node_by_id, params[2], WrappedUnionAlias);
+
+                let schema = union_schema(inputs.iter().map(|p| p.as_ref()))?;
+                let schema = match alias {
+                    Some(ref alias) => schema.replace_qualifier(alias.as_str()),
+                    None => schema.strip_qualifiers(),
+                };
+
+                LogicalPlan::Extension(Extension {
+                    node: Arc::new(WrappedUnionNode::new(
+                        Arc::new(schema),
+                        inputs,
+                        distinct,
+                        alias,
+                        None,
+                    )),
+                })
+            }
             LogicalPlanLanguage::Union(params) => {
                 let inputs = match_list_node_ids!(node_by_id, params[0], UnionInputs)
                     .into_iter()
@@ -2381,7 +2737,7 @@ impl LanguageToLogicalPlanConverter {
 
                 let alias = match_data_node!(node_by_id, params[1], UnionAlias);
 
-                let schema = inputs[0].schema().as_ref().clone();
+                let schema = union_schema(inputs.iter())?;
                 let schema = match alias {
                     Some(ref alias) => schema.replace_qualifier(alias.as_str()),
                     None => schema.strip_qualifiers(),
@@ -2393,6 +2749,7 @@ impl LanguageToLogicalPlanConverter {
                     alias,
                 })
             }
+            LogicalPlanLanguage::WrappedSubquery(params) => self.to_logical_plan(params[0])?,
             LogicalPlanLanguage::Distinct(params) => {
                 let input = Arc::new(self.to_logical_plan(params[0])?);
 
@@ -2460,6 +2817,13 @@ pub fn expr_relation(expr: &Expr) -> Option<&str> {
         Expr::Column(c) => c.relation.as_ref().map(|s| s.as_str()),
         _ => None,
     }
+}
+
+/// Identical expressions are one column, and a schema rejects them twice. Split rules list the
+/// inner expressions of each operand of an outer expression, so an operand used twice, like a
+/// literal or a column, is listed twice
+fn dedup_exprs(exprs: Vec<Expr>) -> Vec<Expr> {
+    exprs.into_iter().unique().collect()
 }
 
 /// This function replaces fully qualified names with flat names in case of it is missing in the input from schema.
@@ -2550,4 +2914,151 @@ fn normalize_col(expr: Expr, plan: &LogicalPlan) -> Result<Expr, CubeError> {
         normalized_expr = normalized_expr.alias(&original_expr_name);
     }
     Ok(normalized_expr)
+}
+
+/// The first input's schema with each field nullable if it is nullable in any input:
+/// arrow rejects a NULL in a column the schema declares non-nullable.
+fn union_schema<'a>(
+    mut inputs: impl Iterator<Item = &'a LogicalPlan>,
+) -> Result<DFSchema, CubeError> {
+    let Some(first) = inputs.next() else {
+        return Err(CubeError::internal(
+            "Can't convert union with no inputs".to_string(),
+        ));
+    };
+    let mut nullable = first
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.is_nullable())
+        .collect::<Vec<_>>();
+    for input in inputs {
+        for (n, f) in nullable.iter_mut().zip(input.schema().fields()) {
+            *n |= f.is_nullable();
+        }
+    }
+    let fields = first
+        .schema()
+        .fields()
+        .iter()
+        .zip(nullable)
+        .map(|(f, nullable)| {
+            let field = f.field().clone().with_nullable(nullable);
+            match f.qualifier() {
+                Some(q) => DFField::from_qualified(q, field),
+                None => DFField::from(field),
+            }
+        })
+        .collect();
+    Ok(DFSchema::new_with_metadata(
+        fields,
+        first.schema().metadata().clone(),
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field};
+
+    fn plan(fields: Vec<DFField>, metadata: HashMap<String, String>) -> LogicalPlan {
+        LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: true,
+            schema: Arc::new(DFSchema::new_with_metadata(fields, metadata).unwrap()),
+        })
+    }
+
+    fn input(nullable: &[bool]) -> LogicalPlan {
+        plan(
+            nullable
+                .iter()
+                .enumerate()
+                .map(|(i, nullable)| {
+                    DFField::new(None, &format!("c{}", i), DataType::Int64, *nullable)
+                })
+                .collect(),
+            HashMap::new(),
+        )
+    }
+
+    fn nullability(schema: &DFSchema) -> Vec<bool> {
+        schema.fields().iter().map(|f| f.is_nullable()).collect()
+    }
+
+    #[test]
+    fn test_union_schema_without_inputs_fails() {
+        assert!(union_schema(std::iter::empty()).is_err());
+    }
+
+    #[test]
+    fn test_union_schema_single_input_keeps_its_nullability() {
+        let inputs = [input(&[false, true])];
+
+        let schema = union_schema(inputs.iter()).unwrap();
+
+        assert_eq!(nullability(&schema), vec![false, true]);
+    }
+
+    #[test]
+    fn test_union_schema_non_nullable_in_every_input_stays_non_nullable() {
+        let inputs = [input(&[false, false]), input(&[false, false])];
+
+        let schema = union_schema(inputs.iter()).unwrap();
+
+        assert_eq!(nullability(&schema), vec![false, false]);
+    }
+
+    #[test]
+    fn test_union_schema_nullable_in_any_input_is_nullable() {
+        // `SELECT 2 UNION ALL SELECT NULL`: the first input alone would declare the
+        // column non-nullable and arrow would reject the NULL from the second
+        let inputs = [
+            input(&[false, false, false, true]),
+            input(&[true, false, false, false]),
+            input(&[false, false, true, false]),
+        ];
+
+        let schema = union_schema(inputs.iter()).unwrap();
+
+        assert_eq!(nullability(&schema), vec![true, false, true, true]);
+    }
+
+    #[test]
+    fn test_union_schema_takes_names_types_qualifiers_and_metadata_from_first_input() {
+        let first = plan(
+            vec![
+                DFField::new(Some("t"), "a", DataType::Int64, false),
+                DFField::new(None, "b", DataType::Utf8, false),
+            ],
+            HashMap::from([("key".to_string(), "first".to_string())]),
+        );
+        let second = plan(
+            vec![
+                DFField::new(Some("u"), "x", DataType::Int64, true),
+                DFField::new(Some("u"), "y", DataType::Utf8, false),
+            ],
+            HashMap::from([("key".to_string(), "second".to_string())]),
+        );
+
+        let schema = union_schema([first, second].iter()).unwrap();
+
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|f| (f.qualifier().cloned(), f.field().clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("t".to_string()),
+                    Field::new("a", DataType::Int64, true)
+                ),
+                (None, Field::new("b", DataType::Utf8, false)),
+            ]
+        );
+        assert_eq!(
+            schema.metadata(),
+            &HashMap::from([("key".to_string(), "first".to_string())])
+        );
+    }
 }

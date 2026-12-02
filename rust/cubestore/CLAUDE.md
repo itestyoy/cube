@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository Overview
 
-CubeStore is the Rust-based distributed OLAP storage engine for Cube.js, designed to store and serve pre-aggregations at scale. It's part of the larger Cube.js monorepo and serves as the materialized cache store for rollup tables.
+CubeStore is the Rust-based distributed OLAP storage engine for Cube, designed to store and serve pre-aggregations at scale. It's part of the larger Cube monorepo and serves as the materialized cache store for rollup tables.
 
 ## Architecture Overview
 
@@ -100,16 +100,10 @@ cargo watch -x check -x test
 
 ```bash
 # Build TypeScript wrapper
-npm run build
+yarn build
 
-# Run JavaScript tests
-npm test
-
-# Lint JavaScript code
-npm run lint
-
-# Fix linting issues
-npm run lint:fix
+# Run JavaScript tests (jest)
+yarn unit
 ```
 
 ## Key Dependencies and Technologies

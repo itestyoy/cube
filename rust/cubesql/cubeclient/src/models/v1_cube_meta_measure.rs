@@ -1,7 +1,7 @@
 /*
- * Cube.js
+ * Cube
  *
- * Cube.js Swagger Schema
+ * Cube Swagger Schema
  *
  * The version of the OpenAPI document: 1.0.0
  *
@@ -37,6 +37,12 @@ pub struct V1CubeMetaMeasure {
     /// When measure is defined in View, it keeps the original path: Cube.measure
     #[serde(rename = "aliasMember", skip_serializing_if = "Option::is_none")]
     pub alias_member: Option<String>,
+    /// True for rolling window (cumulative) measures, including view members that re-export them
+    #[serde(rename = "cumulative", skip_serializing_if = "Option::is_none")]
+    pub cumulative: Option<bool>,
+    /// True for members generated from other members, such as the `<measure>___format` measure of a dynamic format
+    #[serde(rename = "synthetic", skip_serializing_if = "Option::is_none")]
+    pub synthetic: Option<bool>,
 }
 
 impl V1CubeMetaMeasure {
@@ -53,6 +59,8 @@ impl V1CubeMetaMeasure {
             format_description: None,
             currency: None,
             alias_member: None,
+            cumulative: None,
+            synthetic: None,
         }
     }
 }

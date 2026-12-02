@@ -1,3 +1,4 @@
+import { escapeIdentifierSparkSql } from '@cubejs-backend/shared';
 import { BaseFilter, BaseQuery } from '@cubejs-backend/schema-compiler';
 
 const GRANULARITY_TO_INTERVAL = {
@@ -52,7 +53,7 @@ export class KsqlQuery extends BaseQuery {
   }
 
   public escapeColumnName(name: string) {
-    return `\`${name}\``;
+    return escapeIdentifierSparkSql(name);
   }
 
   public sqlTemplates() {
@@ -65,6 +66,12 @@ export class KsqlQuery extends BaseQuery {
     // ksqlDB has no `||` string operator — concatenation and LIKE-pattern
     // wildcards must use CONCAT (mirrors concatStringsSql / KsqlFilter).
     templates.expressions.concat_strings = 'CONCAT({{ strings | join(\', \') }})';
+    // Timestamp constants arrive as ISO-8601 UTC strings ('2021-01-01T00:00:00.000Z').
+    // ksqlDB silently returns NULL when casting strings with a trailing 'Z'
+    // (confluentinc/ksql#9094), so the markers are stripped and the UTC zone is passed
+    // to PARSE_TIMESTAMP explicitly. The base template renders the value bare, which
+    // is invalid syntax
+    templates.expressions.timestamp_literal = 'PARSE_TIMESTAMP(\'{{ value | replace("T", " ") | replace("Z", "") }}\', \'yyyy-MM-dd HH:mm:ss.SSS\', \'UTC\')';
     templates.filters.like_pattern =
       '{% if start_wild or end_wild %}CONCAT(' +
       '{% if start_wild %}\'%\', {% endif %}{{ value }}{% if end_wild %}, \'%\'{% endif %})' +
@@ -72,6 +79,15 @@ export class KsqlQuery extends BaseQuery {
     // ksqlDB does not support positional GROUP BY — group by the full
     // expressions instead of column ordinals.
     templates.statements.group_by_exprs = '{{ group_by | map(attribute=\'expr\') | join(\', \') }}';
+    delete templates.functions.WIDTH_BUCKET;
+    // ksqlDB has no VAR_* aggregates and names its only standard deviation STDDEV_SAMPLE
+    delete templates.functions.STDDEV_SAMP;
+    delete templates.functions.STDDEV_POP;
+    delete templates.functions.VAR_SAMP;
+    delete templates.functions.VAR_POP;
+    // ksqlDB has no set operations, so the SQL API leaves them to post processing here.
+    delete templates.statements.union;
+
     return templates;
   }
 

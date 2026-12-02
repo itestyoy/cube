@@ -19,8 +19,7 @@ import {
   TableColumnQueryResult,
   TableStructure,
 } from '@cubejs-backend/base-driver';
-import { AsyncDebounce, getEnv, isVersionGte } from '@cubejs-backend/shared';
-import { escape, format as formatSql } from 'sqlstring';
+import { AsyncDebounce, escapeStringMySql, formatCubeStore, getEnv, isVersionGte } from '@cubejs-backend/shared';
 import fetch from 'node-fetch';
 
 import { ConnectionConfig } from './types';
@@ -30,6 +29,9 @@ import { QueryResultFormat } from '../codegen';
 const CubeStoreCapabilityMinVersion = {
   queueExclusive: '1.6.22',
   queueExternalId: '1.6.26',
+  queueAddAndRetrieve: '1.7.25',
+  // QUEUE ADD of an existing item pushes its ORPHANED deadline forward
+  queueTouch: '1.8.23',
   sendableParameters: '1.6.38',
   arrowFormat: '1.6.66',
 } satisfies Record<string, string>;
@@ -109,7 +111,7 @@ export class CubeStoreDriver extends BaseDriver implements DriverInterface {
     const { inlineTables, sendParameters, responseFormat, ...queryTracingObj } = options ?? {};
 
     if (!sendParameters) {
-      query = formatSql(query, values || []);
+      query = formatCubeStore(query, values || []);
     }
 
     const tracingObj = { ...queryTracingObj, instance: getEnv('instanceId') };
@@ -158,10 +160,10 @@ export class CubeStoreDriver extends BaseDriver implements DriverInterface {
       withEntries.push(`seal_at = '${options.sealAt}'`);
     }
     if (options.selectStatement) {
-      withEntries.push(`select_statement = ${escape(options.selectStatement)}`);
+      withEntries.push(`select_statement = ${escapeStringMySql(options.selectStatement)}`);
     }
     if (options.sourceTable) {
-      withEntries.push(`source_table = ${escape(`CREATE TABLE ${options.sourceTable.tableName} (${options.sourceTable.types.map(t => `${t.name} ${this.fromGenericType(t.type)}`).join(', ')})`)}`);
+      withEntries.push(`source_table = ${escapeStringMySql(`CREATE TABLE ${options.sourceTable.tableName} (${options.sourceTable.types.map(t => `${t.name} ${this.fromGenericType(t.type)}`).join(', ')})`)}`);
     }
     if (options.streamOffset) {
       withEntries.push(`stream_offset = '${options.streamOffset}'`);
@@ -194,7 +196,7 @@ export class CubeStoreDriver extends BaseDriver implements DriverInterface {
     }
 
     return this.query(sql, params, queryTracingObj).catch(e => {
-      e.message = `Error during create table: ${sql}: ${e.message}`;
+      e.message = `Error during create table ${tableName}: ${e.message}`;
       throw e;
     });
   }
@@ -295,8 +297,10 @@ export class CubeStoreDriver extends BaseDriver implements DriverInterface {
     }
 
     await this.createTableWithOptions(table, columns, { indexes: indexesSql, aggregations, buildRangeEnd: queryTracingObj?.buildRangeEnd }, queryTracingObj);
+
     try {
       const batchSize = 2000; // TODO make dynamic?
+
       for (let j = 0; j < Math.ceil(tableData.rows.length / batchSize); j++) {
         const currentBatchSize = Math.min(tableData.rows.length - j * batchSize, batchSize);
         const indexArray = Array.from({ length: currentBatchSize }, (v, i) => i);
@@ -351,6 +355,7 @@ export class CubeStoreDriver extends BaseDriver implements DriverInterface {
     }
 
     const tempFiles: string[] = [];
+
     try {
       const pipelinePromises: Promise<any>[] = [];
       const filePromises: Promise<string>[] = [];
@@ -364,10 +369,6 @@ export class CubeStoreDriver extends BaseDriver implements DriverInterface {
 
       const { baseUrl } = this;
       let fileCounter = 0;
-
-      this.createTableSql(table, columns);
-      // eslint-disable-next-line no-unused-vars
-      const createTableSqlWithoutLocation = this.createTableSqlWithOptions(table, columns, options);
 
       const getFileStream = () => {
         if (!currentFileStream) {
@@ -388,7 +389,7 @@ export class CubeStoreDriver extends BaseDriver implements DriverInterface {
               }).then(async res => {
                 if (res.status !== 200) {
                   const error = await res.json();
-                  throw new Error(`Error during upload of ${fileName} create table: ${createTableSqlWithoutLocation}: ${error.error}`);
+                  throw new Error(`Error during upload of ${fileName}: ${error.error}`);
                 }
                 return fileName;
               }));
@@ -470,6 +471,7 @@ export class CubeStoreDriver extends BaseDriver implements DriverInterface {
 
     if (tableData.partitions) {
       locations = [];
+
       for (let i = 0; i < tableData.partitions; i++) {
         locations.push(`stream://${tableData.streamingSource.name}/${tableData.streamingTable}/${i}`);
       }

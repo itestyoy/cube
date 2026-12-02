@@ -1,25 +1,30 @@
 import R from 'ramda';
 import crypto from 'crypto';
-import { getEnv, MaybeCancelablePromise, LoggerFn } from '@cubejs-backend/shared';
+import { getEnv, MaybeCancelablePromise, LoggerFn, LoggerFnParams } from '@cubejs-backend/shared';
 import {
   cancelCombinator,
   DownloadQueryResultsResult,
   DownloadTableData,
   DriverCapabilities,
   DriverInterface,
+  IndexesSQL,
   isDownloadTableCSVData,
+  QueuePriority,
   SaveCancelFn,
   StreamOptions,
   UnloadOptions
 } from '@cubejs-backend/base-driver';
 import { DriverFactory } from './DriverFactory';
-import { PreAggTableToTempTableNames, QueryCache, QueryWithParams } from './QueryCache';
+import { PreAggTableToTempTableNames, QueryCache } from './QueryCache';
 import { ContinueWaitError } from './ContinueWaitError';
 import { LargeStreamWarning } from './StreamObjectsCounter';
 import {
   getStructureVersion,
   InvalidationKeys,
   LoadPreAggregationResult,
+  PreAggregationDescription,
+  PreAggregationBuildStatus,
+  PreAggregationQueryKey,
   PreAggregations,
   PreAggregationTableToTempTable,
   tablesToVersionEntries,
@@ -29,15 +34,39 @@ import {
 } from './PreAggregations';
 import { PreAggregationLoadCache } from './PreAggregationLoadCache';
 
-type IndexesSql = { sql: [string, unknown[]], indexName: string }[];
-
-type QueryKey = [QueryWithParams, IndexesSql, InvalidationKeys] | [QueryWithParams, InvalidationKeys];
+export type RefreshClient = DriverInterface & {
+  config?: { readOnly?: boolean },
+  readOnly?: boolean | (() => boolean),
+};
 
 type QueryOptions = {
-  queryKeyMd5: QueryKey | string;
+  queryKeyMd5: PreAggregationQueryKey | string;
   newVersionEntry: VersionEntry;
   values: unknown[];
   requestId: string;
+  buildRangeEnd?: string;
+};
+
+export type PreAggregationLoaderOptions = {
+  isJob?: boolean;
+  /**
+   * A build job that only reports whether the partition has its target version,
+   * without building anything. Takes effect together with `isJob`.
+   */
+  dryRun?: boolean;
+  /**
+   * The pre-aggregation is the target of a build job rather than one of its
+   * dependencies: it is built in the version its refresh keys call for, never
+   * answered with an older one, and without waiting for the build.
+   */
+  buildsJobTarget?: boolean;
+  waitForRenew?: boolean;
+  forceBuild?: boolean;
+  orphanedTimeout?: number;
+  requestId?: string;
+  metadata?: unknown;
+  externalRefresh?: boolean;
+  // Passed by PreAggregations but not read by the loader.
   buildRangeEnd?: string;
 };
 
@@ -51,7 +80,7 @@ function nowTimestamp(client: DriverInterface) {
  * Computes MD5 hash of the query key.
  * Special handling for FETCH_TABLES_FOR queries - returns the original string instead of hash.
  */
-function queryKeyMd5(queryKey: QueryKey): string {
+function queryKeyMd5(queryKey: PreAggregationQueryKey): string {
   const jsonStr = JSON.stringify(queryKey);
 
   // Special case: if query contains FETCH_TABLES_FOR, return the string representation
@@ -73,7 +102,7 @@ function queryKeyMd5(queryKey: QueryKey): string {
 export class PreAggregationLoader {
   private preAggregations: PreAggregations;
 
-  public preAggregation: any;
+  public preAggregation: PreAggregationDescription;
 
   private readonly preAggregationsTablesToTempTables: PreAggregationTableToTempTable[];
 
@@ -83,6 +112,10 @@ export class PreAggregationLoader {
    * not.
    */
   private readonly isJob: boolean;
+
+  protected readonly dryRun: boolean;
+
+  protected readonly buildsJobTarget: boolean;
 
   private readonly waitForRenew: boolean;
 
@@ -94,26 +127,30 @@ export class PreAggregationLoader {
 
   private readonly requestId: string;
 
-  private readonly metadata: any;
+  private readonly metadata: unknown;
 
-  private readonly structureVersionPersistTime: any;
+  private readonly structureVersionPersistTime: number;
 
   private readonly externalRefresh: boolean;
+
+  private buildLanded: boolean = false;
 
   public constructor(
     private readonly driverFactory: DriverFactory,
     private readonly logger: LoggerFn,
     private readonly queryCache: QueryCache,
     preAggregations: PreAggregations,
-    preAggregation,
+    preAggregation: PreAggregationDescription,
     preAggregationsTablesToTempTables: PreAggregationTableToTempTable[],
     private readonly loadCache: PreAggregationLoadCache,
-    options: any = {}
+    options: PreAggregationLoaderOptions = {}
   ) {
     this.preAggregations = preAggregations;
     this.preAggregation = preAggregation;
     this.preAggregationsTablesToTempTables = preAggregationsTablesToTempTables;
     this.isJob = !!options.isJob;
+    this.dryRun = this.isJob && !!options.dryRun;
+    this.buildsJobTarget = this.isJob && !!options.buildsJobTarget;
     this.waitForRenew = options.waitForRenew;
     this.forceBuild = options.forceBuild;
     this.orphanedTimeout = options.orphanedTimeout;
@@ -131,14 +168,14 @@ export class PreAggregationLoader {
   public async loadPreAggregation(
     throwOnMissingPartition: boolean,
   ): Promise<null | LoadPreAggregationResult> {
-    const notLoadedKey = (this.preAggregation.invalidateKeyQueries || [])
-      .find(keyQuery => !this.loadCache.hasKeyQueryResult(keyQuery));
+    // A thunk: hashing a cache key per invalidation key is wasted whenever the cheaper terms of
+    // the condition below already decide it.
+    const invalidationKeysLoaded = () => (this.preAggregation.invalidateKeyQueries || [])
+      .every(keyQuery => this.loadCache.hasKeyQueryResult(keyQuery));
 
-    if (this.isJob || !(notLoadedKey && !this.waitForRenew)) {
-      // Case 1: pre-agg build job processing.
-      // Case 2: either we have no data cached for this rollup or waitForRenew
-      // is true, either way, synchronously renew what data is needed so that
-      // the most current data will be returned fo the current request.
+    // Outside of a build job, `externalRefresh` must reach the branch below: it owns the "partition
+    // is not built yet" handling and may not enqueue a build here.
+    if (this.isJob || (!this.externalRefresh && (this.waitForRenew || invalidationKeysLoaded()))) {
       const result = await this.loadPreAggregationWithKeys();
       const refreshKeyValues = await this.getInvalidationKeyValues();
       return {
@@ -153,7 +190,7 @@ export class PreAggregationLoader {
           : undefined,
       };
     } else {
-      // Case 3: pre-agg exists
+      // Serve whatever version already exists rather than making this request wait for a build
       const structureVersion = getStructureVersion(this.preAggregation);
       const getVersionsStarted = new Date();
       const { byStructure } = await this.loadCache.getVersionEntries(this.preAggregation);
@@ -219,7 +256,16 @@ export class PreAggregationLoader {
     const getVersionEntryByContentVersion = ({ byContent }: VersionEntriesObj) => byContent[`${this.preAggregation.tableName}_${contentVersion}`];
 
     const versionEntryByContentVersion = getVersionEntryByContentVersion(versionEntries);
-    if (versionEntryByContentVersion && !this.forceBuild) {
+
+    if (this.dryRun) {
+      return this.dryRunResult(versionEntries, versionEntryByContentVersion, structureVersion, contentVersion);
+    }
+
+    // A job's target whose last build failed is built again, even unforced
+    const builtTableFailed = async (entry: VersionEntry) => this.buildsJobTarget &&
+      this.preAggregations.isBuildFailed(this.preAggregation.dataSource || 'default', this.targetTableName(entry));
+
+    if (versionEntryByContentVersion && !this.forceBuild && !await builtTableFailed(versionEntryByContentVersion)) {
       const targetTableName = this.targetTableName(versionEntryByContentVersion);
       // No need to block here
       this.updateLastTouch(targetTableName);
@@ -231,7 +277,10 @@ export class PreAggregationLoader {
       };
     }
 
-    if (!this.waitForRenew && !this.forceBuild) {
+    // A job is asked for the version its refresh keys call for: never answer it
+    // with an older version of the same structure. Its dependencies load as
+    // for a query, so the target is built from tables that exist.
+    if (!this.waitForRenew && !this.forceBuild && !this.buildsJobTarget) {
       const versionEntryByStructureVersion = versionEntries.byStructure[`${this.preAggregation.tableName}_${structureVersion}`];
       if (versionEntryByStructureVersion) {
         const targetTableName = this.targetTableName(versionEntryByStructureVersion);
@@ -285,8 +334,10 @@ export class PreAggregationLoader {
       };
     };
 
-    if (this.forceBuild) {
-      this.logger('Force build pre-aggregation', {
+    // A job builds its target version whether forced or not: without `forceBuild`
+    // it only gets here when that version is not built yet.
+    if (this.forceBuild || this.buildsJobTarget) {
+      this.logger(this.forceBuild ? 'Force build pre-aggregation' : 'Build pre-aggregation for a job', {
         preAggregation: this.preAggregation,
         requestId: this.requestId,
         metadata: this.metadata,
@@ -297,7 +348,7 @@ export class PreAggregationLoader {
         // We don't want to wait for the jobed build query result. So we run the
         // executeInQueue method and immediately return the LoadPreAggregationResult object.
         this
-          .executeInQueue(invalidationKeys, this.priority(10), newVersionEntry)
+          .executeInQueue(invalidationKeys, this.priority(QueuePriority.Interactive), newVersionEntry)
           .catch((e: any) => {
             this.logger('Pre-aggregations build job error', {
               preAggregation: this.preAggregation,
@@ -315,7 +366,7 @@ export class PreAggregationLoader {
           buildRangeEnd: this.preAggregation.buildRangeEnd,
         };
       } else {
-        await this.executeInQueue(invalidationKeys, this.priority(10), newVersionEntry);
+        await this.executeInQueue(invalidationKeys, this.priority(QueuePriority.Interactive), newVersionEntry);
         return mostRecentResult();
       }
     }
@@ -328,7 +379,7 @@ export class PreAggregationLoader {
           queryKey: this.preAggregationQueryKey(invalidationKeys),
           newVersionEntry
         });
-        await this.executeInQueue(invalidationKeys, this.priority(10), newVersionEntry);
+        await this.executeInQueue(invalidationKeys, this.priority(QueuePriority.Interactive), newVersionEntry);
         return mostRecentResult();
       } else if (versionEntry.content_version !== newVersionEntry.content_version) {
         if (this.waitForRenew) {
@@ -338,7 +389,7 @@ export class PreAggregationLoader {
             queryKey: this.preAggregationQueryKey(invalidationKeys),
             newVersionEntry
           });
-          await this.executeInQueue(invalidationKeys, this.priority(0), newVersionEntry);
+          await this.executeInQueue(invalidationKeys, this.priority(QueuePriority.Background), newVersionEntry);
           return mostRecentResult();
         } else {
           this.scheduleRefresh(invalidationKeys, newVersionEntry);
@@ -351,7 +402,7 @@ export class PreAggregationLoader {
         queryKey: this.preAggregationQueryKey(invalidationKeys),
         newVersionEntry
       });
-      await this.executeInQueue(invalidationKeys, this.priority(10), newVersionEntry);
+      await this.executeInQueue(invalidationKeys, this.priority(QueuePriority.Interactive), newVersionEntry);
       return mostRecentResult();
     }
     const targetTableName = this.targetTableName(versionEntry);
@@ -364,6 +415,52 @@ export class PreAggregationLoader {
     };
   }
 
+  /**
+   * A dry-run job's answer: the partition's target version, the one its current
+   * refresh keys call for, and whether it is built. Nothing is built or touched.
+   */
+  protected async dryRunResult(
+    versionEntries: VersionEntriesObj,
+    versionEntryByContentVersion: VersionEntry | undefined,
+    structureVersion: string,
+    contentVersion: string,
+  ): Promise<LoadPreAggregationResult> {
+    const builtTableName = versionEntryByContentVersion && this.targetTableName(versionEntryByContentVersion);
+    // As in `isPartitionExist`: the table exists from the moment its build starts
+    // and stays when the build fails, so a build record outranks it.
+    if (builtTableName && !await this.preAggregations.getPreAggregationBuildStatus(builtTableName)) {
+      return {
+        targetTableName: builtTableName,
+        refreshKeyValues: [],
+        lastUpdatedAt: versionEntryByContentVersion.last_updated_at,
+        buildRangeEnd: versionEntryByContentVersion.build_range_end,
+        versionStatus: 'done',
+      };
+    }
+
+    // The table the target version would be built into, dated now
+    const targetVersionEntry: VersionEntry = {
+      table_name: this.preAggregation.tableName,
+      structure_version: structureVersion,
+      content_version: contentVersion,
+      last_updated_at: new Date().getTime(),
+      naming_version: 2,
+    };
+    const builtStructure = versionEntries.versionEntries.some(entry => (
+      entry.table_name === this.preAggregation.tableName &&
+      entry.structure_version === structureVersion &&
+      this.targetTableName(entry) !== builtTableName
+    ));
+
+    return {
+      targetTableName: this.targetTableName(targetVersionEntry),
+      refreshKeyValues: [],
+      lastUpdatedAt: targetVersionEntry.last_updated_at,
+      buildRangeEnd: this.preAggregation.buildRangeEnd,
+      versionStatus: builtStructure ? 'outdated' : 'missing_partition',
+    };
+  }
+
   private updateLastTouch(tableName: string) {
     this.preAggregations.updateLastTouch(tableName).catch(e => {
       this.logger('Error on pre-aggregation touch', {
@@ -373,7 +470,7 @@ export class PreAggregationLoader {
   }
 
   protected contentVersion(invalidationKeys: InvalidationKeys) {
-    const versionArray = [this.preAggregation.structureVersionLoadSql || this.preAggregation.loadSql];
+    const versionArray: unknown[] = [this.preAggregation.structureVersionLoadSql || this.preAggregation.loadSql];
     if (this.preAggregation.indexesSql && this.preAggregation.indexesSql.length) {
       versionArray.push(this.preAggregation.indexesSql);
     }
@@ -387,14 +484,14 @@ export class PreAggregationLoader {
     return version(versionArray);
   }
 
-  protected priority(defaultValue: number): number {
+  protected priority(defaultValue: QueuePriority): QueuePriority {
     return this.preAggregation.priority != null ? this.preAggregation.priority : defaultValue;
   }
 
   protected getInvalidationKeyValues() {
     return Promise.all(
       (this.preAggregation.invalidateKeyQueries || []).map(
-        (sqlQuery) => this.loadCache.keyQueryResult(sqlQuery, this.waitForRenew, this.priority(10))
+        (sqlQuery) => this.loadCache.keyQueryResult(sqlQuery, this.waitForRenew, this.priority(QueuePriority.Interactive))
       )
     );
   }
@@ -403,7 +500,7 @@ export class PreAggregationLoader {
     if (this.preAggregation.partitionInvalidateKeyQueries) {
       return Promise.all(
         (this.preAggregation.partitionInvalidateKeyQueries || []).map(
-          (sqlQuery) => this.loadCache.keyQueryResult(sqlQuery, this.waitForRenew, this.priority(10))
+          (sqlQuery) => this.loadCache.keyQueryResult(sqlQuery, this.waitForRenew, this.priority(QueuePriority.Interactive))
         )
       );
     } else {
@@ -418,7 +515,7 @@ export class PreAggregationLoader {
       queryKey: this.preAggregationQueryKey(invalidationKeys),
       newVersionEntry
     });
-    this.executeInQueue(invalidationKeys, this.priority(0), newVersionEntry)
+    this.executeInQueue(invalidationKeys, this.priority(QueuePriority.Background), newVersionEntry)
       .catch(e => {
         if (!(e instanceof ContinueWaitError)) {
           this.logger('Error refreshing pre-aggregation', {
@@ -428,7 +525,7 @@ export class PreAggregationLoader {
       });
   }
 
-  protected async executeInQueue(invalidationKeys: InvalidationKeys, priority: number, newVersionEntry: VersionEntry) {
+  protected async executeInQueue(invalidationKeys: InvalidationKeys, priority: QueuePriority, newVersionEntry: VersionEntry) {
     const queue = await this.preAggregations.getQueue(this.preAggregation.dataSource);
     return queue.executeInQueue(
       'query',
@@ -451,7 +548,7 @@ export class PreAggregationLoader {
     );
   }
 
-  protected preAggregationQueryKey(invalidationKeys: InvalidationKeys): QueryKey {
+  protected preAggregationQueryKey(invalidationKeys: InvalidationKeys): PreAggregationQueryKey {
     return this.preAggregation.indexesSql && this.preAggregation.indexesSql.length ?
       [this.preAggregation.loadSql, this.preAggregation.indexesSql, invalidationKeys] :
       [this.preAggregation.loadSql, invalidationKeys];
@@ -462,9 +559,13 @@ export class PreAggregationLoader {
     return PreAggregations.targetTableName(versionEntry);
   }
 
-  public refresh(newVersionEntry: VersionEntry, invalidationKeys: InvalidationKeys, client) {
-    this.updateLastTouch(this.targetTableName(newVersionEntry));
+  public refresh(newVersionEntry: VersionEntry, invalidationKeys: InvalidationKeys, client: RefreshClient) {
+    const targetTableName = this.targetTableName(newVersionEntry);
+    this.updateLastTouch(targetTableName);
+
     let refreshStrategy = this.refreshStoreInSourceStrategy;
+    let dropTableUsedKey = true;
+
     if (this.preAggregation.external) {
       const readOnly =
         this.preAggregation.readOnly ||
@@ -473,21 +574,99 @@ export class PreAggregationLoader {
 
       if (readOnly) {
         refreshStrategy = this.refreshReadOnlyExternalStrategy;
+        dropTableUsedKey = false;
       } else {
         refreshStrategy = this.refreshWriteStrategy;
+        dropTableUsedKey = false;
       }
     }
+
     return cancelCombinator(
-      saveCancelFn => refreshStrategy.bind(this)(
-        client,
-        newVersionEntry,
-        saveCancelFn,
-        invalidationKeys
-      )
+      async (saveCancelFn: SaveCancelFn) => {
+        await this.reportBuildStatus(targetTableName, {
+          status: 'building',
+          startedAt: new Date().getTime(),
+        });
+
+        try {
+          return await refreshStrategy.bind(this)(
+            client,
+            newVersionEntry,
+            saveCancelFn,
+            invalidationKeys
+          );
+        } catch (e: any) {
+          // Post-build cleanup runs after the rows have landed and can fail on
+          // its own. The partition is complete either way, so it keeps the
+          // outcome the strategy already reported.
+          if (!this.buildLanded) {
+            await this.reportBuildStatus(targetTableName, {
+              status: 'failure',
+              error: (e.message || e).toString(),
+            });
+          }
+
+          // It's required to remove touch keys, because they are unique per run/table, and it causes
+          // a large number of touch keys in the cache store
+          try {
+            await this.preAggregations.removeTableTouched(targetTableName);
+          } catch (ne: any) {
+            this.logger('Error on dropping pre-aggregation touch key after failed build', {
+              error: (ne.stack || ne), preAggregation: this.preAggregation, requestId: this.requestId,
+            });
+          }
+
+          if (dropTableUsedKey) {
+            try {
+              await this.preAggregations.removeTableUsed(targetTableName);
+            } catch (ne: any) {
+              this.logger('Error on dropping pre-aggregation table used key after failed build', {
+                error: (ne.stack || ne), preAggregation: this.preAggregation, requestId: this.requestId,
+              });
+            }
+          }
+
+          throw e;
+        }
+      }
     );
   }
 
-  protected logExecutingSql(payload) {
+  /**
+   * Marks the rows as landed in the partition table. From here on the table
+   * speaks for itself, so the record that a build is in flight goes away and
+   * nothing but a live build is left behind in the cache store.
+   */
+  protected async reportBuildLanded(targetTableName: string): Promise<void> {
+    this.buildLanded = true;
+
+    try {
+      await this.preAggregations.removePreAggregationBuildStatus(targetTableName);
+    } catch (e: any) {
+      this.logger('Error on dropping pre-aggregation build status', {
+        error: (e.stack || e), preAggregation: this.preAggregation, requestId: this.requestId,
+      });
+    }
+  }
+
+  /**
+   * Persists that a build is running or has failed, so the jobs API can tell an
+   * unfinished build from a versioned table that merely exists. Recorded for
+   * every build, not just for the ones a job started: the queue de-duplicates
+   * on the query key, so a job regularly ends up waiting on a build some other
+   * request enqueued.
+   */
+  private async reportBuildStatus(targetTableName: string, status: PreAggregationBuildStatus): Promise<void> {
+    try {
+      await this.preAggregations.setPreAggregationBuildStatus(targetTableName, status);
+    } catch (e: any) {
+      this.logger('Error on saving pre-aggregation build status', {
+        error: (e.stack || e), preAggregation: this.preAggregation, requestId: this.requestId,
+      });
+    }
+  }
+
+  protected logExecutingSql(payload: LoggerFnParams) {
     this.logger(
       'Executing Load Pre Aggregation SQL',
       payload
@@ -511,14 +690,11 @@ export class PreAggregationLoader {
     saveCancelFn: SaveCancelFn,
     invalidationKeys: InvalidationKeys
   ) {
-    const [loadSql, params] =
-      Array.isArray(this.preAggregation.loadSql) ? this.preAggregation.loadSql : [this.preAggregation.loadSql, []];
+    const [loadSql, params] = this.preAggregation.loadSql;
     const targetTableName = this.targetTableName(newVersionEntry);
-    const query = (
-      <string>QueryCache.replacePreAggregationTableNames(
-        loadSql,
-        this.preAggregationsTablesToTempTables,
-      )
+    const query = QueryCache.replacePreAggregationTableNamesInSql(
+      loadSql,
+      this.preAggregationsTablesToTempTables,
     ).replace(
       this.preAggregation.tableName,
       targetTableName
@@ -539,9 +715,16 @@ export class PreAggregationLoader {
           partitionedBy: this.preAggregation.partitionedBy,
           ...queryOptions
         }
-      ));
+      ))
+        .then(() => this.createIndexes(client, newVersionEntry, saveCancelFn, queryOptions))
+        .catch(async (error: any) => {
+          // A failed or cancelled `CREATE TABLE ... AS SELECT` can leave the table behind with part
+          // of the rows (e.g. ClickHouse), and it would be served once the build leaves the queue
+          await this.dropPartiallyBuiltTable(client, targetTableName, queryOptions);
+          throw error;
+        });
 
-      await this.createIndexes(client, newVersionEntry, saveCancelFn, queryOptions);
+      await this.reportBuildLanded(targetTableName);
       await this.loadCache.fetchTables(this.preAggregation);
     } finally {
       // We must clean orphaned in any cases: success or exception
@@ -641,7 +824,7 @@ export class PreAggregationLoader {
         const actualTables = await client.getTablesQuery(this.preAggregation.preAggregationsSchema);
         const mappedActualTables = actualTables.map(t => `${this.preAggregation.preAggregationsSchema}.${t.table_name || t.TABLE_NAME}`);
         if (mappedActualTables.includes(targetTableName)) {
-          await client.dropTable(targetTableName);
+          await client.dropTable(targetTableName, queryOptions);
         }
       });
     }
@@ -663,14 +846,11 @@ export class PreAggregationLoader {
     withTempTable: boolean
   ): Promise<QueryOptions> {
     if (withTempTable) {
-      const [loadSql, params] =
-        Array.isArray(this.preAggregation.loadSql) ? this.preAggregation.loadSql : [this.preAggregation.loadSql, []];
+      const [loadSql, params] = this.preAggregation.loadSql;
 
-      const query = (
-        <string>QueryCache.replacePreAggregationTableNames(
-          loadSql,
-          this.preAggregationsTablesToTempTables,
-        )
+      const query = QueryCache.replacePreAggregationTableNamesInSql(
+        loadSql,
+        this.preAggregationsTablesToTempTables,
       ).replace(
         this.preAggregation.tableName,
         targetTableName
@@ -690,8 +870,7 @@ export class PreAggregationLoader {
 
       return queryOptions;
     } else {
-      const [sql, params] =
-        Array.isArray(this.preAggregation.sql) ? this.preAggregation.sql : [this.preAggregation.sql, []];
+      const [sql, params] = this.preAggregation.sql;
       const queryOptions = this.queryOptions(invalidationKeys, sql, params, targetTableName, newVersionEntry);
       this.logExecutingSql(queryOptions);
       return queryOptions;
@@ -707,10 +886,10 @@ export class PreAggregationLoader {
     saveCancelFn: SaveCancelFn,
     invalidationKeys: InvalidationKeys
   ) {
-    const [sql, params] =
-      Array.isArray(this.preAggregation.sql) ? this.preAggregation.sql : [this.preAggregation.sql, []];
+    const [sql, params] = this.preAggregation.sql;
+    const targetTableName = this.targetTableName(newVersionEntry);
 
-    const queryOptions = this.queryOptions(invalidationKeys, sql, params, this.targetTableName(newVersionEntry), newVersionEntry);
+    const queryOptions = this.queryOptions(invalidationKeys, sql, params, targetTableName, newVersionEntry);
     this.logExecutingSql(queryOptions);
     this.logger('Downloading external pre-aggregation via query', queryOptions);
     const externalDriver = await this.externalDriverFactory();
@@ -723,7 +902,7 @@ export class PreAggregationLoader {
         client.unloadFromQuery(
           sql,
           params,
-          this.getUnloadOptions(),
+          { ...this.getUnloadOptions(), prefix: targetTableName },
         )
       ).catch((error: any) => {
         this.logger('Downloading external pre-aggregation via query error', {
@@ -770,14 +949,16 @@ export class PreAggregationLoader {
   protected getUnloadOptions(): UnloadOptions {
     return {
       // Default: 16mb for Snowflake, Should be specified in MBs, because drivers convert it
-      maxFileSize: 64
+      maxFileSize: 64,
+      requestId: this.requestId,
     };
   }
 
   protected getStreamingOptions(): StreamOptions {
     return {
       // Default: 16384 (16KB), or 16 for objectMode streams. PostgreSQL/MySQL use object streams
-      highWaterMark: 10000
+      highWaterMark: 10000,
+      requestId: this.requestId,
     };
   }
 
@@ -864,8 +1045,7 @@ export class PreAggregationLoader {
    * prepares download data when temp table = false
    */
   protected async getTableDataWithoutTempTable(client: DriverInterface, table: string, saveCancelFn: SaveCancelFn, queryOptions: QueryOptions, externalDriverCapabilities: DriverCapabilities) {
-    const [sql, params] =
-      Array.isArray(this.preAggregation.sql) ? this.preAggregation.sql : [this.preAggregation.sql, []];
+    const [sql, params] = this.preAggregation.sql;
 
     let tableData: DownloadTableData;
 
@@ -892,11 +1072,11 @@ export class PreAggregationLoader {
         tableData.rowStream = stream;
       }
     } else {
-      tableData = { rows: await saveCancelFn(client.query(sql, params)) };
+      tableData = { rows: await saveCancelFn(client.query(sql, params, queryOptions)) };
     }
 
     if (!tableData.types && client.queryColumnTypes) {
-      tableData.types = await saveCancelFn(client.queryColumnTypes(sql, params));
+      tableData.types = await saveCancelFn(client.queryColumnTypes(sql, params, queryOptions));
     }
 
     return tableData;
@@ -926,28 +1106,49 @@ export class PreAggregationLoader {
           sealAt: this.preAggregation.sealAt
         }
       )
-    ).catch((error: any) => {
+    ).catch(async (error: any) => {
       this.logger('Uploading external pre-aggregation error', {
         ...queryOptions,
         error: error?.stack || error?.message
       });
+      // A half-built table is the newest version of the partition, so it shadows
+      // the previous correct one and orphaned tables cleanup always keeps it.
+      await this.dropPartiallyBuiltTable(externalDriver, table, queryOptions);
       throw error;
     });
     this.logger('Uploading external pre-aggregation completed', queryOptions);
+    await this.reportBuildLanded(table);
 
     await this.loadCache.fetchTables(this.preAggregation);
     await this.dropOrphanedTables(externalDriver, table, saveCancelFn, true, queryOptions);
   }
 
-  protected async createIndexes(driver: DriverInterface, newVersionEntry: VersionEntry, saveCancelFn: SaveCancelFn, queryOptions: QueryOptions) {
-    const indexesSql = this.prepareIndexesSql(newVersionEntry, queryOptions);
-    for (let i = 0; i < indexesSql.length; i++) {
-      const [query, params] = indexesSql[i].sql;
-      await saveCancelFn(driver.query(query, params));
+  private async dropPartiallyBuiltTable(driver: DriverInterface, table: string, queryOptions: QueryOptions) {
+    this.logger('Dropping partially built pre-aggregation', queryOptions);
+
+    try {
+      // Dropped without checking that it is there: `CREATE TABLE` carries no
+      // `IF NOT EXISTS`, so a leftover table fails every later attempt at this
+      // version until it is gone
+      await driver.dropTable(table);
+    } catch (e: any) {
+      this.logger('Dropping partially built pre-aggregation error', {
+        ...queryOptions,
+        error: e?.stack || e?.message
+      });
     }
   }
 
-  protected prepareIndexesSql(newVersionEntry: VersionEntry, queryOptions: QueryOptions) {
+  protected async createIndexes(driver: DriverInterface, newVersionEntry: VersionEntry, saveCancelFn: SaveCancelFn, queryOptions: QueryOptions) {
+    const indexesSql = this.prepareIndexesSql(newVersionEntry, queryOptions);
+
+    for (let i = 0; i < indexesSql.length; i++) {
+      const [query, params] = indexesSql[i].sql;
+      await saveCancelFn(driver.query(query, params, queryOptions));
+    }
+  }
+
+  protected prepareIndexesSql(newVersionEntry: VersionEntry, queryOptions: QueryOptions): IndexesSQL {
     if (!this.preAggregation.indexesSql || !this.preAggregation.indexesSql.length) {
       return [];
     }
@@ -959,7 +1160,7 @@ export class PreAggregationLoader {
       };
       this.logger('Creating pre-aggregation index', queryOptions);
       const preAggTableToTempTableNames = this.preAggregationsTablesToTempTables as PreAggTableToTempTableNames[];
-      const resultingSql = QueryCache.replacePreAggregationTableNames(
+      const resultingSql = QueryCache.replacePreAggregationTableNamesInSql(
         query,
         preAggTableToTempTableNames.concat([
           [this.preAggregation.tableName, { targetTableName: this.targetTableName(newVersionEntry) }],
@@ -1005,37 +1206,17 @@ export class PreAggregationLoader {
         this.preAggregation.preAggregationsSchema,
         actualTables,
       );
-      const versionEntriesToSave = R.pipe<
-        VersionEntry[],
-        { [index: string]: VersionEntry[] },
-        Array<[string, VersionEntry[]]>,
-        VersionEntry[]
-      >(
-        R.groupBy(v => v.table_name),
-        R.toPairs,
-        R.map(p => p[1][0])
-      )(versionEntries);
-      const structureVersionsToSave = R.pipe<
-        VersionEntry[],
-        VersionEntry[],
-        { [index: string]: VersionEntry[] },
-        Array<[string, VersionEntry[]]>,
-        VersionEntry[]
-      >(
-        R.filter(
-          (v: VersionEntry) => (
-            new Date().getTime() - v.last_updated_at <
-            this.structureVersionPersistTime * 1000
-          )
-        ),
-        R.groupBy(v => `${v.table_name}_${v.structure_version}`),
-        R.toPairs,
-        R.map(p => p[1][0])
-      )(versionEntries);
+      const versionEntriesToSave = R.uniqBy(v => v.table_name, versionEntries);
+      const structureVersionCutoff = Date.now() - this.structureVersionPersistTime * 1000;
+      const structureVersionsToSave = R.uniqBy(
+        v => `${v.table_name}_${v.structure_version}`,
+        versionEntries.filter(v => v.last_updated_at > structureVersionCutoff)
+      );
 
-      const refreshEndReached = await this.preAggregations.getRefreshEndReached();
+      const refreshEndReached = this.preAggregations.dropPreAggregationsWithoutTouch &&
+        await this.preAggregations.getRefreshEndReached();
       const toSave =
-        this.preAggregations.dropPreAggregationsWithoutTouch && refreshEndReached
+        refreshEndReached
           ? (await this.preAggregations.tablesUsed())
             .concat(await this.preAggregations.tablesTouched())
             .concat([justCreatedTable])
@@ -1047,7 +1228,7 @@ export class PreAggregationLoader {
         .map(t => `${this.preAggregation.preAggregationsSchema}.${t.table_name || t.TABLE_NAME}`)
         .filter(t => toSave.indexOf(t) === -1);
 
-      await Promise.all(toDrop.map(table => saveCancelFn(client.dropTable(table))));
+      await Promise.all(toDrop.map(table => saveCancelFn(client.dropTable(table, queryOptions))));
       this.logger('Dropping orphaned tables completed', {
         ...queryOptions,
         external,

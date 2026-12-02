@@ -1,4 +1,6 @@
-import { CubeValidator, functionFieldsPatterns } from '../../src/compiler/CubeValidator';
+import Joi from 'joi';
+
+import { CubeValidator, describeModelSchemas, functionFieldsPatterns } from '../../src/compiler/CubeValidator';
 import {
   CubeRefreshKey,
   CubeSymbols,
@@ -24,6 +26,18 @@ describe('Cube Validation', () => {
     transpiledFieldsPatterns.push(/\.sql$/);
 
     console.log('CubePropContextTranspiler.transpiledFieldsPatterns =', transpiledFieldsPatterns);
+  });
+
+  it('describeModelSchemas returns plain JSON for cubes, views and view groups', () => {
+    const described = describeModelSchemas();
+
+    // The manifest is written as JSON, so nothing may be lost in a round trip.
+    expect(JSON.parse(JSON.stringify(described))).toEqual(described);
+    expect(described.cube.keys).toHaveProperty('dimensions');
+    expect(described.cube.keys).toHaveProperty('preAggregations');
+    expect(described.view.keys).toHaveProperty('cubes');
+    expect(described.view.keys).toHaveProperty('folders');
+    expect(described.viewGroup.keys).toHaveProperty('includes');
   });
 
   it('cube all ways - correct', async () => {
@@ -419,6 +433,97 @@ describe('Cube Validation', () => {
       } as any);
 
       expect(validationResult.error).toBeTruthy();
+    });
+
+    describe('case with QUERY_CONTEXT conditions', () => {
+      const contextCaseCube = (measure: Record<string, unknown>) => ({
+        name: 'name',
+        sql: () => '',
+        fileName: 'fileName',
+        measures: { amount: measure },
+      });
+
+      const validate = (cube: Record<string, unknown>) => {
+        const cubeValidator = new CubeValidator(new CubeSymbols());
+        const messages: string[] = [];
+        const result = cubeValidator.validate(cube, {
+          error: (message: any, _e: any) => {
+            messages.push(message);
+          }
+        } as any);
+        return { error: result.error, messages };
+      };
+
+      it('accepts when items with context and sql under multi_stage', async () => {
+        const { error } = validate(contextCaseCube({
+          multiStage: true,
+          type: 'number',
+          case: {
+            when: [
+              { context: () => true, sql: () => '' },
+              { context: () => false, sql: () => '' },
+            ],
+            else: { sql: () => '' },
+          },
+        }));
+
+        expect(error).toBeFalsy();
+      });
+
+      it('rejects a context case on a measure without multi_stage', async () => {
+        const { error, messages } = validate(contextCaseCube({
+          type: 'number',
+          sql: () => '',
+          case: {
+            when: [{ context: () => true, sql: () => '' }],
+            else: { sql: () => '' },
+          },
+        }));
+
+        expect(error).toBeTruthy();
+        expect(messages.join('\n')).toContain('(measures.amount.case');
+      });
+
+      it('rejects a when item that mixes value and context', async () => {
+        const { error, messages } = validate(contextCaseCube({
+          multiStage: true,
+          type: 'number',
+          case: {
+            when: [{ value: 'EUR', context: () => true, sql: () => '' }],
+            else: { sql: () => '' },
+          },
+        }));
+
+        expect(error).toBeTruthy();
+        expect(messages.join('\n')).toContain('(measures.amount.case');
+      });
+
+      it('requires else for a context case', async () => {
+        const { error, messages } = validate(contextCaseCube({
+          multiStage: true,
+          type: 'number',
+          case: {
+            when: [{ context: () => true, sql: () => '' }],
+          },
+        }));
+
+        expect(error).toBeTruthy();
+        expect(messages.join('\n')).toContain('(measures.amount.case.else) is required');
+      });
+
+      it('requires context to be a function', async () => {
+        const { error, messages } = validate(contextCaseCube({
+          multiStage: true,
+          type: 'number',
+          case: {
+            when: [{ context: 'QUERY_CONTEXT.has_dimension(CUBE.level9)', sql: () => '' }],
+            else: { sql: () => '' },
+          },
+        }));
+
+        expect(error).toBeTruthy();
+        expect(messages.join('\n')).toContain('(measures.amount.case.when[0].context');
+      });
     });
 
     it('2 timeShifts, 1 without timeDimension', async () => {
@@ -1281,7 +1386,7 @@ describe('Cube Validation', () => {
   });
 
   describe('Custom dimension granularities: ', () => {
-    const newCube = (granularities) => ({
+    const newCube = (granularities: Record<string, Record<string, unknown>>) => ({
       name: 'Orders',
       fileName: 'fileName',
       sql: () => 'select * from tbl',
@@ -1792,6 +1897,111 @@ describe('Cube Validation', () => {
 
       const result = cubeValidator.validate(cube, new ConsoleErrorReporter());
       expect(result.error).toBeTruthy();
+    });
+  });
+
+  describe('Access Policy memberLevel includes/excludes:', () => {
+    const cubeValidator = new CubeValidator(new CubeSymbols());
+
+    const newCube = (memberLevel: any, rest: any = {}) => ({
+      name: 'TestCube',
+      fileName: 'test.js',
+      sql: () => 'SELECT * FROM test',
+      accessPolicy: [{
+        group: 'admin',
+        memberLevel,
+        ...rest,
+      }]
+    });
+
+    it('should allow memberLevel with includes', () => {
+      const result = cubeValidator.validate(newCube({ includes: ['status'] }), new ConsoleErrorReporter());
+      expect(result.error).toBeFalsy();
+    });
+
+    it('should allow memberLevel with an empty includes list', () => {
+      const result = cubeValidator.validate(newCube({ includes: [] }), new ConsoleErrorReporter());
+      expect(result.error).toBeFalsy();
+    });
+
+    it('should allow memberLevel with includes: "*"', () => {
+      const result = cubeValidator.validate(newCube({ includes: '*' }), new ConsoleErrorReporter());
+      expect(result.error).toBeFalsy();
+    });
+
+    it('should allow memberLevel with excludes', () => {
+      const result = cubeValidator.validate(newCube({ excludes: ['ssn'] }), new ConsoleErrorReporter());
+      expect(result.error).toBeFalsy();
+    });
+
+    it('should allow memberLevel with both includes and excludes', () => {
+      const result = cubeValidator.validate(
+        newCube({ includes: '*', excludes: ['ssn'] }),
+        new ConsoleErrorReporter()
+      );
+      expect(result.error).toBeFalsy();
+    });
+
+    it('should reject an empty memberLevel', () => {
+      const result = cubeValidator.validate(newCube({}), new ConsoleErrorReporter());
+      expect(result.error).toBeTruthy();
+      expect(result.error?.message).toContain('must define either includes or excludes');
+    });
+
+    // The motivating shape. The rule reads only memberLevel, so memberMasking is
+    // inert here: this pins that the combination stays rejected, not the masking
+    // no-op itself, which lives in applyRowLevelSecurity (server-core).
+    it('should reject an empty memberLevel paired with memberMasking', () => {
+      const result = cubeValidator.validate(
+        newCube({}, { memberMasking: { includes: ['ssn'] } }),
+        new ConsoleErrorReporter()
+      );
+      expect(result.error).toBeTruthy();
+      expect(result.error?.message).toContain('must define either includes or excludes');
+    });
+
+    // The wording has to stay true for a policy with rowLevel filters, where a
+    // granted member is still masked outside the granted rows.
+    it('should point at excludes for members that must always be masked', () => {
+      const result = cubeValidator.validate(newCube({}), new ConsoleErrorReporter());
+      expect(result.error?.message).toContain('unmasked on every row the policy grants');
+      expect(result.error?.message).toContain('must always be masked belongs in excludes');
+    });
+
+    // The message keeps Joi's label: errors are deduped by message text, so
+    // without it two broken policies in one cube collapse into a single line
+    // naming neither.
+    it('should name each offending policy when several are empty', () => {
+      const cube = {
+        name: 'TestCube',
+        fileName: 'test.js',
+        sql: () => 'SELECT * FROM test',
+        accessPolicy: [
+          { group: 'admin', memberLevel: {} },
+          { group: 'analyst', memberLevel: {} },
+        ]
+      };
+
+      const result = cubeValidator.validate(cube, new ConsoleErrorReporter());
+      expect(result.error).toBeTruthy();
+      expect(result.error?.message).toContain('accessPolicy[0].memberLevel');
+      expect(result.error?.message).toContain('accessPolicy[1].memberLevel');
+      expect(result.error?.message.match(/must define either includes or excludes/g)).toHaveLength(2);
+    });
+
+    it('should still allow a policy that omits memberLevel entirely', () => {
+      const cube = {
+        name: 'TestCube',
+        fileName: 'test.js',
+        sql: () => 'SELECT * FROM test',
+        accessPolicy: [{
+          group: 'admin',
+          rowLevel: { allowAll: true }
+        }]
+      };
+
+      const result = cubeValidator.validate(cube, new ConsoleErrorReporter());
+      expect(result.error).toBeFalsy();
     });
   });
 
@@ -2717,5 +2927,95 @@ describe('Cube Validation', () => {
 
       expect(validationResult.error).toBeFalsy();
     });
+  });
+});
+
+describe('Cube Validation cache', () => {
+  class CollectingErrorReporter extends ErrorReporter {
+    public readonly messages: string[] = [];
+
+    public error(message: any) {
+      this.messages.push(String(message));
+    }
+  }
+
+  // Every schema's validate() comes from Joi's shared base prototype
+  const joiValidate = () => jest.spyOn(Object.getPrototypeOf(Joi.object()), 'validate');
+
+  const cube = (name: string, measureType: string) => ({
+    name,
+    sql: () => 'SELECT * FROM public.orders',
+    measures: {
+      count: { type: measureType },
+    },
+    dimensions: {
+      id: { sql: () => 'id', type: 'number', primaryKey: true },
+    },
+    fileName: 'orders.js',
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('skips the schema for an identical definition that already passed', () => {
+    const spy = joiValidate();
+
+    const first = new CubeValidator(new CubeSymbols()).validate(cube('cache_hit', 'count'), new CollectingErrorReporter());
+    const callsAfterFirst = spy.mock.calls.length;
+    const second = new CubeValidator(new CubeSymbols()).validate(cube('cache_hit', 'count'), new CollectingErrorReporter());
+
+    expect(first.error).toBeFalsy();
+    expect(second.error).toBeFalsy();
+    expect(callsAfterFirst).toBeGreaterThan(0);
+    expect(spy.mock.calls.length).toBe(callsAfterFirst);
+  });
+
+  it('matches a definition whose keys come in a different order', () => {
+    const reordered = {
+      fileName: 'orders.js',
+      dimensions: {
+        id: { primaryKey: true, type: 'number', sql: () => 'id' },
+      },
+      measures: {
+        count: { type: 'count' },
+      },
+      sql: () => 'SELECT * FROM public.orders',
+      name: 'cache_order',
+    };
+    new CubeValidator(new CubeSymbols()).validate(cube('cache_order', 'count'), new CollectingErrorReporter());
+
+    const spy = joiValidate();
+    expect(new CubeValidator(new CubeSymbols()).validate(reordered, new CollectingErrorReporter()).error).toBeFalsy();
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('validates a failing definition again and reports its errors every time', () => {
+    for (let i = 0; i < 2; i++) {
+      const reporter = new CollectingErrorReporter();
+      const result = new CubeValidator(new CubeSymbols()).validate(cube('cache_invalid', 'not_a_type'), reporter);
+
+      expect(result.error).toBeTruthy();
+      expect(reporter.messages.join('\n')).toMatch(/measures\.count/);
+    }
+  });
+
+  it('validates a definition again when anything in it changed', () => {
+    const validator = new CubeValidator(new CubeSymbols());
+    expect(validator.validate(cube('cache_changed', 'count'), new CollectingErrorReporter()).error).toBeFalsy();
+
+    const reporter = new CollectingErrorReporter();
+    expect(validator.validate(cube('cache_changed', 'not_a_type'), reporter).error).toBeTruthy();
+    expect(reporter.messages).not.toHaveLength(0);
+  });
+
+  it('sees inherited members of an extending cube', () => {
+    const parent = cube('cache_parent', 'count');
+    const child = Object.setPrototypeOf({ name: 'cache_child', fileName: 'child.js' }, parent);
+    expect(new CubeValidator(new CubeSymbols()).validate(child, new CollectingErrorReporter()).error).toBeFalsy();
+
+    const brokenParent = cube('cache_parent', 'not_a_type');
+    const brokenChild = Object.setPrototypeOf({ name: 'cache_child', fileName: 'child.js' }, brokenParent);
+    const joiResult = new CubeValidator(new CubeSymbols()).validate(brokenChild, new CollectingErrorReporter());
+
+    expect(joiResult.error).toBeTruthy();
   });
 });

@@ -1,7 +1,7 @@
 use crate::{
     compile::{
         engine::{
-            df::scan::{CubeScanNode, DataType, MemberField},
+            df::scan::{CubeScanNode, DataType, MemberField, RegularMember},
             udf::{MEASURE_UDAF_NAME, PATCH_MEASURE_UDAF_NAME},
         },
         rewrite::{
@@ -16,8 +16,9 @@ use crate::{
     config::ConfigObj,
     sql::{AuthContextRef, SessionState},
     transport::{
-        AliasedColumn, DataSource, LoadRequestMeta, MetaContext, SpanId, SqlGenerator,
-        SqlTemplates, TransportLoadRequestQuery, TransportService,
+        AliasedColumn, DataSource, LoadRequestMeta, MetaContext, SpanId, SqlGenerator, SqlResponse,
+        SqlTemplates, TransportLoadRequestQuery, TransportService, V1CubeMetaExt,
+        CUBE_STORE_DATA_SOURCE,
     },
     CubeError,
 };
@@ -26,11 +27,18 @@ use cubeclient::models::{V1LoadRequestQuery, V1LoadRequestQueryJoinSubquery};
 use datafusion::logical_plan::{ExprVisitable, ExpressionVisitor, Recursion};
 use datafusion::{
     error::{DataFusionError, Result},
+    logical_expr::{ReturnTypeFunction, ScalarFunctionImplementation},
     logical_plan::{
-        plan::Extension, replace_col, Column, DFSchema, DFSchemaRef, Expr, GroupingSet, JoinType,
-        LogicalPlan, Operator, UserDefinedLogicalNode,
+        plan::Extension, replace_col, Column, DFField, DFSchema, DFSchemaRef, Expr, ExprRewritable,
+        ExprRewriter, ExprSchemable, GroupingSet, JoinType, LogicalPlan, Operator,
+        UserDefinedLogicalNode,
     },
-    physical_plan::{aggregates::AggregateFunction, functions::BuiltinScalarFunction},
+    physical_plan::{
+        aggregates::AggregateFunction,
+        functions::{BuiltinScalarFunction, Signature, Volatility},
+        udf::ScalarUDF,
+        windows::WindowFunction,
+    },
     scalar::ScalarValue,
 };
 use futures::FutureExt;
@@ -50,6 +58,36 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+struct RejectRepeatedBoolean<'a> {
+    subqueries: &'a HashMap<String, String>,
+}
+
+impl ExpressionVisitor for RejectRepeatedBoolean<'_> {
+    fn pre_visit(self, expr: &Expr) -> Result<Recursion<Self>> {
+        let subquery = match expr {
+            Expr::InSubquery { .. } => true,
+            Expr::Column(column) => self.subqueries.contains_key(&column.flat_name()),
+            _ => false,
+        };
+        if subquery {
+            return Err(DataFusionError::NotImplemented(
+                "Scalar boolean SQL conversion cannot repeat an opaque subquery".to_string(),
+            ));
+        }
+        let volatile = match expr {
+            Expr::ScalarFunction { fun, .. } => fun.volatility() == Volatility::Volatile,
+            Expr::ScalarUDF { fun, .. } => fun.signature.volatility == Volatility::Volatile,
+            _ => false,
+        };
+        if volatile {
+            return Err(DataFusionError::NotImplemented(
+                "Scalar boolean SQL conversion cannot repeat a volatile expression".to_string(),
+            ));
+        }
+        Ok(Recursion::Continue(self))
+    }
+}
+
 pub struct JoinSubquery {
     alias: String,
     sql: String,
@@ -59,6 +97,7 @@ pub struct JoinSubquery {
 
 pub struct PushToCubeContext<'l> {
     ungrouped_scan_node: &'l CubeScanNode,
+    meta: &'l MetaContext,
     // Known join subquery qualifiers, to generate proper column expressions
     known_join_subqueries: HashSet<String>,
 }
@@ -67,6 +106,18 @@ pub struct PushToCubeContext<'l> {
 pub struct SqlQuery {
     pub sql: String,
     pub values: Vec<Option<String>>,
+    /// The query reads Cube Store pre-aggregations, so it has to run on Cube Store.
+    /// Set on the finalized query of a wrapper only, see [`CubeScanWrapperNode::generate_sql`]
+    #[serde(default)]
+    pub external: bool,
+    /// Descriptions of the pre-aggregations the query reads, for the orchestrator to build
+    /// them and swap their table names in. Set with `external`
+    #[serde(default)]
+    pub pre_aggregations: Vec<serde_json::Value>,
+    /// The data source whose SQL dialect the query is rendered in, Cube Store included.
+    /// Set on the finalized query of a wrapper only
+    #[serde(default)]
+    pub data_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,7 +215,13 @@ fn extract_group_type_from_groupping_set(
 
 impl SqlQuery {
     pub fn new(sql: String, values: Vec<Option<String>>) -> Self {
-        Self { sql, values }
+        Self {
+            sql,
+            values,
+            external: false,
+            pre_aggregations: vec![],
+            data_source: None,
+        }
     }
 
     pub fn add_value(&mut self, value: Option<String>) -> usize {
@@ -373,6 +430,14 @@ impl CubeScanWrapperNode {
     }
 }
 
+/// `expr` without the aliases wrapped around it
+fn unalias(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(inner, _) = expr {
+        expr = inner;
+    }
+    expr
+}
+
 fn expr_name(e: &Expr, schema: &DFSchema) -> Result<String> {
     match e {
         Expr::Column(col) => Ok(col.name.clone()),
@@ -407,9 +472,11 @@ impl ColumnRemapping {
             .fields()
             .iter()
             .map(|f| {
+                // Qualified first: join sides can project the same unqualified names
                 MemberField::regular(
                     self.column_remapping
-                        .get(&Column::from_name(f.name().to_string()))
+                        .get(&f.qualified_column())
+                        .or_else(|| self.column_remapping.get(&f.unqualified_column()))
                         .map(|x| x.name.to_string())
                         .unwrap_or(f.name().to_string()),
                 )
@@ -422,6 +489,22 @@ impl ColumnRemapping {
     pub fn remap(&self, expr: &Expr) -> result::Result<Expr, CubeError> {
         replace_col(expr.clone(), &self.column_remapping.iter().collect())
             .map_err(|_| CubeError::internal(format!("Can't rename columns for expr: {expr:?}",)))
+    }
+
+    /// Keep only the columns qualified with a qualifier of `schema`, `None` when nothing is left.
+    /// Inner qualifiers of a join side can name other relations of the join, like its from side.
+    pub fn retain_qualifiers(mut self, schema: &DFSchema) -> Option<ColumnRemapping> {
+        let qualifiers = schema
+            .fields()
+            .iter()
+            .filter_map(|f| f.qualifier())
+            .collect::<HashSet<_>>();
+        self.column_remapping.retain(|from, _| {
+            from.relation
+                .as_ref()
+                .is_some_and(|relation| qualifiers.contains(relation))
+        });
+        (!self.column_remapping.is_empty()).then_some(self)
     }
 
     pub fn extend(&mut self, other: ColumnRemapping) {
@@ -477,6 +560,9 @@ struct Remapper {
     remapping: HashMap<Column, Column>,
     used_targets: HashSet<String>,
     used_columns: HashMap<String, ColumnReferenceState>,
+    /// `{from_alias}.{name}` keys filled by a column of another relation, which a later
+    /// from-side column takes over
+    vacancy_fills: HashSet<Column>,
 }
 
 impl Remapper {
@@ -493,6 +579,7 @@ impl Remapper {
             remapping: HashMap::new(),
             used_targets: HashSet::new(),
             used_columns: HashMap::new(),
+            vacancy_fills: HashSet::new(),
         }
     }
 
@@ -575,18 +662,31 @@ impl Remapper {
         }
 
         if let Some(from_alias) = &self.from_alias {
-            // Always map the column under the new from_alias so plans above (which see
-            // this remapper's output through `from_alias`) can resolve it. When the
-            // source column already had a different relation, also keep a mapping under
-            // that original relation, so plans that still reference the inner qualifier
-            // continue to resolve.
-            self.remapping.insert(
-                Column {
-                    name: original_column.name.clone(),
-                    relation: Some(from_alias.clone()),
-                },
-                target_column.clone(),
-            );
+            // Map the column under the new from_alias so plans above (which see
+            // this remapper's output through `from_alias`) can resolve it. When join sides
+            // project colliding column names, the column actually qualified with `from_alias`
+            // owns this mapping; a column from another relation only fills a vacancy, so it
+            // cannot clobber the from-side column's mapping. When the source column has a
+            // different relation, also keep a mapping under that original relation, so plans
+            // that still reference the inner qualifier continue to resolve.
+            // Vacancy fills by another relation's column are tracked when columns can be renamed,
+            // so a later from-side column gets its own alias in `add_column`/`add_expr`.
+            let from_alias_column = Column {
+                name: original_column.name.clone(),
+                relation: Some(from_alias.clone()),
+            };
+            let original_is_from_side = original_column.relation.as_ref() == Some(from_alias);
+            if original_is_from_side {
+                self.vacancy_fills.remove(&from_alias_column);
+                self.remapping
+                    .insert(from_alias_column, target_column.clone());
+            } else if !self.remapping.contains_key(&from_alias_column) {
+                if self.can_rename_columns && original_column.relation.is_some() {
+                    self.vacancy_fills.insert(from_alias_column.clone());
+                }
+                self.remapping
+                    .insert(from_alias_column, target_column.clone());
+            }
             if let Some(original_relation) = &original_column.relation {
                 if original_relation != from_alias {
                     self.remapping
@@ -597,8 +697,10 @@ impl Remapper {
     }
 
     pub fn add_column(&mut self, column: &Column) -> result::Result<String, CubeError> {
-        if let Some(alias_column) = self.remapping.get(column) {
-            return Ok(alias_column.name.clone());
+        if !self.vacancy_fills.contains(column) {
+            if let Some(alias_column) = self.remapping.get(column) {
+                return Ok(alias_column.name.clone());
+            }
         }
 
         let new_alias = self.new_alias(&column.name, None)?;
@@ -624,8 +726,10 @@ impl Remapper {
         } else {
             Column::from_name(&original_alias)
         };
-        if let Some(alias_column) = self.remapping.get(&original_alias_key) {
-            return Ok(alias_column.name.clone());
+        if !self.vacancy_fills.contains(&original_alias_key) {
+            if let Some(alias_column) = self.remapping.get(&original_alias_key) {
+                return Ok(alias_column.name.clone());
+            }
         }
 
         let start_from = expr_name(&expr, &schema)?;
@@ -652,15 +756,188 @@ impl Remapper {
     }
 }
 
+/// A push-to-Cube select made into the request it sends Cube, before Cube is asked for SQL
+struct PushToCubeQuery<'a> {
+    scan: &'a CubeScanNode,
+    data_source: &'a str,
+    alias: Option<String>,
+    sql: SqlQuery,
+    remapper: Remapper,
+    request: TransportLoadRequestQuery,
+    pre_aggregations: Vec<serde_json::Value>,
+    /// Over a pre-aggregation, the members the select reads, `None` when no rollup can
+    /// serve it. The scan's own filters are checked apart, when the scan is planned
+    pre_aggregation_members: Option<HashSet<String>>,
+}
+
 pub struct SqlGenerationResult {
     pub data_source: Option<String>,
     pub from_alias: Option<String>,
     pub column_remapping: Option<ColumnRemapping>,
     pub sql: SqlQuery,
     pub request: TransportLoadRequestQuery,
+    /// Descriptions of the pre-aggregations the SQL reads, collected from every
+    /// Cube query it is built over
+    pub pre_aggregations: Vec<serde_json::Value>,
+}
+
+/// Collects pre-aggregation descriptions of the inputs of one query, one per table: the
+/// same rollup can serve several inputs, and its table name is swapped in once for all
+/// of them, so a rollup read over different periods is read whole
+fn merge_pre_aggregations(
+    into: &mut Vec<serde_json::Value>,
+    pre_aggregations: impl IntoIterator<Item = serde_json::Value>,
+) {
+    let table_name = |desc: &serde_json::Value| desc.get("tableName").cloned();
+    for desc in pre_aggregations {
+        let name = table_name(&desc);
+        let known = name
+            .is_some()
+            .then(|| into.iter_mut().find(|known| table_name(known) == name))
+            .flatten();
+        match known {
+            Some(known) if *known != desc => read_every_partition(known, desc),
+            Some(_) => {}
+            None => into.push(desc),
+        }
+    }
+}
+
+/// Every usage of either description reads every partition of the table
+fn read_every_partition(into: &mut serde_json::Value, desc: serde_json::Value) {
+    let Some(into) = into.as_object_mut() else {
+        return;
+    };
+    into.remove("matchedTimeDimensionDateRange");
+    let usages = |desc: &serde_json::Value| {
+        desc.get("usageMapping")
+            .and_then(|u| u.as_object())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut merged = usages(&serde_json::Value::Object(into.clone()));
+    merged.extend(usages(&desc));
+    for usage in merged.values_mut() {
+        if let Some(usage) = usage.as_object_mut() {
+            usage.remove("dateRange");
+        }
+    }
+    if !merged.is_empty() {
+        into.insert(
+            "usageMapping".to_string(),
+            serde_json::Value::Object(merged),
+        );
+    }
+}
+
+/// The data source whose templates render SQL on top of `response`: Cube Store for a scan
+/// planned over a pre-aggregation, the source of the scanned members otherwise. The plan
+/// was built for one of them, so Cube has to answer in kind
+fn data_source_for_sql_response<'a>(
+    meta: &MetaContext,
+    data_source: &'a str,
+    pre_aggregation: bool,
+    response: &SqlResponse,
+) -> result::Result<&'a str, CubeError> {
+    if response.external != pre_aggregation {
+        return Err(CubeError::internal(if pre_aggregation {
+            "Cube matched no pre-aggregation for a scan planned over one".to_string()
+        } else {
+            "Cube answered with a pre-aggregation query for a scan planned over the data source"
+                .to_string()
+        }));
+    }
+    if !pre_aggregation {
+        return Ok(data_source);
+    }
+    if !meta
+        .data_source_to_sql_generator
+        .contains_key(CUBE_STORE_DATA_SOURCE)
+    {
+        return Err(CubeError::internal(
+            "No SQL generator for Cube Store to render a scan over a pre-aggregation".to_string(),
+        ));
+    }
+    Ok(CUBE_STORE_DATA_SOURCE)
 }
 
 static DATE_PART_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Za-z_ ]+$").unwrap());
+
+/// Marker function for integer division. DataFusion types `int / int` as integer
+/// division (PostgreSQL semantics: truncation toward zero), but `/` in some dialects
+/// (Snowflake, BigQuery, MySQL, ...) performs decimal or float division. Integer
+/// divisions are rewritten to this marker during SQL generation, and the marker is
+/// rendered with the `expressions/int_division` template, so each dialect can map it
+/// to a construct that keeps PostgreSQL semantics. The marker never reaches execution.
+const INT_DIVISION_MARKER: &str = "__int_division";
+
+static INT_DIVISION_UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+    let fun: ScalarFunctionImplementation = Arc::new(|_| {
+        Err(DataFusionError::Internal(format!(
+            "{INT_DIVISION_MARKER} marker is only used for SQL generation and can't be evaluated"
+        )))
+    });
+    let return_type: ReturnTypeFunction = Arc::new(|types| Ok(Arc::new(types[0].clone())));
+    Arc::new(ScalarUDF::new(
+        INT_DIVISION_MARKER,
+        &Signature::any(2, Volatility::Immutable),
+        &return_type,
+        &fun,
+    ))
+});
+
+fn is_integer_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+    )
+}
+
+/// Replaces `left / right` with the `__int_division` marker when both operands are
+/// integers per `schema`. Subtrees whose types can't be resolved are left unchanged.
+struct IntDivisionRewriter<'a> {
+    schema: &'a DFSchema,
+}
+
+impl ExprRewriter for IntDivisionRewriter<'_> {
+    fn mutate(&mut self, expr: Expr) -> Result<Expr> {
+        match expr {
+            Expr::BinaryExpr {
+                left,
+                op: Operator::Divide,
+                right,
+            } => {
+                let operand_is_integer = |operand: &Expr| {
+                    operand
+                        .get_type(self.schema)
+                        .map(|t| is_integer_type(&t))
+                        .unwrap_or(false)
+                };
+                let is_int_division = operand_is_integer(&left) && operand_is_integer(&right);
+                if is_int_division {
+                    Ok(Expr::ScalarUDF {
+                        fun: INT_DIVISION_UDF.clone(),
+                        args: vec![*left, *right],
+                    })
+                } else {
+                    Ok(Expr::BinaryExpr {
+                        left,
+                        op: Operator::Divide,
+                        right,
+                    })
+                }
+            }
+            _ => Ok(expr),
+        }
+    }
+}
 
 macro_rules! generate_sql_for_timestamp {
     (@generic $literal:ident, $value:ident, $value_block:expr, $sql_generator:expr, $sql_query:expr) => {
@@ -746,6 +1023,15 @@ impl CubeScanWrapperNode {
                                 .map(|subq| subq.as_ref())
                                 .any(Self::has_ungrouped_wrapped_node)
                     }
+                } else if let Some(wrapped_union) = node.as_any().downcast_ref::<WrappedUnionNode>()
+                {
+                    wrapped_union
+                        .inputs
+                        .iter()
+                        .any(|input| Self::has_ungrouped_wrapped_node(input))
+                } else if let Some(wrapper) = node.as_any().downcast_ref::<CubeScanWrapperNode>() {
+                    // A query of a pushed down union, or a joined side of a wrapped select
+                    Self::has_ungrouped_wrapped_node(wrapper.wrapped_plan.as_ref())
                 } else {
                     false
                 }
@@ -775,7 +1061,7 @@ impl CubeScanWrapperNode {
             None,
         )
         .await
-        .and_then(|SqlGenerationResult { data_source, mut sql, request, column_remapping, .. }| -> result::Result<_, CubeError> {
+        .and_then(|SqlGenerationResult { data_source, mut sql, request, column_remapping, pre_aggregations, .. }| -> result::Result<_, CubeError> {
             let member_fields = if let Some(column_remapping) = column_remapping {
                 column_remapping.member_fields(schema)
             } else {
@@ -800,6 +1086,9 @@ impl CubeScanWrapperNode {
                 })?
                 .get_sql_templates();
             sql.finalize_query(sql_templates)?;
+            sql.external = data_source == CUBE_STORE_DATA_SOURCE;
+            sql.pre_aggregations = pre_aggregations;
+            sql.data_source = Some(data_source);
             Ok((sql, request, member_fields))
         })?;
         Ok(CubeScanWrappedSqlNode::new(
@@ -848,6 +1137,18 @@ impl CubeScanWrapperNode {
                     Arc::new(LogicalPlan::Extension(Extension {
                         node: Arc::new(new_node),
                     }))
+                } else if let Some(node) = extension_node
+                    .as_any()
+                    .downcast_ref::<WrappedUnionNode>()
+                    .cloned()
+                {
+                    let mut new_node = node.clone();
+                    new_node.limit = Some(new_node.limit.map_or(query_limit as usize, |limit| {
+                        min(limit, query_limit as usize)
+                    }));
+                    Arc::new(LogicalPlan::Extension(Extension {
+                        node: Arc::new(new_node),
+                    }))
                 } else {
                     node.clone()
                 }
@@ -869,6 +1170,13 @@ impl CubeScanWrapperNode {
                 })
                 .map(|mem| mem.member.as_str()),
         )
+        // A scan can have no members to resolve from, like when it selects only
+        // synthetic fields, so fall back to the cubes it scans.
+        .and_then(|data_source| {
+            data_source.or_else_try(|| {
+                meta.data_source_for_cube_names(node.used_cubes.iter().map(|c| c.as_str()))
+            })
+        })
         .map_err(|err| {
             CubeError::internal(format!(
                 "Can't generate SQL for node; error: {err}; node: {node:?}"
@@ -882,13 +1190,20 @@ impl CubeScanWrapperNode {
         transport: &dyn TransportService,
         load_request_meta: &LoadRequestMeta,
     ) -> result::Result<SqlGenerationResult, CubeError> {
-        let data_source =
+        // A scan over a pre-aggregation reads Cube Store whatever data sources its members
+        // reach (a rollup can join cubes across them), so only a scan over its data
+        // source has to resolve to one
+        let data_source = if node.options.pre_aggregation {
+            CUBE_STORE_DATA_SOURCE
+        } else {
             Self::data_source_for_cube_scan(meta, node)?.specific_or(CubeError::internal(
                 format!("Can't generate SQL for CubeScan without specific data source: {node:?}"),
-            ))?;
+            ))?
+        };
 
         let mut meta_with_user = load_request_meta.clone();
         meta_with_user.set_change_user(node.options.change_user.clone());
+        meta_with_user.set_external_pre_aggregations(node.options.pre_aggregation);
 
         // Single CubeScan can represent join of multiple table scans
         // Multiple table scans can have multiple different aliases
@@ -905,13 +1220,16 @@ impl CubeScanWrapperNode {
             .fields()
             .iter()
             .next()
-            .and_then(|f| f.qualifier().cloned());
+            .and_then(|f| f.qualifier().cloned())
+            // A literal leading a scan over several cubes has no qualifier, and an empty
+            // alias is a syntax error, so alias the scan by a cube it reads
+            .or_else(|| node.used_cubes.first().cloned());
         let mut remapper = Remapper::new(from_alias.clone(), true);
         let mut member_to_alias = HashMap::new();
         // Probably it should just use member expression for all MemberField::Literal
-        // But turning literals to dimensions could mess up with NULL in grouping key and joins on Cube.js side (like in fullKeyQuery)
+        // But turning literals to dimensions could mess up with NULL in grouping key and joins on Cube side (like in fullKeyQuery)
         // And tuning literals to measures would require ugly wrapping with noop aggregation function
-        // TODO investigate Cube.js joins, try to implement dimension member expression
+        // TODO investigate Cube joins, try to implement dimension member expression
         let mut has_literal_members = false;
         let mut has_duplicated_members = false;
         let mut wrapper_exprs = vec![];
@@ -924,7 +1242,7 @@ impl CubeScanWrapperNode {
                     match member_to_alias.entry(f) {
                         Entry::Vacant(entry) => {
                             entry.insert(alias.clone());
-                            // `alias` is column name that would be generated by Cube.js, just reference that
+                            // `alias` is column name that would be generated by Cube, just reference that
                             Expr::Column(Column::from_name(alias.clone()))
                         }
                         Entry::Occupied(entry) => {
@@ -936,7 +1254,7 @@ impl CubeScanWrapperNode {
                 }
                 MemberField::Literal(value) => {
                     has_literal_members = true;
-                    // Don't care for `member_to_alias`, Cube.js does not handle literals
+                    // Don't care for `member_to_alias`, Cube does not handle literals
                     // Generate literal expression, and put alias into remapper to use higher up
                     Expr::Literal(value.clone())
                 }
@@ -944,7 +1262,7 @@ impl CubeScanWrapperNode {
             wrapper_exprs.push((expr, alias));
         }
 
-        // This is SQL for CubeScan from Cube.js
+        // This is SQL for CubeScan from Cube
         // It does have all the members with aliases from `member_to_alias`
         // But it does not have any literal members
         let sql = transport
@@ -957,6 +1275,10 @@ impl CubeScanWrapperNode {
                 None,
             )
             .await?;
+
+        let data_source =
+            data_source_for_sql_response(meta, data_source, node.options.pre_aggregation, &sql)?;
+        let pre_aggregations = sql.pre_aggregations;
 
         // TODO is this check necessary?
         let sql = if has_literal_members || has_duplicated_members {
@@ -993,7 +1315,13 @@ impl CubeScanWrapperNode {
                 new_sql = sql;
             }
 
-            // Use SQL from Cube.js as FROM, and prepared expressions as projection
+            let Some(subquery_alias) = from_alias.clone() else {
+                return Err(CubeError::internal(format!(
+                    "Can't generate SQL for CubeScan in wrapped select: subquery has no alias: {node:?}"
+                )));
+            };
+
+            // Use SQL from Cube as FROM, and prepared expressions as projection
             let resulting_sql = generator
                 .get_sql_templates()
                 .select(
@@ -1004,7 +1332,7 @@ impl CubeScanWrapperNode {
                     vec![],
                     vec![],
                     vec![],
-                    from_alias.clone().unwrap_or("".to_string()),
+                    subquery_alias,
                     None,
                     None,
                     vec![],
@@ -1033,6 +1361,7 @@ impl CubeScanWrapperNode {
             sql,
             column_remapping,
             request: node.request.clone(),
+            pre_aggregations,
         });
     }
 
@@ -1092,6 +1421,32 @@ impl CubeScanWrapperNode {
                             parent_data_source,
                         )
                         .await
+                } else if let Some(wrapped_union_node) = node_any.downcast_ref::<WrappedUnionNode>()
+                {
+                    wrapped_union_node
+                        .generate_sql(
+                            meta,
+                            transport,
+                            load_request_meta,
+                            state,
+                            values,
+                            parent_data_source,
+                        )
+                        .await
+                } else if let Some(wrapper) = node_any.downcast_ref::<CubeScanWrapperNode>() {
+                    // The queries of a pushed down union and the joined sides of a wrapped select
+                    // are the wrappers they were pulled up into; each renders as the plan it holds
+                    Self::generate_sql_for_node_rec(
+                        meta,
+                        transport,
+                        load_request_meta,
+                        state,
+                        wrapper.wrapped_plan.clone(),
+                        can_rename_columns,
+                        values,
+                        parent_data_source,
+                    )
+                    .await
                 } else {
                     return Err(CubeError::internal(format!(
                         "Can't generate SQL for node: {node:?}"
@@ -1104,6 +1459,7 @@ impl CubeScanWrapperNode {
                 sql: SqlQuery::new("".to_string(), values.clone()),
                 column_remapping: None,
                 request: TransportLoadRequestQuery::new(),
+                pre_aggregations: vec![],
             }),
             // LogicalPlan::Distinct(_) => {}
             x => {
@@ -1180,6 +1536,236 @@ impl UserDefinedLogicalNode for CubeScanWrapperNode {
     }
 }
 
+/// A set operation whose inputs all push down to the same data source, rendered as a
+/// `UNION` in the generated SQL rather than run as post processing in DataFusion.
+///
+/// The row limit is not part of the plan the rewriter builds: like [`WrappedSelectNode`],
+/// this node is capped by [`CubeScanWrapperNode::set_max_limit_for_node`] when it ends up
+/// at the root of a wrapped plan.
+#[derive(Debug, Clone)]
+pub struct WrappedUnionNode {
+    pub schema: DFSchemaRef,
+    pub inputs: Vec<Arc<LogicalPlan>>,
+    /// `UNION` when set, `UNION ALL` when not
+    pub distinct: bool,
+    pub alias: Option<String>,
+    pub limit: Option<usize>,
+}
+
+impl WrappedUnionNode {
+    pub fn new(
+        schema: DFSchemaRef,
+        inputs: Vec<Arc<LogicalPlan>>,
+        distinct: bool,
+        alias: Option<String>,
+        limit: Option<usize>,
+    ) -> Self {
+        Self {
+            schema,
+            inputs,
+            distinct,
+            alias,
+            limit,
+        }
+    }
+
+    /// Renders every input as its own query and joins them into one set operation.
+    ///
+    /// Every input has to reach the same data source: a set operation the data source
+    /// evaluates cannot span two of them.
+    async fn generate_sql(
+        &self,
+        meta: &MetaContext,
+        transport: Arc<dyn TransportService>,
+        load_request_meta: Arc<LoadRequestMeta>,
+        state: Arc<SessionState>,
+        values: Vec<Option<String>>,
+        parent_data_source: Option<&str>,
+    ) -> result::Result<SqlGenerationResult, CubeError> {
+        let Some((first_input, rest_inputs)) = self.inputs.split_first() else {
+            return Err(CubeError::internal(
+                "Can't generate SQL for wrapped union: no inputs".to_string(),
+            ));
+        };
+
+        let SqlGenerationResult {
+            data_source,
+            from_alias,
+            column_remapping,
+            mut sql,
+            request,
+            mut pre_aggregations,
+        } = CubeScanWrapperNode::generate_sql_for_node_rec(
+            meta,
+            Arc::clone(&transport),
+            Arc::clone(&load_request_meta),
+            Arc::clone(&state),
+            Arc::clone(first_input),
+            // Every input must keep the column names of the union's schema, which is the
+            // schema of the first one
+            false,
+            values.clone(),
+            parent_data_source,
+        )
+        .await?;
+
+        let Some(data_source) = data_source else {
+            return Err(CubeError::internal(
+                "Can't generate SQL for wrapped union: no data source for the first input"
+                    .to_string(),
+            ));
+        };
+
+        let mut queries = Vec::with_capacity(self.inputs.len());
+        queries.push(sql.sql.to_string());
+
+        for input in rest_inputs {
+            let input_result = CubeScanWrapperNode::generate_sql_for_node_rec(
+                meta,
+                Arc::clone(&transport),
+                Arc::clone(&load_request_meta),
+                Arc::clone(&state),
+                Arc::clone(input),
+                false,
+                values.clone(),
+                Some(&data_source),
+            )
+            .await?;
+
+            if input_result.data_source.as_ref() != Some(&data_source) {
+                return Err(CubeError::internal(format!(
+                    "Can't generate SQL for wrapped union: inputs use different data sources, {:?} and {:?}",
+                    data_source, input_result.data_source
+                )));
+            }
+
+            merge_pre_aggregations(&mut pre_aggregations, input_result.pre_aggregations);
+
+            // Every input generated its SQL on its own, so its placeholders reference its
+            // own values and have to be remapped onto the combined ones
+            let (input_sql, input_values) = input_result.sql.unpack();
+            let mapping = sql.add_values(input_values);
+            queries.push(SqlQuery::remap_placeholders(&input_sql, &mapping)?);
+        }
+
+        let generator = meta
+            .data_source_to_sql_generator
+            .get(&data_source)
+            .ok_or_else(|| {
+                CubeError::internal(format!(
+                    "Can't generate SQL for wrapped union: no sql generator for '{data_source}' data source"
+                ))
+            })?;
+
+        let resulting_sql = generator
+            .get_sql_templates()
+            .union(queries, self.distinct, self.limit)
+            .map_err(|e| {
+                CubeError::internal(format!("Can't generate SQL for wrapped union: {e}"))
+            })?;
+        sql.replace_sql(resulting_sql);
+
+        // Plans above see the union through a single alias, and read its columns by the
+        // names the first input gave them
+        let alias = self.alias.clone().or(from_alias);
+        let column_remapping = column_remapping
+            .map(|column_remapping| self.requalify_remapping(column_remapping, alias.as_deref()));
+
+        // The column names of the union are the first input's, so its remapping is the one
+        // that describes them for the plans above.
+        // TODO only the first input's request is carried up, so the request that travels
+        //  with this SQL describes one input out of several. `WrappedSelectNode` drops the
+        //  requests of its joins the same way
+        Ok(SqlGenerationResult {
+            data_source: Some(data_source),
+            from_alias: alias,
+            sql,
+            column_remapping,
+            request,
+            pre_aggregations,
+        })
+    }
+
+    /// The union's own schema drops the qualifiers of the first input, or replaces them with
+    /// its alias, so a column reference from above can carry a qualifier the first input's
+    /// remapping has never seen. Add those references, pointing at the same targets.
+    fn requalify_remapping(
+        &self,
+        column_remapping: ColumnRemapping,
+        alias: Option<&str>,
+    ) -> ColumnRemapping {
+        let mut column_remapping = column_remapping;
+        for field in self.schema.fields() {
+            let name = field.name();
+            let Some(target) = column_remapping
+                .column_remapping
+                .get(&Column::from_name(name.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            for qualifier in alias.map(str::to_string).into_iter().chain(
+                field
+                    .qualifier()
+                    .filter(|qualifier| Some(qualifier.as_str()) != alias)
+                    .cloned(),
+            ) {
+                column_remapping.column_remapping.insert(
+                    Column {
+                        relation: Some(qualifier),
+                        name: name.clone(),
+                    },
+                    target.clone(),
+                );
+            }
+        }
+        column_remapping
+    }
+}
+
+impl UserDefinedLogicalNode for WrappedUnionNode {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        self.inputs.iter().map(|input| input.as_ref()).collect()
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        &self.schema
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        vec![]
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "WrappedUnion: distinct={:?}, alias={:?}, limit={:?}",
+            self.distinct, self.alias, self.limit
+        )
+    }
+
+    fn from_template(
+        &self,
+        exprs: &[Expr],
+        inputs: &[LogicalPlan],
+    ) -> Arc<dyn UserDefinedLogicalNode + Send + Sync> {
+        assert_eq!(inputs.len(), self.inputs.len(), "input size inconsistent");
+        assert_eq!(exprs.len(), 0, "expression size inconsistent");
+
+        Arc::new(WrappedUnionNode {
+            schema: self.schema.clone(),
+            inputs: inputs.iter().cloned().map(Arc::new).collect(),
+            distinct: self.distinct,
+            alias: self.alias.clone(),
+            limit: self.limit,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WrappedSelectNode {
     pub schema: DFSchemaRef,
@@ -1250,6 +1836,148 @@ impl WrappedSelectNode {
         }
     }
 
+    /// Returns `from` with its projection narrowed down to the columns this select reads.
+    /// Members nobody reads are not rendered in the inner query, and neither are the cubes
+    /// only they would pull in. Join hints are kept: they come from joins the query writes.
+    fn from_with_pruned_projection(&self, meta: &MetaContext) -> Result<Arc<LogicalPlan>> {
+        // Subqueries can reference columns of `from` without them showing up in expressions.
+        // Join plans can't: they are uncorrelated and read `from` only through their condition
+        if !self.subqueries.is_empty() {
+            return Ok(self.from.clone());
+        }
+        let LogicalPlan::Extension(Extension { node }) = self.from.as_ref() else {
+            return Ok(self.from.clone());
+        };
+        let Some(from) = node.as_any().downcast_ref::<WrappedSelectNode>() else {
+            return Ok(self.from.clone());
+        };
+        // Dropping columns would change what rows `DISTINCT` considers duplicates. Other
+        // selects are safe: dropping a cube only stops its `one_to_many` join from
+        // multiplying rows, which leaves the rows a query for just the read members returns
+        if !matches!(from.select_type, WrappedSelectType::Projection) || from.distinct {
+            return Ok(self.from.clone());
+        }
+        // Fields must be the projection columns, followed by any window ones; any other
+        // layout can't be matched to the projection, so leave it alone
+        let fields = from.schema.fields();
+        if fields.len() != from.projection_expr.len() + from.window_expr.len() {
+            return Ok(self.from.clone());
+        }
+        // A window the inner select computes runs over the rows of every member it projects,
+        // and dropping a member's cube, and its join, would change those rows
+        if !from.window_expr.is_empty() {
+            return Ok(self.from.clone());
+        }
+
+        let flat_group_expr = extract_exprlist_from_groupping_set(&self.group_expr);
+        let mut visitor = UsedColumnNamesVisitor::default();
+        for expr in self
+            .projection_expr
+            .iter()
+            .chain(flat_group_expr.iter())
+            .chain(self.aggr_expr.iter())
+            .chain(self.window_expr.iter())
+            .chain(self.filter_expr.iter())
+            .chain(self.having_expr.iter())
+            .chain(self.order_expr.iter())
+            .chain(self.joins.iter().map(|(_, condition, _)| condition))
+        {
+            visitor = expr.accept(visitor)?;
+        }
+        if visitor.reads_every_column {
+            return Ok(self.from.clone());
+        }
+
+        // Match by name only: keeping a column that turns out to be unused is harmless,
+        // dropping one that is referenced under some other qualifier breaks the query
+        let used_names = visitor.names;
+        let is_used = |field: &DFField| used_names.contains(field.name());
+        // A push-to-Cube select finds its sort keys in its projection by name, so match them
+        // the same way. A sort key without a name could be any column, so nothing is pruned
+        let Ok(sort_key_names) = from
+            .order_expr
+            .iter()
+            .map(|sort| expr_name(sort, &from.schema))
+            .collect::<Result<HashSet<_>>>()
+        else {
+            return Ok(self.from.clone());
+        };
+        // Sort pushdown can replace an alias with its expression, so match that one too
+        let maybe_sort_key = |expr: &Expr| {
+            [expr, unalias(expr)].iter().any(|expr| {
+                expr_name(expr, &from.schema).map_or(true, |name| sort_key_names.contains(&name))
+            })
+        };
+
+        let mut keep = from
+            .projection_expr
+            .iter()
+            .zip(fields.iter())
+            .map(|(expr, field)| is_used(field) || maybe_sort_key(expr))
+            .collect::<Vec<_>>();
+        if keep.iter().all(|keep| *keep) {
+            return Ok(self.from.clone());
+        }
+        // The inner query still needs at least one column to be valid. Prefer a dimension,
+        // a measure can pull in joins of its own, and a literal like `__user` reads no cube
+        if !keep.iter().any(|keep| *keep) {
+            let keep_index = from
+                .projection_expr
+                .iter()
+                .position(|expr| {
+                    from.scan_member_for_column(expr).is_some_and(|member| {
+                        meta.find_dimension_with_name(&member.member).is_some()
+                    })
+                })
+                .or_else(|| {
+                    from.projection_expr
+                        .iter()
+                        .position(|expr| from.scan_member_for_column(expr).is_some())
+                })
+                .unwrap_or(0);
+            keep[keep_index] = true;
+        }
+
+        let projection_expr = from
+            .projection_expr
+            .iter()
+            .zip(keep.iter())
+            .filter(|(_, keep)| **keep)
+            .map(|(expr, _)| expr.clone())
+            .collect::<Vec<_>>();
+        let schema_fields = fields
+            .iter()
+            .zip(keep.iter())
+            .filter(|(_, keep)| **keep)
+            .map(|(field, _)| field.clone())
+            .collect::<Vec<_>>();
+        let schema = DFSchema::new_with_metadata(schema_fields, from.schema.metadata().clone())?;
+
+        Ok(Arc::new(LogicalPlan::Extension(Extension {
+            node: Arc::new(WrappedSelectNode {
+                schema: Arc::new(schema),
+                projection_expr,
+                ..from.clone()
+            }),
+        })))
+    }
+
+    /// The member `expr` points at when it is a plain column of a CubeScan `from`. Literals,
+    /// and columns the scan does not have, point at no member
+    fn scan_member_for_column(&self, expr: &Expr) -> Option<&RegularMember> {
+        let Expr::Column(column) = unalias(expr) else {
+            return None;
+        };
+        let LogicalPlan::Extension(Extension { node }) = self.from.as_ref() else {
+            return None;
+        };
+        let cube_scan = node.as_any().downcast_ref::<CubeScanNode>()?;
+        match Self::find_member_in_ungrouped_scan(cube_scan, column).ok()? {
+            MemberField::Member(member) => Some(member),
+            MemberField::Literal(_) => None,
+        }
+    }
+
     fn subqueries_names(&self) -> result::Result<HashSet<String>, CubeError> {
         let mut subqueries_names = HashSet::new();
         for subquery in self.subqueries.iter() {
@@ -1268,15 +1996,17 @@ impl WrappedSelectNode {
         state: Arc<SessionState>,
         sql: &mut SqlQuery,
         data_source: Option<&str>,
+        pre_aggregations: &mut Vec<serde_json::Value>,
     ) -> result::Result<HashMap<String, String>, CubeError> {
         let mut subqueries_sql = HashMap::new();
         for subquery in self.subqueries.iter() {
             let SqlGenerationResult {
-                data_source: _,
+                data_source: subquery_data_source,
                 from_alias: _,
                 column_remapping: _,
                 sql: subquery_sql,
                 request: _,
+                pre_aggregations: subquery_pre_aggregations,
             } = CubeScanWrapperNode::generate_sql_for_node_rec(
                 meta,
                 transport.clone(),
@@ -1288,6 +2018,17 @@ impl WrappedSelectNode {
                 data_source,
             )
             .await?;
+
+            // A subquery over a pre-aggregation is in the Cube Store dialect, and can only
+            // be inlined into a query that runs there
+            let reads_cube_store = |source: Option<&str>| source == Some(CUBE_STORE_DATA_SOURCE);
+            if reads_cube_store(subquery_data_source.as_deref()) != reads_cube_store(data_source) {
+                return Err(CubeError::internal(format!(
+                    "Can't generate SQL for wrapped select: subquery uses data source {:?}, expected {:?}",
+                    subquery_data_source, data_source
+                )));
+            }
+            merge_pre_aggregations(pre_aggregations, subquery_pre_aggregations);
 
             // Subquery SQL was generated independently, so its placeholders
             // reference its own values and must be remapped to the combined values
@@ -1383,13 +2124,14 @@ impl WrappedSelectNode {
                             // TODO avoid this alloc
                             &subqueries.keys().cloned().collect(),
                         )?;
-                        let (filter, sql_query) = Self::generate_sql_for_expr(
+                        let (filter, sql_query) = Self::generate_sql_for_predicate(
                             sql_query,
                             sql_generator.clone(),
                             filter.clone(),
                             Some(push_to_cube_context),
                             subqueries,
                         )?;
+                        let filter = Self::escape_interpolation_quotes(filter, true);
 
                         let used_cubes = Self::prepare_used_cubes(&used_members);
 
@@ -1504,6 +2246,34 @@ impl WrappedSelectNode {
         Ok((patches, other, sql_query))
     }
 
+    /// Rewrites integer divisions in `exprs` to the `__int_division` marker (see
+    /// [`INT_DIVISION_UDF`]). When a rewrite changes an expression, it is wrapped in an
+    /// alias with the original expression name, so generated column aliases stay stable.
+    fn rewrite_int_divisions(exprs: Vec<Expr>, input_schema: &DFSchema) -> Vec<Expr> {
+        exprs
+            .into_iter()
+            .map(|expr| {
+                let Ok(rewritten) = expr.clone().rewrite(&mut IntDivisionRewriter {
+                    schema: input_schema,
+                }) else {
+                    return expr;
+                };
+                if rewritten == expr {
+                    return expr;
+                }
+                match &rewritten {
+                    // Sort and alias expressions can't be wrapped in an alias, and
+                    // their names are not used for generated column aliases
+                    Expr::Sort { .. } | Expr::Alias(_, _) => rewritten,
+                    _ => match expr.name(input_schema) {
+                        Ok(name) => Expr::Alias(Box::new(rewritten), name),
+                        Err(_) => rewritten,
+                    },
+                }
+            })
+            .collect()
+    }
+
     async fn generate_columns(
         &self,
         meta: &MetaContext,
@@ -1545,9 +2315,22 @@ impl WrappedSelectNode {
                 ))
             })?
             .clone();
+
+        // Integer division type detection needs a schema that resolves input columns
+        // of this select: `from` combined with any join inputs
+        let mut input_schema = self.from.schema().as_ref().clone();
+        for (join_plan, _, _) in &self.joins {
+            input_schema = input_schema.join(join_plan.schema()).map_err(|e| {
+                CubeError::internal(format!(
+                    "Can't join schemas for wrapped select input: {}",
+                    e
+                ))
+            })?;
+        }
+
         let (projection, sql) = Self::generate_column_expr(
             schema.clone(),
-            self.projection_expr.iter().cloned(),
+            Self::rewrite_int_divisions(self.projection_expr.clone(), &input_schema),
             sql,
             generator.clone(),
             column_remapping,
@@ -1555,12 +2338,13 @@ impl WrappedSelectNode {
             can_rename_columns,
             push_to_cube_context,
             subqueries_sql,
+            false,
         )
         .await?;
         let flat_group_expr = extract_exprlist_from_groupping_set(&self.group_expr);
         let (group_by, sql) = Self::generate_column_expr(
             schema.clone(),
-            flat_group_expr.clone(),
+            Self::rewrite_int_divisions(flat_group_expr.clone(), &input_schema),
             sql,
             generator.clone(),
             column_remapping,
@@ -1568,6 +2352,7 @@ impl WrappedSelectNode {
             can_rename_columns,
             push_to_cube_context,
             subqueries_sql,
+            false,
         )
         .await?;
         let group_descs = extract_group_type_from_groupping_set(&self.group_expr)?;
@@ -1587,7 +2372,7 @@ impl WrappedSelectNode {
 
         let (aggregate, sql) = Self::generate_column_expr(
             schema.clone(),
-            aggr_expr.clone(),
+            Self::rewrite_int_divisions(aggr_expr.clone(), &input_schema),
             sql,
             generator.clone(),
             column_remapping,
@@ -1595,12 +2380,13 @@ impl WrappedSelectNode {
             can_rename_columns,
             push_to_cube_context,
             subqueries_sql,
+            false,
         )
         .await?;
 
         let (filter, sql) = Self::generate_column_expr(
             schema.clone(),
-            self.filter_expr.iter().cloned(),
+            Self::rewrite_int_divisions(self.filter_expr.clone(), &input_schema),
             sql,
             generator.clone(),
             column_remapping,
@@ -1608,12 +2394,13 @@ impl WrappedSelectNode {
             can_rename_columns,
             push_to_cube_context,
             subqueries_sql,
+            true,
         )
         .await?;
 
         let (window, sql) = Self::generate_column_expr(
             schema.clone(),
-            self.window_expr.iter().cloned(),
+            Self::rewrite_int_divisions(self.window_expr.clone(), &input_schema),
             sql,
             generator.clone(),
             column_remapping,
@@ -1621,12 +2408,84 @@ impl WrappedSelectNode {
             can_rename_columns,
             push_to_cube_context,
             subqueries_sql,
+            false,
         )
         .await?;
 
+        // Sort pushdown can replace a select-list alias with the literal expression.
+        // Integer literals in ORDER BY are interpreted as select-list positions by some SQL
+        // dialects, so restore the generated alias when the literal is selected in this query.
+        // Push-to-Cube discards this `order` and builds its own from `self.order_expr`, so
+        // there is nothing to fix there, and a generated alias is not a scan member.
+        let literal_aliases = if push_to_cube_context.is_some() {
+            vec![]
+        } else {
+            self.projection_expr
+                .iter()
+                .zip(projection.iter())
+                .chain(flat_group_expr.iter().zip(group_by.iter()))
+                .filter_map(|(selected_expr, (aliased_column, _))| {
+                    let expr = unalias(selected_expr);
+                    matches!(expr, Expr::Literal(_)).then(|| (expr, &aliased_column.alias))
+                })
+                .collect::<Vec<_>>()
+        };
+        let order_expr = if literal_aliases.is_empty() {
+            self.order_expr.clone()
+        } else {
+            self.order_expr
+                .iter()
+                .map(|order_expr| {
+                    let Expr::Sort {
+                        expr,
+                        asc,
+                        nulls_first,
+                    } = order_expr
+                    else {
+                        return order_expr.clone();
+                    };
+                    let Some((_, alias)) = literal_aliases
+                        .iter()
+                        .find(|(literal, _)| *literal == unalias(expr))
+                    else {
+                        return order_expr.clone();
+                    };
+                    Expr::Sort {
+                        expr: Box::new(Expr::Column(Column::from_name(*alias))),
+                        asc: *asc,
+                        nulls_first: *nulls_first,
+                    }
+                })
+                .collect()
+        };
+
+        // Sort expressions can reference window expressions computed in this same select
+        // by their full DataFusion name. Those columns don't exist in the source SQL, so
+        // rewrite them to the generated window aliases, which ORDER BY can reference by name.
+        let order_expr = if window.is_empty() {
+            order_expr
+        } else {
+            let window_columns = self
+                .window_expr
+                .iter()
+                .zip(window.iter())
+                .map(|(window_expr, (aliased_column, _))| {
+                    Ok((
+                        Column::from_name(expr_name(window_expr, schema)?),
+                        Column::from_name(&aliased_column.alias),
+                    ))
+                })
+                .collect::<result::Result<HashMap<_, _>, CubeError>>()?;
+            let window_columns_ref = window_columns.iter().collect();
+            order_expr
+                .into_iter()
+                .map(|e| replace_col(e, &window_columns_ref))
+                .collect::<Result<Vec<_>>>()?
+        };
+
         let (order, sql) = Self::generate_column_expr(
             schema.clone(),
-            self.order_expr.iter().cloned(),
+            Self::rewrite_int_divisions(order_expr, &input_schema),
             sql,
             generator.clone(),
             column_remapping,
@@ -1634,6 +2493,7 @@ impl WrappedSelectNode {
             can_rename_columns,
             push_to_cube_context,
             subqueries_sql,
+            false,
         )
         .await?;
 
@@ -1763,6 +2623,7 @@ impl WrappedSelectNode {
         can_rename_columns: bool,
         push_to_cube_context: Option<&PushToCubeContext<'_>>,
         subqueries: &HashMap<String, String>,
+        predicate: bool,
     ) -> result::Result<(Vec<(AliasedColumn, HashSet<String>)>, SqlQuery), CubeError> {
         let mut aliased_columns = Vec::new();
         for original_expr in exprs {
@@ -1783,12 +2644,13 @@ impl WrappedSelectNode {
                 )?,
                 None => HashSet::new(),
             };
-            let (expr_sql, new_sql_query) = Self::generate_sql_for_expr(
+            let (expr_sql, new_sql_query) = Self::generate_sql_for_expr_context(
                 sql,
                 generator.clone(),
                 expr.clone(),
                 push_to_cube_context,
                 subqueries,
+                predicate,
             )?;
             let expr_sql =
                 Self::escape_interpolation_quotes(expr_sql, push_to_cube_context.is_some());
@@ -1835,6 +2697,12 @@ impl WrappedSelectNode {
         };
 
         let sql_type = Self::generate_sql_type(sql_generator.clone(), data_type)?;
+        let sql_type = sql_generator
+            .get_sql_templates()
+            .nullable_type(sql_type)
+            .map_err(|e| {
+                DataFusionError::Internal(format!("Can't generate SQL for nullable type: {}", e))
+            })?;
         let result = Self::generate_sql_cast_expr(sql_generator, "NULL".to_string(), sql_type)?;
         Ok(result)
     }
@@ -1848,6 +2716,159 @@ impl WrappedSelectNode {
     }
 
     pub fn generate_sql_for_expr<'ctx>(
+        sql_query: SqlQuery,
+        sql_generator: Arc<dyn SqlGenerator>,
+        expr: Expr,
+        push_to_cube_context: Option<&'ctx PushToCubeContext<'ctx>>,
+        subqueries: &HashMap<String, String>,
+    ) -> Result<(String, SqlQuery)> {
+        Self::generate_sql_for_expr_context(
+            sql_query,
+            sql_generator,
+            expr,
+            push_to_cube_context,
+            subqueries,
+            false,
+        )
+    }
+
+    fn generate_sql_for_predicate<'ctx>(
+        sql_query: SqlQuery,
+        sql_generator: Arc<dyn SqlGenerator>,
+        expr: Expr,
+        push_to_cube_context: Option<&'ctx PushToCubeContext<'ctx>>,
+        subqueries: &HashMap<String, String>,
+    ) -> Result<(String, SqlQuery)> {
+        Self::generate_sql_for_expr_context(
+            sql_query,
+            sql_generator,
+            expr,
+            push_to_cube_context,
+            subqueries,
+            true,
+        )
+    }
+
+    // This describes the emitted SQL representation, not the DataFusion type:
+    // a boolean column is a scalar, whereas a comparison is a predicate.
+    fn is_sql_predicate(expr: &Expr) -> bool {
+        match expr {
+            Expr::BinaryExpr { op, .. } => matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::And
+                    | Operator::Or
+                    | Operator::Like
+                    | Operator::NotLike
+                    | Operator::ILike
+                    | Operator::NotILike
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+                    | Operator::RegexMatch
+                    | Operator::RegexIMatch
+                    | Operator::RegexNotMatch
+                    | Operator::RegexNotIMatch
+            ),
+            Expr::Not(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::Like(_)
+            | Expr::ILike(_)
+            | Expr::Between { .. }
+            | Expr::InList { .. }
+            | Expr::InSubquery { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub(in crate::compile) fn generate_sql_for_expr_context<'ctx>(
+        sql_query: SqlQuery,
+        sql_generator: Arc<dyn SqlGenerator>,
+        mut expr: Expr,
+        push_to_cube_context: Option<&'ctx PushToCubeContext<'ctx>>,
+        subqueries: &HashMap<String, String>,
+        predicate: bool,
+    ) -> Result<(String, SqlQuery)> {
+        // Aliases do not change representation or consuming context.
+        while let Expr::Alias(inner, _) = expr {
+            expr = *inner;
+        }
+        let mut is_segment = false;
+        let mut leave_raw_dimension = false;
+        let has_boolean_context = sql_generator
+            .get_sql_templates()
+            .contains_template("expressions/scalar_to_predicate");
+        if has_boolean_context {
+            if let (Expr::Column(column), Some(context)) = (&expr, push_to_cube_context) {
+                // A segment is a predicate, but boolean dimension SQL can be either
+                // a predicate or a BIT scalar. Preserve raw dimensions in predicate
+                // context; explicit comparisons/casts still get normal conversion.
+                if !subqueries.contains_key(&column.flat_name())
+                    && !column
+                        .relation
+                        .as_ref()
+                        .is_some_and(|relation| context.known_join_subqueries.contains(relation))
+                {
+                    if let MemberField::Member(member) =
+                        Self::find_member_in_ungrouped_scan(context.ungrouped_scan_node, column)?
+                    {
+                        if let Some((cube_name, member_name)) = member.member.split_once('.') {
+                            if let Some(cube) = context.meta.find_cube_with_name(cube_name) {
+                                is_segment = cube.lookup_segment(member_name).is_some();
+                                leave_raw_dimension = predicate
+                                    && cube
+                                        .lookup_dimension(member_name)
+                                        .is_some_and(|dimension| dimension.r#type == "boolean");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let is_predicate = Self::is_sql_predicate(&expr) || is_segment;
+        if is_predicate
+            && !predicate
+            && sql_generator
+                .get_sql_templates()
+                .contains_template("expressions/predicate_to_scalar")
+        {
+            // `predicate_to_scalar` interpolates the predicate twice. Model SQL behind
+            // a member reference is opaque here, so it must be deterministic.
+            expr.accept(RejectRepeatedBoolean { subqueries })?;
+        }
+        let (sql, query) = Self::generate_sql_for_expr_raw(
+            sql_query,
+            sql_generator.clone(),
+            expr,
+            push_to_cube_context,
+            subqueries,
+        )?;
+        // Opaque predicate SQL may contain OR/AND. Preserve its precedence when
+        // embedding it in another predicate or a scalarizing CASE.
+        let sql = if is_segment || leave_raw_dimension {
+            format!("({sql})")
+        } else {
+            sql
+        };
+        let sql = if !leave_raw_dimension && is_predicate != predicate {
+            sql_generator
+                .get_sql_templates()
+                .boolean_context_expr(sql, predicate)
+                .map_err(|e| {
+                    DataFusionError::Internal(format!("Can't convert boolean SQL context: {e}"))
+                })?
+        } else {
+            sql
+        };
+        Ok((sql, query))
+    }
+
+    fn generate_sql_for_expr_raw<'ctx>(
         mut sql_query: SqlQuery,
         sql_generator: Arc<dyn SqlGenerator>,
         expr: Expr,
@@ -1855,16 +2876,6 @@ impl WrappedSelectNode {
         subqueries: &HashMap<String, String>,
     ) -> Result<(String, SqlQuery)> {
         match expr {
-            Expr::Alias(expr, _) => {
-                let (expr, sql_query) = Self::generate_sql_for_expr(
-                    sql_query,
-                    sql_generator.clone(),
-                    *expr,
-                    push_to_cube_context,
-                    subqueries,
-                )?;
-                Ok((expr, sql_query))
-            }
             expr @ Expr::Column(_) => Self::generate_sql_for_column(
                 sql_query,
                 sql_generator,
@@ -1874,19 +2885,21 @@ impl WrappedSelectNode {
             ),
             // Expr::ScalarVariable(_, _) => {}
             Expr::BinaryExpr { left, op, right } => {
-                let (left, sql_query) = Self::generate_sql_for_expr(
+                let (left, sql_query) = Self::generate_sql_for_expr_context(
                     sql_query,
                     sql_generator.clone(),
                     *left,
                     push_to_cube_context,
                     subqueries,
+                    matches!(op, Operator::And | Operator::Or),
                 )?;
-                let (right, sql_query) = Self::generate_sql_for_expr(
+                let (right, sql_query) = Self::generate_sql_for_expr_context(
                     sql_query,
                     sql_generator.clone(),
                     *right,
                     push_to_cube_context,
                     subqueries,
+                    matches!(op, Operator::And | Operator::Or),
                 )?;
                 let resulting_sql = match op {
                     Operator::Like => sql_generator.get_sql_templates().like_expr(
@@ -2007,7 +3020,7 @@ impl WrappedSelectNode {
             }
             // Expr::SimilarTo(_) => {}
             Expr::Not(expr) => {
-                let (expr, sql_query) = Self::generate_sql_for_expr(
+                let (expr, sql_query) = Self::generate_sql_for_predicate(
                     sql_query,
                     sql_generator.clone(),
                     *expr,
@@ -2377,11 +3390,12 @@ impl WrappedSelectNode {
         } else if let Some(PushToCubeContext {
             ungrouped_scan_node,
             known_join_subqueries,
+            ..
         }) = push_to_cube_context
         {
             if let Some(relation) = c.relation.as_ref() {
                 if known_join_subqueries.contains(relation) {
-                    // SQL API passes fixed aliases to Cube.js for join subqueries
+                    // SQL API passes fixed aliases to Cube for join subqueries
                     // It means we don't need to use member expressions here, and can just use that fixed alias
                     // So we can generate that as if it were regular column expression
 
@@ -2481,12 +3495,13 @@ impl WrappedSelectNode {
         };
         let mut when_then_expr_sql = Vec::new();
         for (when, then) in when_then_expr {
-            let (when, sql_query_next) = Self::generate_sql_for_expr(
+            let (when, sql_query_next) = Self::generate_sql_for_expr_context(
                 sql_query,
                 sql_generator.clone(),
                 *when,
                 push_to_cube_context,
                 subqueries,
+                expr.is_none(),
             )?;
             let (then, sql_query_next) = Self::generate_sql_for_expr(
                 sql_query_next,
@@ -2544,7 +3559,8 @@ impl WrappedSelectNode {
         for arg in args {
             if let AggregateFunction::Count = fun {
                 if !distinct {
-                    if let Expr::Literal(_) = arg {
+                    // COUNT(NULL) counts nothing, so it can't become COUNT(*)
+                    if matches!(&arg, Expr::Literal(value) if !value.is_null()) {
                         sql_args.push("*".to_string());
                         break;
                     }
@@ -2652,6 +3668,25 @@ impl WrappedSelectNode {
         Ok((resulting_sql, sql_query))
     }
 
+    fn generate_sql_for_float_literal(
+        sql_generator: Arc<dyn SqlGenerator>,
+        value: Option<String>,
+        literal: &ScalarValue,
+    ) -> Result<String> {
+        match value {
+            Some(value) => sql_generator
+                .get_sql_templates()
+                .float_literal_expr(value)
+                .map_err(|e| {
+                    DataFusionError::Internal(format!(
+                        "Can't generate SQL for literal float: {}",
+                        e
+                    ))
+                }),
+            None => Self::generate_null_for_literal(sql_generator, literal),
+        }
+    }
+
     #[inline(never)]
     fn generate_sql_for_literal(
         mut sql_query: SqlQuery,
@@ -2679,41 +3714,40 @@ impl WrappedSelectNode {
                 sql_query,
             ),
             ScalarValue::Float32(f) => (
-                f.map(|f| format!("{f}")).map_or_else(
-                    || Self::generate_null_for_literal(sql_generator, &literal),
-                    Ok,
+                Self::generate_sql_for_float_literal(
+                    sql_generator,
+                    f.map(|f| format!("{f}")),
+                    &literal,
                 )?,
                 sql_query,
             ),
             ScalarValue::Float64(f) => (
-                f.map(|f| format!("{f}")).map_or_else(
-                    || Self::generate_null_for_literal(sql_generator, &literal),
-                    Ok,
+                Self::generate_sql_for_float_literal(
+                    sql_generator,
+                    f.map(|f| format!("{f}")),
+                    &literal,
                 )?,
                 sql_query,
             ),
-            ScalarValue::Decimal128(x, precision, scale) => {
-                // In Postgres, NUMERIC or DECIMAL scale can be negative.  But it's unsigned, here.
-                let scale: usize = scale;
-
-                (
-                    if let Some(x) = x {
-                        let number = Decimal::format_string(x, scale);
-                        let data_type = Self::generate_sql_type(
-                            sql_generator.clone(),
-                            DataType::Decimal(precision, scale),
-                        )?;
-                        Self::generate_sql_cast_expr(
-                            sql_generator,
-                            format!("'{}'", number),
-                            data_type,
-                        )?
-                    } else {
-                        Self::generate_null_for_literal(sql_generator, &literal)?
-                    },
-                    sql_query,
-                )
-            }
+            ScalarValue::Decimal128(x, precision, scale) => (
+                if let Some(x) = x {
+                    if scale < 0 {
+                        return Err(DataFusionError::Execution(format!(
+                            "Unsupported negative decimal scale: {}",
+                            scale
+                        )));
+                    }
+                    let number = Decimal::format_string(x, scale);
+                    let data_type = Self::generate_sql_type(
+                        sql_generator.clone(),
+                        DataType::Decimal128(precision, scale),
+                    )?;
+                    Self::generate_sql_cast_expr(sql_generator, format!("'{}'", number), data_type)?
+                } else {
+                    Self::generate_null_for_literal(sql_generator, &literal)?
+                },
+                sql_query,
+            ),
             ScalarValue::Int8(x) => (
                 x.map(|x| format!("{x}")).map_or_else(
                     || Self::generate_null_for_literal(sql_generator, &literal),
@@ -2934,6 +3968,37 @@ impl WrappedSelectNode {
                 "generate_sql_for_scalar_udf called with non-ScalarUDF expr".to_string(),
             ));
         };
+        if fun.name == INT_DIVISION_MARKER {
+            let [left, right]: [Expr; 2] = args.try_into().map_err(|args| {
+                DataFusionError::Internal(format!(
+                    "{INT_DIVISION_MARKER} marker expects exactly 2 arguments, got {args:?}"
+                ))
+            })?;
+            let (left, sql_query) = Self::generate_sql_for_expr(
+                sql_query,
+                sql_generator.clone(),
+                left,
+                push_to_cube_context,
+                subqueries,
+            )?;
+            let (right, sql_query) = Self::generate_sql_for_expr(
+                sql_query,
+                sql_generator.clone(),
+                right,
+                push_to_cube_context,
+                subqueries,
+            )?;
+            let resulting_sql = sql_generator
+                .get_sql_templates()
+                .int_division_expr(left, right)
+                .map_err(|e| {
+                    DataFusionError::Internal(format!(
+                        "Can't generate SQL for integer division: {}",
+                        e
+                    ))
+                })?;
+            return Ok((resulting_sql, sql_query));
+        }
         let date_part_err = |dp| {
             DataFusionError::Internal(format!(
                 "Can't generate SQL for scalar function: date part '{}' is not supported",
@@ -2954,8 +4019,8 @@ impl WrappedSelectNode {
             },
             "date_add" => match &args[1] {
                 Expr::Literal(ScalarValue::IntervalDayTime(Some(interval))) => {
-                    let days = (*interval >> 32) as i32;
-                    let ms = (*interval & 0xFFFF_FFFF) as i32;
+                    let days = interval.days;
+                    let ms = interval.milliseconds;
 
                     if days != 0 && ms == 0 {
                         Ok(Some("DAY".to_string()))
@@ -2971,9 +4036,9 @@ impl WrappedSelectNode {
                     Ok(Some("MONTH".to_string()))
                 }
                 Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(interval))) => {
-                    let months = (interval >> 96) as i32;
-                    let days = ((interval >> 64) & 0xFFFF_FFFF) as i32;
-                    let nanos = *interval as i64;
+                    let months = interval.months;
+                    let days = interval.days;
+                    let nanos = interval.nanoseconds;
 
                     if months != 0 && days == 0 && nanos == 0 {
                         Ok(Some("MONTH".to_string()))
@@ -3000,8 +4065,8 @@ impl WrappedSelectNode {
             },
             "date_add" => match &args[1] {
                 Expr::Literal(ScalarValue::IntervalDayTime(Some(interval))) => {
-                    let days = (*interval >> 32) as i32;
-                    let ms = (*interval & 0xFFFF_FFFF) as i32;
+                    let days = interval.days;
+                    let ms = interval.milliseconds;
 
                     if days != 0 && ms == 0 {
                         Ok(Some(days.to_string()))
@@ -3017,9 +4082,9 @@ impl WrappedSelectNode {
                     Ok(Some(months.to_string()))
                 }
                 Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(interval))) => {
-                    let months = (interval >> 96) as i32;
-                    let days = ((interval >> 64) & 0xFFFF_FFFF) as i32;
-                    let nanos = *interval as i64;
+                    let months = interval.months;
+                    let days = interval.days;
+                    let nanos = interval.nanoseconds;
 
                     if months != 0 && days == 0 && nanos == 0 {
                         Ok(Some(months.to_string()))
@@ -3100,6 +4165,7 @@ impl WrappedSelectNode {
                 Some(PushToCubeContext {
                     ungrouped_scan_node,
                     known_join_subqueries,
+                    ..
                 }),
             ) = (&fun, &args[0], &args[1], push_to_cube_context)
             {
@@ -3373,6 +4439,102 @@ impl WrappedSelectNode {
         can_rename_columns: bool,
         values: Vec<Option<String>>,
     ) -> result::Result<SqlGenerationResult, CubeError> {
+        let PushToCubeQuery {
+            scan,
+            data_source,
+            alias,
+            sql,
+            remapper,
+            request,
+            mut pre_aggregations,
+            ..
+        } = self
+            .push_to_cube_query(
+                meta,
+                transport.clone(),
+                load_request_meta.clone(),
+                state,
+                node,
+                can_rename_columns,
+                values,
+            )
+            .await?;
+
+        let mut meta_with_user = load_request_meta.as_ref().clone();
+        meta_with_user.set_change_user(scan.options.change_user.clone());
+        meta_with_user.set_external_pre_aggregations(scan.options.pre_aggregation);
+        let sql_response = transport
+            .sql(
+                scan.span_id.clone(),
+                request.clone(),
+                scan.auth_context.clone(),
+                meta_with_user,
+                // TODO use aliases or push everything through names?
+                None,
+                Some(sql.values.clone()),
+            )
+            .await?;
+
+        let data_source = data_source_for_sql_response(
+            meta,
+            data_source,
+            scan.options.pre_aggregation,
+            &sql_response,
+        )?;
+        merge_pre_aggregations(&mut pre_aggregations, sql_response.pre_aggregations);
+
+        Ok(SqlGenerationResult {
+            data_source: Some(data_source.to_string()),
+            from_alias: alias,
+            sql: sql_response.sql,
+            column_remapping: remapper.into_remapping(),
+            request,
+            pre_aggregations,
+        })
+    }
+
+    /// The request a push-to-Cube select over a pre-aggregation sends Cube, for the rewrite
+    /// to ask whether a rollup matches it before generating any SQL. `None` when no rollup
+    /// can serve it, so Cube is not asked
+    pub async fn pre_aggregation_request(
+        &self,
+        meta: &MetaContext,
+        transport: Arc<dyn TransportService>,
+        load_request_meta: Arc<LoadRequestMeta>,
+        state: Arc<SessionState>,
+        node: &Arc<dyn UserDefinedLogicalNode + Send + Sync>,
+    ) -> result::Result<Option<TransportLoadRequestQuery>, CubeError> {
+        // Renamed columns, query values and the row limit set at SQL generation do not
+        // change which rollup matches
+        let query = self
+            .push_to_cube_query(
+                meta,
+                transport,
+                load_request_meta,
+                state,
+                node,
+                true,
+                vec![],
+            )
+            .await?;
+        let Some(members) = query.pre_aggregation_members else {
+            return Ok(None);
+        };
+        Ok(meta
+            .may_match_external_pre_aggregation(members.iter().map(|m| m.as_str()))
+            .then_some(query.request))
+    }
+
+    async fn push_to_cube_query<'a>(
+        &'a self,
+        meta: &'a MetaContext,
+        transport: Arc<dyn TransportService>,
+        load_request_meta: Arc<LoadRequestMeta>,
+        state: Arc<SessionState>,
+        node: &Arc<dyn UserDefinedLogicalNode + Send + Sync>,
+        can_rename_columns: bool,
+        values: Vec<Option<String>>,
+    ) -> result::Result<PushToCubeQuery<'a>, CubeError> {
         // TODO support ungrouped joins
         let ungrouped_scan_node = {
             let from = self.from.as_ref();
@@ -3426,13 +4588,25 @@ impl WrappedSelectNode {
             PushToCubeContext {
                 ungrouped_scan_node,
                 known_join_subqueries,
+                meta,
             }
         };
 
         // Turn to ref
         let push_to_cube_context = &push_to_cube_context;
 
-        let data_source = {
+        // Joins and subqueries generate SQL of their own, also for the rewrite only asking
+        // about this request, and are not supported over a pre-aggregation
+        let pre_aggregation = ungrouped_scan_node.options.pre_aggregation;
+        if pre_aggregation && (!self.joins.is_empty() || !self.subqueries.is_empty()) {
+            return Err(CubeError::internal(format!(
+                "Push-to-cube over a pre-aggregation with joins or subqueries is not supported: {ungrouped_scan_node:?}"
+            )));
+        }
+        // Over a pre-aggregation, member expressions are rendered for Cube Store
+        let data_source = if pre_aggregation {
+            CUBE_STORE_DATA_SOURCE
+        } else {
             let mut every_used_member = HashSet::new();
             let every_expression = self
                 .projection_expr
@@ -3453,15 +4627,24 @@ impl WrappedSelectNode {
             }
 
             meta.data_source_for_member_names(every_used_member.iter().map(|m| m.as_str()))
+                // A query can reference no members to resolve from, like when it
+                // selects only synthetic fields, so fall back to the cubes it scans.
+                .and_then(|data_source| {
+                    data_source.or_else_try(|| {
+                        meta.data_source_for_cube_names(
+                            ungrouped_scan_node.used_cubes.iter().map(|c| c.as_str()),
+                        )
+                    })
+                })
                 .map_err(|err| {
                     CubeError::internal(format!("Could not determine data source: {err}"))
                 })?
+                .specific_or(CubeError::internal(format!(
+                    "Can't generate SQL for push-to-Cube CubeScan without specific data source: {node:?}"
+                )))?
         };
 
-        let data_source = data_source.specific_or(CubeError::internal(format!(
-            "Can't generate SQL for push-to-Cube CubeScan without specific data source: {node:?}"
-        )))?;
-
+        let mut pre_aggregations = vec![];
         let subqueries_sql = self
             .prepare_subqueries_sql(
                 meta,
@@ -3470,6 +4653,7 @@ impl WrappedSelectNode {
                 state.clone(),
                 &mut sql,
                 Some(data_source),
+                &mut pre_aggregations,
             )
             .await?;
         let subqueries_sql = &subqueries_sql;
@@ -3478,7 +4662,16 @@ impl WrappedSelectNode {
         let join_subqueries = {
             let mut join_subqueries = vec![];
             for (lp, cond, join_type) in &self.joins {
-                match lp.as_ref() {
+                // A join can hold a nested wrapper of the joined side
+                let mut joined = lp.as_ref();
+                while let LogicalPlan::Extension(Extension { node }) = joined {
+                    let Some(wrapper) = node.as_any().downcast_ref::<CubeScanWrapperNode>() else {
+                        break;
+                    };
+                    joined = wrapper.wrapped_plan.as_ref();
+                }
+
+                match joined {
                     LogicalPlan::Extension(Extension { node }) => {
                         if let Some(join_cube_scan) = node.as_any().downcast_ref::<CubeScanNode>() {
                             if join_cube_scan.request.ungrouped == Some(true) {
@@ -3504,7 +4697,7 @@ impl WrappedSelectNode {
                     _ => {
                         // TODO support more grouped cases here
                         return Err(CubeError::unsupported(format!(
-                            "Unsupported logical plan node as join subquery: {lp:?}"
+                            "Unsupported logical plan node as join subquery: {joined:?}"
                         )));
                     }
                 }
@@ -3535,6 +4728,7 @@ impl WrappedSelectNode {
                     Some(data_source),
                 )
                 .await?;
+                merge_pre_aggregations(&mut pre_aggregations, subq_sql.pre_aggregations);
                 // Join subquery SQL was generated independently, so its placeholders
                 // reference its own values and must be remapped to the combined values
                 let (subq_sql_string, new_values) = subq_sql.sql.unpack();
@@ -3547,8 +4741,11 @@ impl WrappedSelectNode {
                 // TODO expect returned from_alias to be fine, but still need to remap it from original alias somewhere in generate_sql_for_node
 
                 // grouped join subquery can have its columns remapped, and expressions current node can reference original columns
+                let subq_remapping = subq_sql
+                    .column_remapping
+                    .and_then(|remapping| remapping.retain_qualifiers(lp.schema()));
                 column_remapping = {
-                    match (column_remapping, subq_sql.column_remapping) {
+                    match (column_remapping, subq_remapping) {
                         (None, None) => None,
                         (None, Some(remapping)) | (Some(remapping), None) => Some(remapping),
                         (Some(mut left), Some(right)) => {
@@ -3605,7 +4802,7 @@ impl WrappedSelectNode {
 
         let PushToCubeContext {
             ungrouped_scan_node,
-            known_join_subqueries: _,
+            ..
         } = push_to_cube_context;
         let mut prepared_join_subqueries = vec![];
         for JoinSubquery {
@@ -3626,6 +4823,7 @@ impl WrappedSelectNode {
                 true,
                 Some(push_to_cube_context),
                 subqueries_sql,
+                true,
             )
             .await?;
 
@@ -3678,6 +4876,29 @@ impl WrappedSelectNode {
                     .all(|member| meta.find_dimension_with_name(member).is_some())
             });
 
+        // A rollup serves a measure pushed as a plain `${cube.measure}` only
+        let plain_measures = patch_measures.is_empty()
+            && aggregate
+                .iter()
+                .chain(projection_with_measures.iter().copied())
+                .chain(window.iter())
+                .all(|(column, used_members)| {
+                    used_members
+                        .iter()
+                        .exactly_one()
+                        .is_ok_and(|member| column.expr == format!("${{{member}}}"))
+                });
+        let pre_aggregation_members = (pre_aggregation && plain_measures).then(|| {
+            projection
+                .iter()
+                .chain(group_by.iter())
+                .chain(aggregate.iter())
+                .chain(window.iter())
+                .chain(filter.iter())
+                .flat_map(|(_, used_members)| used_members.iter().cloned())
+                .collect::<HashSet<_>>()
+        });
+
         let timezone = state
             .query_timezone
             .read()
@@ -3722,12 +4943,18 @@ impl WrappedSelectNode {
                     }))
                     .collect::<Result<_>>()?,
             ),
+            // Segments the scan consumed are kept, like its filters below
             segments: Some(
-                filter
+                ungrouped_scan_node
+                    .request
+                    .segments
                     .iter()
-                    .map(|(m, used_members)| {
+                    .flatten()
+                    .cloned()
+                    .map(Ok)
+                    .chain(filter.iter().map(|(m, used_members)| {
                         Self::ungrouped_member_def(m, used_members, &ungrouped_scan_node.used_cubes)
-                    })
+                    }))
                     .collect::<Result<_>>()?,
             ),
             order: if !self.order_expr.is_empty() {
@@ -3752,13 +4979,15 @@ impl WrappedSelectNode {
                                 let aliased_column = find_column(&self.aggr_expr, &aggregate)
                                     .or_else(|| find_column(&self.projection_expr, &projection))
                                     .or_else(|| find_column(&flat_group_expr, &group_by))
+                                    .or_else(|| find_column(&self.window_expr, &window))
                                     .ok_or_else(|| {
                                         DataFusionError::Execution(format!(
-                                            "Can't find column {} in projection {:?} or aggregate {:?} or group {:?}",
+                                            "Can't find column {} in projection {:?} or aggregate {:?} or group {:?} or window {:?}",
                                             col_name,
                                             self.projection_expr,
                                             self.aggr_expr,
-                                            flat_group_expr
+                                            flat_group_expr,
+                                            self.window_expr
                                         ))
                                     })?;
                                 Ok(vec![
@@ -3808,26 +5037,15 @@ impl WrappedSelectNode {
 
         // TODO time dimensions, filters, segments
 
-        let mut meta_with_user = load_request_meta.as_ref().clone();
-        meta_with_user.set_change_user(ungrouped_scan_node.options.change_user.clone());
-        let sql_response = transport
-            .sql(
-                ungrouped_scan_node.span_id.clone(),
-                load_request.clone(),
-                ungrouped_scan_node.auth_context.clone(),
-                meta_with_user,
-                // TODO use aliases or push everything through names?
-                None,
-                Some(sql.values.clone()),
-            )
-            .await?;
-
-        Ok(SqlGenerationResult {
-            data_source: Some(data_source.to_string()),
-            from_alias: alias,
-            sql: sql_response.sql,
-            column_remapping: next_remapper.into_remapping(),
-            request: load_request.clone(),
+        Ok(PushToCubeQuery {
+            scan: ungrouped_scan_node,
+            data_source,
+            alias,
+            sql,
+            remapper: next_remapper,
+            request: load_request,
+            pre_aggregations,
+            pre_aggregation_members,
         })
     }
 
@@ -3862,12 +5080,13 @@ impl WrappedSelectNode {
             mut column_remapping,
             mut sql,
             request,
+            mut pre_aggregations,
         } = CubeScanWrapperNode::generate_sql_for_node_rec(
             meta,
             transport.clone(),
             load_request_meta.clone(),
             state.clone(),
-            self.from.clone(),
+            self.from_with_pruned_projection(meta)?,
             true,
             values.clone(),
             parent_data_source,
@@ -3877,11 +5096,12 @@ impl WrappedSelectNode {
         let mut joins_sql = Vec::with_capacity(self.joins.len());
         for (join_plan, join_condition, join_type) in &self.joins {
             let SqlGenerationResult {
-                data_source,
+                data_source: join_data_source,
                 from_alias,
                 column_remapping: join_column_remapping,
                 sql: join_sql,
                 request: _,
+                pre_aggregations: join_pre_aggregations,
             } = CubeScanWrapperNode::generate_sql_for_node_rec(
                 meta,
                 Arc::clone(&transport),
@@ -3900,7 +5120,17 @@ impl WrappedSelectNode {
                 ));
             };
 
-            let Some(data_source) = data_source else {
+            // The rewrite joins within one data source, but a side reading a Cube Store
+            // pre-aggregation moved to the Cube Store dialect on its own
+            if join_data_source != data_source {
+                return Err(CubeError::internal(format!(
+                    "Can't generate SQL for wrapped select: join subquery uses data source {:?}, expected {:?}",
+                    join_data_source, data_source
+                )));
+            }
+            merge_pre_aggregations(&mut pre_aggregations, join_pre_aggregations);
+
+            let Some(data_source) = join_data_source else {
                 return Err(CubeError::internal(format!(
                     "Can't generate SQL for wrapped select: no data source for {:?}",
                     node
@@ -3933,6 +5163,8 @@ impl WrappedSelectNode {
             // Merge remapping from join subquery before rendering join condition:
             // condition can reference columns from both sides of the join,
             // and those columns can be remapped in respective inputs
+            let join_column_remapping = join_column_remapping
+                .and_then(|remapping| remapping.retain_qualifiers(join_plan.schema()));
             if let Some(join_column_remapping) = join_column_remapping {
                 if let Some(column_remapping) = column_remapping.as_mut() {
                     column_remapping.extend(join_column_remapping);
@@ -3947,7 +5179,7 @@ impl WrappedSelectNode {
                 join_condition.clone()
             };
 
-            let (join_condition_sql, join_sql) = Self::generate_sql_for_expr(
+            let (join_condition_sql, join_sql) = Self::generate_sql_for_predicate(
                 join_sql,
                 generator.clone(),
                 join_condition,
@@ -3982,6 +5214,7 @@ impl WrappedSelectNode {
                 state,
                 &mut sql,
                 data_source.as_deref(),
+                &mut pre_aggregations,
             )
             .await?;
         let subqueries_sql = &subqueries_sql;
@@ -4022,6 +5255,10 @@ impl WrappedSelectNode {
             )));
         }
 
+        // A subquery over no table, like a select of literals, has nothing to be named after,
+        // and an empty alias is a syntax error. Its columns are unqualified, so any name works
+        let from_alias = from_alias.unwrap_or_else(|| "subquery".to_string());
+
         let resulting_sql = generator
             .get_sql_templates()
             .select(
@@ -4032,7 +5269,7 @@ impl WrappedSelectNode {
                 group_descs,
                 aggregate.into_iter().map(|(m, _)| m).collect(),
                 window.into_iter().map(|(m, _)| m).collect(),
-                from_alias.unwrap_or("".to_string()),
+                from_alias,
                 if !filter.is_empty() {
                     Some(filter.iter().map(|(f, _)| f.expr.to_string()).join(" AND "))
                 } else {
@@ -4054,6 +5291,7 @@ impl WrappedSelectNode {
             sql,
             column_remapping: next_remapper.into_remapping(),
             request,
+            pre_aggregations,
         })
     }
 }
@@ -4089,14 +5327,18 @@ impl UserDefinedLogicalNode for WrappedSelectNode {
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "WrappedSelect: select_type={:?}, projection_expr={:?}, group_expr={:?}, aggregate_expr={:?}, window_expr={:?}, from={:?}, joins={:?}, filter_expr={:?}, having_expr={:?}, limit={:?}, offset={:?}, order_expr={:?}, alias={:?}, distinct={:?}",
+            "WrappedSelect: select_type={:?}, projection_expr={:?}, group_expr={:?}, aggregate_expr={:?}, window_expr={:?}, joins={:?}, filter_expr={:?}, having_expr={:?}, limit={:?}, offset={:?}, order_expr={:?}, alias={:?}, distinct={:?}",
             self.select_type,
             self.projection_expr,
             self.group_expr,
             self.aggr_expr,
             self.window_expr,
-            self.from,
-            self.joins,
+            // `from` and the joined plans are inputs, printed below this node; printing them
+            // here as well renders every nested select once per level above it
+            self.joins
+                .iter()
+                .map(|(_, expr, join_type)| (expr, join_type))
+                .collect::<Vec<_>>(),
             self.filter_expr,
             self.having_expr,
             self.limit,
@@ -4236,6 +5478,7 @@ impl<'ctx, 'mem> CollectMembersVisitor<'ctx, 'mem> {
             let PushToCubeContext {
                 ungrouped_scan_node,
                 known_join_subqueries,
+                ..
             } = self.push_to_cube_context;
 
             if let Some(relation) = c.relation.as_ref() {
@@ -4295,9 +5538,233 @@ impl<'ctx, 'mem> ExpressionVisitor for CollectMembersVisitor<'ctx, 'mem> {
     }
 }
 
+/// Collects the names of the columns an expression reads
+#[derive(Default)]
+struct UsedColumnNamesVisitor {
+    names: HashSet<String>,
+    /// Set for expressions that read every column without naming one
+    reads_every_column: bool,
+}
+
+impl ExpressionVisitor for UsedColumnNamesVisitor {
+    fn pre_visit(mut self, expr: &Expr) -> Result<Recursion<Self>> {
+        match expr {
+            Expr::Column(column) | Expr::OuterColumn(_, column) => {
+                self.names.insert(column.name.clone());
+            }
+            Expr::Wildcard | Expr::QualifiedWildcard { .. } => {
+                self.reads_every_column = true;
+            }
+            // Same as `CollectMembersVisitor`: COUNT(*) counts the rows of every member,
+            // so dropping a cube, and its join, would change the count. A window too
+            Expr::AggregateFunction {
+                fun: AggregateFunction::Count,
+                args,
+                ..
+            }
+            | Expr::WindowFunction {
+                fun: WindowFunction::AggregateFunction(AggregateFunction::Count),
+                args,
+                ..
+            } if args.len() == 1 && matches!(args[0], Expr::Literal(_)) => {
+                self.reads_every_column = true;
+            }
+            _ => {}
+        }
+
+        Ok(Recursion::Continue(self))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        compile::engine::df::scan::CubeScanOptions,
+        sql::HttpAuthContext,
+        transport::{CubeMeta, CubeMetaDimension, CubeMetaType},
+    };
+    use datafusion::{arrow::datatypes::DataType as ArrowDataType, logical_plan::DFField};
+    use std::collections::HashMap;
+
+    /// Each entry is a cube with one dimension, on a data source of its own.
+    fn meta_context_with_cubes(cubes: &[(&str, &str, &str)]) -> MetaContext {
+        MetaContext::new(
+            cubes
+                .iter()
+                .map(|(cube_name, member, _)| CubeMeta {
+                    name: cube_name.to_string(),
+                    description: None,
+                    title: None,
+                    r#type: CubeMetaType::Cube,
+                    dimensions: vec![CubeMetaDimension::new(
+                        member.to_string(),
+                        "string".to_string(),
+                    )],
+                    measures: vec![],
+                    segments: vec![],
+                    joins: None,
+                    folders: None,
+                    nested_folders: None,
+                    hierarchies: None,
+                    meta: None,
+                })
+                .collect(),
+            cubes
+                .iter()
+                .map(|(_, member, data_source)| (member.to_string(), data_source.to_string()))
+                .collect(),
+            HashMap::new(),
+            uuid::Uuid::new_v4(),
+        )
+    }
+
+    fn cube_scan_node(member_fields: Vec<MemberField>, used_cubes: Vec<String>) -> CubeScanNode {
+        let schema = Arc::new(
+            DFSchema::new_with_metadata(
+                member_fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| DFField::new(None, &format!("c{i}"), DataType::Utf8, true))
+                    .collect::<Vec<_>>(),
+                HashMap::new(),
+            )
+            .unwrap(),
+        );
+
+        CubeScanNode::new(
+            schema,
+            member_fields,
+            V1LoadRequestQuery::new(),
+            Arc::new(HttpAuthContext {
+                access_token: "token".to_string(),
+                base_path: "path".to_string(),
+            }),
+            CubeScanOptions {
+                change_user: None,
+                max_records: None,
+                cache_mode: None,
+                throw_continue_wait: false,
+                pre_aggregation: false,
+                order_measures: vec![],
+                order_dimensions: vec![],
+            },
+            used_cubes,
+            None,
+        )
+    }
+
+    #[test]
+    fn boolean_context_raw_dimension_boundaries() {
+        use crate::compile::test::{mssql_boolean_templates, sql_generator};
+        use datafusion::logical_plan::col;
+
+        let mut meta = meta_context_with_cubes(&[("Orders", "Orders.completed", "warehouse")]);
+        meta.cubes[0].dimensions[0].r#type = "boolean".to_string();
+        let scan = cube_scan_node(
+            vec![MemberField::regular("Orders.completed".to_string())],
+            vec!["Orders".to_string()],
+        );
+        let context = PushToCubeContext {
+            ungrouped_scan_node: &scan,
+            meta: &meta,
+            known_join_subqueries: HashSet::from(["joined".to_string()]),
+        };
+        let render = |expr, predicate, context, subqueries: &HashMap<String, String>, mssql| {
+            WrappedSelectNode::generate_sql_for_expr_context(
+                SqlQuery::new(String::new(), vec![]),
+                sql_generator(if mssql {
+                    mssql_boolean_templates()
+                } else {
+                    vec![]
+                }),
+                expr,
+                context,
+                subqueries,
+                predicate,
+            )
+            .unwrap()
+            .0
+        };
+        let empty = HashMap::new();
+        assert_eq!(
+            render(col("c0").alias("flag"), true, Some(&context), &empty, true),
+            "(${Orders.completed})"
+        );
+        assert_eq!(
+            render(col("c0"), false, Some(&context), &empty, true),
+            "${Orders.completed}"
+        );
+        assert_eq!(
+            render(col("c0"), true, Some(&context), &empty, false),
+            "${Orders.completed}"
+        );
+        assert_eq!(
+            render(col("c0"), true, None, &empty, true),
+            "(\"c0\" = CAST(1 AS BIT))"
+        );
+        let joined = Expr::Column(Column {
+            relation: Some("joined".to_string()),
+            name: "c0".to_string(),
+        });
+        assert_eq!(
+            render(joined, true, Some(&context), &empty, true),
+            "(\"joined\".\"c0\" = CAST(1 AS BIT))"
+        );
+        let subqueries = HashMap::from([("c0".to_string(), "SELECT CAST(1 AS BIT)".to_string())]);
+        assert_eq!(
+            render(col("c0"), true, Some(&context), &subqueries, true),
+            "((SELECT CAST(1 AS BIT)) = CAST(1 AS BIT))"
+        );
+    }
+
+    /// A plain wrapped `CubeScan` whose columns are all literals has no member to
+    /// resolve a data source from, so it falls back to the cubes it scans. The
+    /// push-to-cube path has `test_wrapper_only_system_fields` for this; the SQL
+    /// surface never reaches this one, so it is covered here directly.
+    #[test]
+    fn test_data_source_for_cube_scan_without_members() {
+        let meta = meta_context_with_cubes(&[("Orders", "Orders.status", "warehouse")]);
+        let node = cube_scan_node(
+            vec![MemberField::Literal(ScalarValue::Utf8(Some(
+                "anything".to_string(),
+            )))],
+            vec!["Orders".to_string()],
+        );
+
+        let data_source = CubeScanWrapperNode::data_source_for_cube_scan(&meta, &node).unwrap();
+        assert!(matches!(data_source, DataSource::Specific("warehouse")));
+    }
+
+    /// With a member to resolve from, that member decides and the fallback must not
+    /// take over. `used_cubes` holds a second cube on another data source, so
+    /// falling back would merge the two into a conflict instead - that is what
+    /// makes the precedence observable rather than assumed.
+    #[test]
+    fn test_data_source_for_cube_scan_with_members() {
+        let meta = meta_context_with_cubes(&[
+            ("Orders", "Orders.status", "warehouse"),
+            ("Visits", "Visits.url", "analytics"),
+        ]);
+        let node = cube_scan_node(
+            vec![MemberField::regular("Orders.status".to_string())],
+            vec!["Orders".to_string(), "Visits".to_string()],
+        );
+
+        let data_source = CubeScanWrapperNode::data_source_for_cube_scan(&meta, &node).unwrap();
+        assert!(matches!(data_source, DataSource::Specific("warehouse")));
+    }
+
+    /// Literal-only columns and no cubes to fall back to: nothing restricts the
+    /// data source, and the caller raises its own error.
+    #[test]
+    fn test_data_source_for_cube_scan_without_members_or_cubes() {
+        let meta = meta_context_with_cubes(&[("Orders", "Orders.status", "warehouse")]);
+        let node = cube_scan_node(vec![MemberField::Literal(ScalarValue::Utf8(None))], vec![]);
+
+        let data_source = CubeScanWrapperNode::data_source_for_cube_scan(&meta, &node).unwrap();
+        assert!(matches!(data_source, DataSource::Unrestricted));
+    }
 
     #[test]
     fn test_member_expression_sql() {
@@ -4327,5 +5794,351 @@ mod tests {
             }),
             grouping_set: None,
         });
+    }
+
+    /// A plain projection select over `from`, for tests to override the fields they need
+    fn select_node(
+        schema: DFSchemaRef,
+        projection_expr: Vec<Expr>,
+        from: Arc<LogicalPlan>,
+    ) -> WrappedSelectNode {
+        WrappedSelectNode::new(
+            schema,
+            WrappedSelectType::Projection,
+            projection_expr,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            from,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+            vec![],
+            None,
+            false,
+            false,
+        )
+    }
+
+    /// An outer select over an inner select that projects `t.a` and `t.b`
+    fn outer_select_over_inner(
+        projection_expr: Vec<Expr>,
+        subqueries: Vec<Arc<LogicalPlan>>,
+        joins: Vec<(Arc<LogicalPlan>, Expr, JoinType)>,
+    ) -> WrappedSelectNode {
+        let schema = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    DFField::new(Some("t"), "a", ArrowDataType::Utf8, true),
+                    DFField::new(Some("t"), "b", ArrowDataType::Utf8, true),
+                ],
+                HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let inner = select_node(
+            schema.clone(),
+            vec![column_t("a"), column_t("b")],
+            empty_plan(),
+        );
+        WrappedSelectNode {
+            subqueries,
+            joins,
+            ..select_node(
+                schema,
+                projection_expr,
+                Arc::new(LogicalPlan::Extension(Extension {
+                    node: Arc::new(inner),
+                })),
+            )
+        }
+    }
+
+    /// Names of the columns the inner select projects after pruning
+    fn pruned_projection(outer: &WrappedSelectNode) -> Vec<String> {
+        pruned_projection_with_meta(outer, &meta_context_with_cubes(&[]))
+    }
+
+    fn pruned_projection_with_meta(outer: &WrappedSelectNode, meta: &MetaContext) -> Vec<String> {
+        let from = outer.from_with_pruned_projection(meta).unwrap();
+        let LogicalPlan::Extension(Extension { node }) = from.as_ref() else {
+            panic!("Expected extension node, got {:?}", from);
+        };
+        let inner = node.as_any().downcast_ref::<WrappedSelectNode>().unwrap();
+        inner
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect()
+    }
+
+    fn empty_plan() -> Arc<LogicalPlan> {
+        Arc::new(LogicalPlan::EmptyRelation(
+            datafusion::logical_plan::plan::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(DFSchema::empty()),
+            },
+        ))
+    }
+
+    fn column_t(name: &str) -> Expr {
+        Expr::Column(Column {
+            relation: Some("t".to_string()),
+            name: name.to_string(),
+        })
+    }
+
+    /// An outer select reading no columns over an inner select that projects every
+    /// column of `scan`, under an alias when `aliased`
+    fn constant_over_scan(scan: CubeScanNode, aliased: bool) -> WrappedSelectNode {
+        let schema = scan.schema.clone();
+        let projection_expr = schema
+            .fields()
+            .iter()
+            .map(|f| {
+                let column = Expr::Column(f.qualified_column());
+                if aliased {
+                    Expr::Alias(Box::new(column), format!("{}_alias", f.name()))
+                } else {
+                    column
+                }
+            })
+            .collect();
+        let inner = select_node(
+            schema.clone(),
+            projection_expr,
+            Arc::new(LogicalPlan::Extension(Extension {
+                node: Arc::new(scan),
+            })),
+        );
+        select_node(
+            schema,
+            vec![Expr::Literal(ScalarValue::Int64(Some(1)))],
+            Arc::new(LogicalPlan::Extension(Extension {
+                node: Arc::new(inner),
+            })),
+        )
+    }
+
+    /// With nothing read, the inner select keeps a dimension over any other column
+    #[test]
+    fn test_prune_inner_select_keeps_dimension_when_nothing_is_read() {
+        let meta = meta_context_with_cubes(&[("Orders", "Orders.status", "default")]);
+        let scan = cube_scan_node(
+            vec![
+                MemberField::Literal(ScalarValue::Utf8(None)),
+                MemberField::regular("Orders.amount".to_string()),
+                MemberField::regular("Orders.status".to_string()),
+            ],
+            vec!["Orders".to_string()],
+        );
+        let outer = constant_over_scan(scan, false);
+        assert_eq!(pruned_projection_with_meta(&outer, &meta), vec!["c2"]);
+    }
+
+    /// Aliased projection columns still point at their members
+    #[test]
+    fn test_prune_inner_select_keeps_aliased_dimension_when_nothing_is_read() {
+        let meta = meta_context_with_cubes(&[("Orders", "Orders.status", "default")]);
+        let scan = cube_scan_node(
+            vec![
+                MemberField::regular("Orders.amount".to_string()),
+                MemberField::regular("Orders.status".to_string()),
+            ],
+            vec!["Orders".to_string()],
+        );
+        let outer = constant_over_scan(scan, true);
+        assert_eq!(pruned_projection_with_meta(&outer, &meta), vec!["c1"]);
+    }
+
+    /// Without a dimension, a member is kept over a literal like `__user`, which reads no cube
+    #[test]
+    fn test_prune_inner_select_keeps_member_over_literal_when_nothing_is_read() {
+        let meta = meta_context_with_cubes(&[("Orders", "Orders.status", "default")]);
+        let scan = cube_scan_node(
+            vec![
+                MemberField::Literal(ScalarValue::Utf8(None)),
+                MemberField::regular("Orders.amount".to_string()),
+            ],
+            vec!["Orders".to_string()],
+        );
+        let outer = constant_over_scan(scan, false);
+        assert_eq!(pruned_projection_with_meta(&outer, &meta), vec!["c1"]);
+    }
+
+    /// Sort pushdown can leave the inner select ordering by a literal it projects under an
+    /// alias. That column is a sort key even though the names differ
+    #[test]
+    fn test_prune_inner_select_keeps_aliased_literal_sort_key() {
+        let five = || Expr::Literal(ScalarValue::Int64(Some(5)));
+        let schema = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    DFField::new(Some("t"), "a", ArrowDataType::Utf8, true),
+                    DFField::new(Some("t"), "five", ArrowDataType::Int64, true),
+                ],
+                HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let inner = WrappedSelectNode {
+            limit: Some(10),
+            order_expr: vec![Expr::Sort {
+                expr: Box::new(five()),
+                asc: true,
+                nulls_first: false,
+            }],
+            ..select_node(
+                schema.clone(),
+                vec![
+                    column_t("a"),
+                    Expr::Alias(Box::new(five()), "five".to_string()),
+                ],
+                empty_plan(),
+            )
+        };
+        let outer = WrappedSelectNode {
+            distinct: true,
+            ..select_node(
+                schema,
+                vec![column_t("a")],
+                Arc::new(LogicalPlan::Extension(Extension {
+                    node: Arc::new(inner),
+                })),
+            )
+        };
+        assert_eq!(pruned_projection(&outer), vec!["a", "five"]);
+    }
+
+    /// A field the projection has no column for can't be matched, so nothing is pruned
+    #[test]
+    fn test_prune_inner_select_skips_fields_without_projection() {
+        let schema = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    DFField::new(Some("t"), "a", ArrowDataType::Utf8, true),
+                    DFField::new(Some("t"), "b", ArrowDataType::Utf8, true),
+                    DFField::new(Some("t"), "c", ArrowDataType::Utf8, true),
+                ],
+                HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let inner = select_node(
+            schema.clone(),
+            vec![column_t("a"), column_t("b")],
+            empty_plan(),
+        );
+        let outer = select_node(
+            schema,
+            vec![column_t("a")],
+            Arc::new(LogicalPlan::Extension(Extension {
+                node: Arc::new(inner),
+            })),
+        );
+        assert_eq!(pruned_projection(&outer), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_prune_inner_select_to_read_columns() {
+        let outer = outer_select_over_inner(vec![column_t("a")], vec![], vec![]);
+        assert_eq!(pruned_projection(&outer), vec!["a"]);
+    }
+
+    #[test]
+    fn test_prune_inner_select_keeps_join_condition_columns() {
+        let condition = Expr::BinaryExpr {
+            left: Box::new(column_t("b")),
+            op: Operator::Eq,
+            right: Box::new(Expr::Column(Column::from_name("x"))),
+        };
+        let outer = outer_select_over_inner(
+            vec![column_t("a")],
+            vec![],
+            vec![(empty_plan(), condition, JoinType::Inner)],
+        );
+        assert_eq!(pruned_projection(&outer), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_prune_inner_select_skips_wildcard() {
+        let outer = outer_select_over_inner(vec![column_t("a"), Expr::Wildcard], vec![], vec![]);
+        assert_eq!(pruned_projection(&outer), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_prune_inner_select_skips_count_rows() {
+        let count_rows = Expr::AggregateFunction {
+            fun: AggregateFunction::Count,
+            args: vec![Expr::Literal(ScalarValue::UInt8(Some(1)))],
+            distinct: false,
+            within_group: None,
+        };
+        let outer = outer_select_over_inner(vec![count_rows], vec![], vec![]);
+        assert_eq!(pruned_projection(&outer), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_prune_inner_select_skips_windowed_count_rows() {
+        let count_rows = Expr::WindowFunction {
+            fun: WindowFunction::AggregateFunction(AggregateFunction::Count),
+            args: vec![Expr::Literal(ScalarValue::UInt8(Some(1)))],
+            partition_by: vec![],
+            order_by: vec![],
+            window_frame: None,
+        };
+        let outer = outer_select_over_inner(vec![count_rows], vec![], vec![]);
+        assert_eq!(pruned_projection(&outer), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_prune_inner_select_skips_inner_window() {
+        let schema = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    DFField::new(Some("t"), "a", ArrowDataType::Utf8, true),
+                    DFField::new(Some("t"), "b", ArrowDataType::Utf8, true),
+                    DFField::new(Some("t"), "rn", ArrowDataType::UInt64, true),
+                ],
+                HashMap::new(),
+            )
+            .unwrap(),
+        );
+        let window = Expr::WindowFunction {
+            fun: WindowFunction::AggregateFunction(AggregateFunction::Max),
+            args: vec![column_t("b")],
+            partition_by: vec![],
+            order_by: vec![],
+            window_frame: None,
+        };
+        let inner = WrappedSelectNode {
+            window_expr: vec![Expr::Alias(Box::new(window), "rn".to_string())],
+            ..select_node(
+                schema.clone(),
+                vec![column_t("a"), column_t("b")],
+                empty_plan(),
+            )
+        };
+        let outer = WrappedSelectNode {
+            distinct: true,
+            ..select_node(
+                schema,
+                vec![column_t("rn")],
+                Arc::new(LogicalPlan::Extension(Extension {
+                    node: Arc::new(inner),
+                })),
+            )
+        };
+        assert_eq!(pruned_projection(&outer), vec!["a", "b", "rn"]);
+    }
+
+    #[test]
+    fn test_prune_inner_select_skips_subqueries() {
+        let outer = outer_select_over_inner(vec![column_t("a")], vec![empty_plan()], vec![]);
+        assert_eq!(pruned_projection(&outer), vec!["a", "b"]);
     }
 }

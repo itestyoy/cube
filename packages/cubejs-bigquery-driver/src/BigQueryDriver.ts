@@ -7,9 +7,11 @@
 import {
   getEnv,
   assertDataSource,
+  extractRequestUUID,
   pausePromise,
   Required,
 } from '@cubejs-backend/shared';
+import { pipeline } from 'stream';
 import R from 'ramda';
 import {
   BigQuery,
@@ -28,6 +30,7 @@ import {
   QueryOptions,
   QuerySchemasResult,
   QueryTablesResult,
+  StreamOptions,
   StreamTableData,
   TableCSVData,
 } from '@cubejs-backend/base-driver';
@@ -210,7 +213,10 @@ export class BigQueryDriver extends BaseDriver implements DriverInterface {
     // a dataset's access control list, updating a table's description, or
     // listing user-defined functions in a dataset.
     // @see https://cloud.google.com/bigquery/pricing#free
-    await this.bigquery.getDatasets();
+    // One page of one dataset checks the credentials and the project just as well.
+    // Listing them all pages through the whole project: on a large one that takes
+    // tens of seconds, and /livez, which runs this test, outlasted its probes.
+    await this.bigquery.getDatasets({ maxResults: 1, autoPaginate: false });
   }
 
   public readOnly() {
@@ -360,8 +366,10 @@ export class BigQueryDriver extends BaseDriver implements DriverInterface {
 
   public async stream(
     query: string,
-    values: unknown[]
+    values: unknown[],
+    options?: StreamOptions
   ): Promise<StreamTableData> {
+    const labels = this.buildQueryLabels(options);
     const stream = await this.bigquery.createQueryStream({
       query,
       params: values,
@@ -369,10 +377,16 @@ export class BigQueryDriver extends BaseDriver implements DriverInterface {
       useLegacySql: false,
       wrapIntegers: true,
       ...(this.reservation ? { reservation: this.reservation } : {}),
+      ...(labels ? { labels } : {}),
     });
 
     const rowStream = new HydrationStream();
-    stream.pipe(rowStream);
+
+    // Not pipe(): it doesn't forward source errors, so a mid-stream
+    // BigQuery error crashed the process (#10875).
+    pipeline(stream, rowStream, () => {
+      // The error reaches consumers through rowStream's 'error' event
+    });
 
     return {
       rowStream,
@@ -451,6 +465,7 @@ export class BigQueryDriver extends BaseDriver implements DriverInterface {
 
   protected async awaitForJobStatus(job: Job, options: any, withResults: boolean) {
     const [result] = await job.getMetadata();
+
     if (result.status && result.status.state === 'DONE') {
       if (result.status.errorResult) {
         throw new Error(
@@ -467,6 +482,25 @@ export class BigQueryDriver extends BaseDriver implements DriverInterface {
     return withResults ? job.getQueryResults({ wrapIntegers: true }) : true;
   }
 
+  /**
+   * @see https://cloud.google.com/bigquery/docs/labels-intro#requirements
+   */
+  protected buildQueryLabels(options?: QueryOptions): { [k: string]: string } | undefined {
+    const requestId = options?.requestId;
+    if (!requestId) {
+      return undefined;
+    }
+
+    const queryUuid = extractRequestUUID(String(requestId));
+
+    const value = queryUuid.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 63);
+    if (!value) {
+      return undefined;
+    }
+
+    return { cube_request_id: value };
+  }
+
   protected async runQueryJob<T = QueryRowsResponse>(
     bigQueryQuery: Query,
     options: any,
@@ -475,7 +509,11 @@ export class BigQueryDriver extends BaseDriver implements DriverInterface {
     if (this.reservation && !bigQueryQuery.reservation) {
       bigQueryQuery.reservation = this.reservation;
     }
-    const [job] = await this.bigquery.createQueryJob(bigQueryQuery);
+    const labels = this.buildQueryLabels(options);
+    const jobRequest: Query = labels
+      ? { ...bigQueryQuery, labels: { ...bigQueryQuery.labels, ...labels } }
+      : bigQueryQuery;
+    const [job] = await this.bigquery.createQueryJob(jobRequest);
     return <any> this.waitForJobResult(job, options, withResults);
   }
 

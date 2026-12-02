@@ -1,5 +1,5 @@
 // eslint-disable-next-line import/no-extraneous-dependencies
-import { afterAll, beforeAll, jest, expect } from '@jest/globals';
+import { afterAll, beforeAll, jest, expect, test } from '@jest/globals';
 import { sign } from 'jsonwebtoken';
 import { Client as PgClient } from 'pg';
 import cubejs, { CubeApi, Query } from '@cubejs-client/core';
@@ -11,6 +11,7 @@ import {
   DEFAULT_CONFIG,
   JEST_AFTER_ALL_DEFAULT_TIMEOUT,
   JEST_BEFORE_ALL_DEFAULT_TIMEOUT,
+  stopIfStarted,
 } from './smoke-tests';
 
 const PG_PORT = 5656;
@@ -83,8 +84,8 @@ describe('Cube RBAC Engine', () => {
   }, JEST_BEFORE_ALL_DEFAULT_TIMEOUT);
 
   afterAll(async () => {
-    await birdbox.stop();
-    await db.stop();
+    await stopIfStarted('birdbox', birdbox);
+    await stopIfStarted('db', db);
   }, JEST_AFTER_ALL_DEFAULT_TIMEOUT);
 
   describe('RBAC via SQL API', () => {
@@ -120,6 +121,7 @@ describe('Cube RBAC Engine', () => {
 
     test('SELECT * from orders', async () => {
       let failed = false;
+
       try {
         // Orders cube does not expose any members so, the query should fail
         await connection.query('SELECT * FROM orders');
@@ -154,6 +156,22 @@ describe('Cube RBAC Engine', () => {
       const res = await connection.query('SELECT id FROM orders_two_layer_test ORDER BY id');
       const ids = res.rows.map(row => Number(row.id)).sort((a, b) => a - b);
       expect(ids).toEqual([1, 10]);
+    });
+
+    test('a cursor reads the rows the access policies allow', async () => {
+      // Tableau reads results through a cursor: FETCH runs the plan DECLARE built
+      await connection.query('BEGIN');
+
+      try {
+        await connection.query('DECLARE "rbac_cursor" CURSOR FOR SELECT id FROM orders_two_layer_test ORDER BY id');
+        const first = await connection.query('FETCH 1 IN "rbac_cursor"');
+        const rest = await connection.query('FETCH 10 IN "rbac_cursor"');
+        await connection.query('CLOSE "rbac_cursor"');
+        const ids = [...first.rows, ...rest.rows].map(row => Number(row.id));
+        expect(ids).toEqual([1, 10]);
+      } finally {
+        await connection.query('COMMIT');
+      }
     });
 
     test('SELECT * from users', async () => {
@@ -466,6 +484,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT * FROM masking_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.secret_number).toBe(-1);
         expect(row.secret_boolean).toBe(false);
@@ -493,6 +512,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT * FROM masking_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         // Full access user should see actual values, not masks
         expect(row.secret_number).not.toBe(-1);
@@ -517,6 +537,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT * FROM masking_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.public_dim).not.toBeNull();
         expect(row.total_quantity).not.toBeNull();
@@ -530,6 +551,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT public_dim, MEASURE("masking_test"."count") AS "count" FROM masking_test GROUP BY 1 ORDER BY 1 LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.public_dim).not.toBeNull();
         expect(Number(row.count)).toBe(12345);
@@ -541,6 +563,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT secret_number, MEASURE("masking_test"."count") AS "count" FROM masking_test GROUP BY 1 LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.secret_number).toBe(-1);
         expect(Number(row.count)).toBe(12345);
@@ -576,6 +599,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT product_id, price FROM conditional_masking_test ORDER BY product_id LIMIT 10'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         if (Number(row.product_id) <= 3) {
           // Rows matching the row filter should have real (unmasked) price
@@ -597,6 +621,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT price, MEASURE("conditional_masking_test"."total_price") AS total_price FROM conditional_masking_test GROUP BY 1 ORDER BY 1 LIMIT 10'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         // product_id (the row filter member) is not in the GROUP BY, so total_price
         // is masked (NULL) rather than rendered as an invalid CASE WHEN over the
@@ -627,6 +652,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT product_id, price FROM conditional_masking_test WHERE product_id <= 2 ORDER BY product_id LIMIT 10'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         // All rows are within product_id <= 2 ⊆ product_id <= 3, so price is real.
         expect(Number(row.price)).not.toBe(-1);
@@ -646,9 +672,215 @@ describe('Cube RBAC Engine', () => {
       // Not unmasked: product_id <= 10 is broader than the mask filter
       // product_id <= 3, so the measure stays masked (NULL) for every row.
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.total_price).toBeNull();
       }
+    });
+  });
+
+  // A date query filter lifts the mask only when it is the policy's filter value for
+  // value: narrower and equivalent ranges are not proven to sit inside the policy range.
+  describe('RBAC conditional masking with date row filters via REST API', () => {
+    const CUBE = 'conditional_date_masking_test';
+    const POLICY_RANGE = ['2018-02-01', '2018-03-31'];
+
+    const tokenFor = (group: string) => sign({
+      auth: {
+        username: group,
+        userAttributes: {},
+        groups: [group],
+      },
+    }, DEFAULT_CONFIG.CUBEJS_API_SECRET, {
+      expiresIn: '2 days'
+    });
+
+    let inRangeClient: CubeApi;
+    let notInRangeClient: CubeApi;
+
+    beforeAll(async () => {
+      inRangeClient = cubejs(async () => tokenFor('conditional_date_mask_group'), {
+        apiUrl: birdbox.configuration.apiUrl,
+      });
+      notInRangeClient = cubejs(async () => tokenFor('conditional_not_in_date_mask_group'), {
+        apiUrl: birdbox.configuration.apiUrl,
+      });
+    });
+
+    // A masked measure renders as a bare NULL, so the query stops aggregating
+    // and returns a NULL per source row instead of a single row.
+    const measureValues = async (client: CubeApi, measure: string, query: Partial<Query>) => {
+      const result = await client.load({ measures: [`${CUBE}.${measure}`], ...query } as Query);
+
+      return result.rawData().map((row) => row[`${CUBE}.${measure}`]);
+    };
+
+    const expectMasked = (values: unknown[]) => {
+      expect(values.filter((value) => value !== null)).toEqual([]);
+    };
+
+    const dateFilter = (operator: string, values: string[]) => ({
+      filters: [{ member: `${CUBE}.created_at`, operator, values }],
+    } as Partial<Query>);
+
+    test('rows are masked by date when the query has no filter', async () => {
+      const result = await inRangeClient.load({
+        dimensions: [`${CUBE}.created_at`, `${CUBE}.price`],
+        limit: 5000,
+      });
+      const rows = result.rawData();
+      const visible = rows.filter((row) => row[`${CUBE}.created_at`] !== null);
+      const masked = rows.filter((row) => row[`${CUBE}.created_at`] === null);
+      expect(visible.length).toBeGreaterThan(0);
+      // Every row outside the range collapses into the same masked values.
+      expect(masked).toEqual([{ [`${CUBE}.created_at`]: null, [`${CUBE}.price`]: '-1' }]);
+
+      for (const row of visible) {
+        const createdAt = String(row[`${CUBE}.created_at`]);
+        expect(createdAt >= '2018-02-01' && createdAt < '2018-04-01').toBe(true);
+        expect(Number(row[`${CUBE}.price`])).not.toBe(-1);
+      }
+    });
+
+    test('the policy date range as a query filter unmasks the measure', async () => {
+      const values = await measureValues(inRangeClient, 'total_price', dateFilter('inDateRange', POLICY_RANGE));
+      expect(values).toEqual(['4344']);
+    });
+
+    const unprovenFilters: [string, string, string[]][] = [
+      ['a narrower range', 'inDateRange', ['2018-02-10', '2018-02-20']],
+      ['a wider range', 'inDateRange', ['2018-01-01', '2018-12-31']],
+      ['the same range as timestamps', 'inDateRange', ['2018-02-01T00:00:00.000', '2018-03-31T23:59:59.999']],
+      ['the complement of the range', 'notInDateRange', POLICY_RANGE],
+      ['only the lower bound', 'afterOrOnDate', ['2018-02-01']],
+    ];
+
+    unprovenFilters.forEach(([name, operator, values]) => {
+      test(`${name} keeps the measure masked`, async () => {
+        expectMasked(await measureValues(inRangeClient, 'total_price', dateFilter(operator, values)));
+      });
+    });
+
+    test('a date range in timeDimensions keeps the measure masked', async () => {
+      const values = await measureValues(inRangeClient, 'total_price', {
+        timeDimensions: [{ dimension: `${CUBE}.created_at`, dateRange: POLICY_RANGE as [string, string] }],
+      });
+      expect(values.length).toBeGreaterThan(0);
+      expectMasked(values);
+    });
+
+    test('the policy notInDateRange as a query filter unmasks the measure', async () => {
+      const values = await measureValues(notInRangeClient, 'count', dateFilter('notInDateRange', POLICY_RANGE));
+      expect(values).toEqual(['474']);
+    });
+
+    // Reversed, the range excludes nothing: every row passes the query filter,
+    // including the ones the policy masks.
+    test('notInDateRange with reversed endpoints keeps the measures masked', async () => {
+      const reversed = [POLICY_RANGE[1], POLICY_RANGE[0]];
+
+      for (const measure of ['count', 'total_price']) {
+        const values = await measureValues(notInRangeClient, measure, dateFilter('notInDateRange', reversed));
+        expect(values.length).toBeGreaterThan(0);
+        expectMasked(values);
+      }
+    });
+
+    // Pins a data model error, not a mask Cube should keep: as text, '102' sorts below
+    // the policy bound '20' and above the query bound '1000', so the row comes back unmasked.
+    test('a narrower bound on a number dimension over a text column unmasks rows in text order', async () => {
+      const client = cubejs(async () => tokenFor('conditional_text_number_mask_group'), {
+        apiUrl: birdbox.configuration.apiUrl,
+      });
+      const prices = async (filters: Query['filters']) => {
+        const result = await client.load({ dimensions: [`${CUBE}.price_text`], filters, limit: 5000 });
+
+        return result.rawData().map((row) => row[`${CUBE}.price_text`]);
+      };
+
+      const unfiltered = await prices([]);
+      expect(unfiltered).toContain(null);
+      expect(unfiltered).not.toContain('102');
+
+      const narrower = await prices([{ member: `${CUBE}.price_text`, operator: 'gt', values: ['1000'] }]);
+      expect(narrower).toContain('102');
+      expect(narrower).not.toContain(null);
+    });
+
+    // The shift moves the date filter with it, so the measure sums January and
+    // February rows: the query filter doesn't keep it inside the policy.
+    test('a time-shifted measure stays masked under the policy date range', async () => {
+      const values = await measureValues(inRangeClient, 'total_price_prev_month', dateFilter('inDateRange', POLICY_RANGE));
+      expect(values.length).toBeGreaterThan(0);
+      expectMasked(values);
+    });
+
+    // exclude / keepOnly drop the date filter from the inner stage, so the
+    // measure sums every row: the query filter doesn't keep it inside the policy.
+    ['total_price_all_time', 'total_price_keep_only_id'].forEach((measure) => {
+      test(`${measure} drops the query filter and stays masked under the policy date range`, async () => {
+        const values = await measureValues(inRangeClient, measure, dateFilter('inDateRange', POLICY_RANGE));
+        expect(values.length).toBeGreaterThan(0);
+        expectMasked(values);
+      });
+    });
+  });
+
+  describe('RBAC conditional masking with numeric row filters via REST API', () => {
+    const CUBE = 'conditional_numeric_masking_test';
+    const clientFor = (group: string) => cubejs(async () => sign({
+      auth: { username: group, userAttributes: {}, groups: [`conditional_numeric_${group}`] },
+    }, DEFAULT_CONFIG.CUBEJS_API_SECRET, { expiresIn: '2 days' }), {
+      apiUrl: birdbox.configuration.apiUrl,
+    });
+
+    test.each<[
+      string, 'gt' | 'gte' | 'lt' | 'lte', string, string[][], (string | null)[],
+    ]>([
+      ['lower', 'gte', '1.00000001', [['2', '-1'], ['3', '30']], [null, null]],
+      ['upper', 'lte', '0.99999999', [['1', '10'], ['2', '-1']], [null, null]],
+      ['lower', 'gt', '1.00000001', [['3', '30']], ['30']],
+      ['upper', 'lt', '0.99999999', [['1', '10']], ['10']],
+    ])('%s policy with %s %s respects the rounded real bound', async (group, operator, bound, expectedRows, expectedTotal) => {
+      const client = clientFor(group);
+      const filters = [{ member: `${CUBE}.amount`, operator, values: [bound] }];
+      const result = await client.load({
+        dimensions: [`${CUBE}.id`, `${CUBE}.secret`],
+        filters,
+        order: { [`${CUBE}.id`]: 'asc' },
+      });
+
+      expect(result.rawData().map(row => [row[`${CUBE}.id`], row[`${CUBE}.secret`]])).toEqual(expectedRows);
+
+      const aggregate = await client.load({ measures: [`${CUBE}.total`], filters });
+      expect(aggregate.rawData().map(row => row[`${CUBE}.total`])).toEqual(expectedTotal);
+    });
+
+    test('a numerically tighter bound on a string dimension keeps the mask', async () => {
+      const client = clientFor('string');
+      const result = await client.load({
+        dimensions: [`${CUBE}.id`, `${CUBE}.secret`],
+        filters: [{ member: `${CUBE}.code`, operator: 'gt', values: ['1000'] }],
+        order: { [`${CUBE}.id`]: 'asc' },
+      });
+
+      expect(result.rawData().map(row => [row[`${CUBE}.id`], row[`${CUBE}.secret`]]))
+        .toEqual([['2', '-1'], ['3', '30']]);
+
+      const aggregate = await client.load({
+        measures: [`${CUBE}.total`],
+        filters: [{ member: `${CUBE}.code`, operator: 'gt', values: ['1000'] }],
+      });
+      expect(aggregate.rawData().map(row => row[`${CUBE}.total`])).toEqual([null, null]);
+    });
+
+    test('an identical bound on a string dimension unmasks the aggregate', async () => {
+      const result = await clientFor('string').load({
+        measures: [`${CUBE}.total`],
+        filters: [{ member: `${CUBE}.code`, operator: 'gt', values: ['20'] }],
+      });
+
+      expect(result.rawData().map(row => row[`${CUBE}.total`])).toEqual(['30']);
     });
   });
 
@@ -676,6 +908,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT product_id, price FROM conditional_masking_test ORDER BY product_id LIMIT 10'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         const pid = Number(row.product_id);
         if (pid <= 3 || pid === 5) {
@@ -699,6 +932,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT price, MEASURE("conditional_masking_test"."total_price") AS total_price FROM conditional_masking_test GROUP BY 1 ORDER BY 1 LIMIT 10'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.total_price).toBeNull();
       }
@@ -774,6 +1008,7 @@ describe('Cube RBAC Engine', () => {
     test('masking_view_masked returns masked values for default group', async () => {
       const res = await connection.query('SELECT * FROM masking_view_masked LIMIT 5');
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.secret_number).toBe(-1);
         expect(row.public_dim).toBeNull();
@@ -785,6 +1020,7 @@ describe('Cube RBAC Engine', () => {
     test('masking_view_over_hidden_cube returns masked values for default group', async () => {
       const res = await connection.query('SELECT * FROM masking_view_over_hidden_cube LIMIT 5');
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.public_dim).not.toBeNull();
         expect(row.total_quantity).not.toBeNull();
@@ -808,6 +1044,7 @@ describe('Cube RBAC Engine', () => {
     test('masking_view_masked returns real values for masking_full_access group', async () => {
       const res = await connection.query('SELECT * FROM masking_view_masked LIMIT 5');
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.secret_number).not.toBe(-1);
         expect(Number(row.count)).not.toBe(12345);
@@ -819,6 +1056,7 @@ describe('Cube RBAC Engine', () => {
       // gets full access through the view's own policy.
       const res = await connection.query('SELECT * FROM masking_view_over_hidden_cube LIMIT 5');
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.secret_number).not.toBe(-1);
         expect(Number(row.count)).not.toBe(12345);
@@ -879,6 +1117,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_test.secret_number']).toBe('-1');
         expect(row['masking_test.count']).toBe('12345');
@@ -894,6 +1133,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_test.count']).not.toBe('12345');
       }
@@ -908,6 +1148,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_test.total_quantity']).not.toBeNull();
         expect(row['masking_test.count']).toBe('12345');
@@ -923,6 +1164,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_test.secret_number']).toBe('-1');
         expect(row['masking_test.count']).toBe('12345');
@@ -938,6 +1180,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_test.public_dim']).not.toBeNull();
         expect(row['masking_test.count']).toBe('12345');
@@ -953,6 +1196,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_test.public_dim']).not.toBeNull();
         // count is masked, total_quantity is real
@@ -968,6 +1212,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_view_masked.secret_number']).toBe('-1');
         expect(row['masking_view_masked.count']).toBe('12345');
@@ -983,6 +1228,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_view_masked.count']).not.toBe('12345');
       }
@@ -998,6 +1244,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_view.secret_number']).toBe('-1');
         expect(row['masking_view.count']).toBe('12345');
@@ -1014,6 +1261,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         // public_dim, total_quantity in view memberLevel → real values
         expect(row['masking_view_over_hidden_cube.total_quantity']).not.toBeNull();
@@ -1032,6 +1280,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['masking_view_over_hidden_cube.count']).not.toBe('12345');
       }
@@ -1082,6 +1331,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT * FROM sc_ua_mask_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         // mask.sql is CAST(${userAttributes.tenantId} AS INTEGER)
         // sc_test user has tenantId = '1', so masked_price should be 1
@@ -1094,6 +1344,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT * FROM sc_cube_mask_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         // mask.sql is ${CUBE}.product_id * -1, so masked_product should be negative
         expect(row.masked_product).toBeLessThan(0);
@@ -1105,6 +1356,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT * FROM yaml_ua_mask_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         // sc_test user has tenantId = '1', so the CASE WHEN evaluates to true
         // and masked_status should be the actual product_id (positive)
@@ -1117,6 +1369,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT * FROM sc_joined_mask_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         // mask.sql is ${orders.id} which joins orders and returns orders.id
         // The join should be resolved and masked_order_id should be a positive integer
@@ -1140,6 +1393,7 @@ describe('Cube RBAC Engine', () => {
          FROM view_mask_test LIMIT 5`
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         // sc_test groups=['1','2'] doesn't include 'sensitive_data_access',
         // mask evaluates to -1 for all masked_* columns.
@@ -1219,6 +1473,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         // mask.sql is CAST(${userAttributes.tenantId} AS INTEGER)
         // sc_test user has tenantId = '1', so masked_price should be 1
@@ -1233,6 +1488,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         // mask.sql is ${CUBE}.product_id * -1, so masked_product should be negative
         expect(Number(row['sc_cube_mask_test.masked_product'])).toBeLessThan(0);
@@ -1246,6 +1502,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         // sc_test user has tenantId = '1', so masked_status should be actual product_id
         expect(Number(row['yaml_ua_mask_test.masked_status'])).toBeGreaterThan(0);
@@ -1259,6 +1516,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         // mask.sql references ${orders.id} from a joined cube — the join must be resolved
         expect(Number(row['sc_joined_mask_test.masked_order_id'])).toBeGreaterThan(0);
@@ -1272,6 +1530,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['view_mask_test.view_mask_base_pid_full']).toBe('-1');
       }
@@ -1284,6 +1543,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['view_mask_test.view_mask_base_pid_cube_ref']).toBe('-1');
       }
@@ -1296,6 +1556,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['view_mask_test.view_mask_base_pid_cube_col']).toBe('-1');
       }
@@ -1308,6 +1569,7 @@ describe('Cube RBAC Engine', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['view_mask_test.view_mask_base_pid_cube_name']).toBe('-1');
       }
@@ -1357,6 +1619,7 @@ describe('Cube RBAC Engine', () => {
         'SELECT * FROM region_test_view ORDER BY id LIMIT 50'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect([1, 2]).toContain(row.product_id);
       }
@@ -1422,6 +1685,7 @@ describe('Cube RBAC Engine', () => {
         },
       };
       let error = '';
+
       try {
         await client.load(query, {});
       } catch (e: any) {
@@ -1443,6 +1707,7 @@ describe('Cube RBAC Engine', () => {
 
     test('orders_view and cube with default policy', async () => {
       let error = '';
+
       try {
         await defaultClient.load({
           measures: ['orders.count'],
@@ -1453,6 +1718,7 @@ describe('Cube RBAC Engine', () => {
       expect(error).toContain('You requested hidden member');
 
       error = '';
+
       try {
         await defaultClient.load({
           measures: ['orders_view.count'],
@@ -1513,8 +1779,8 @@ describe('Cube RBAC Engine [Tesseract]', () => {
   }, JEST_BEFORE_ALL_DEFAULT_TIMEOUT);
 
   afterAll(async () => {
-    await birdbox.stop();
-    await db.stop();
+    await stopIfStarted('birdbox', birdbox);
+    await stopIfStarted('db', db);
   }, JEST_AFTER_ALL_DEFAULT_TIMEOUT);
 
   describe('Shorthand and mask tests via SQL API [Tesseract]', () => {
@@ -1533,6 +1799,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
         'SELECT * FROM sc_ua_mask_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.masked_price).toBe(1);
       }
@@ -1543,6 +1810,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
         'SELECT * FROM sc_cube_mask_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.masked_product).toBeLessThan(0);
       }
@@ -1553,6 +1821,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
         'SELECT * FROM yaml_ua_mask_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.masked_status).toBeGreaterThan(0);
       }
@@ -1563,6 +1832,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
         'SELECT * FROM sc_joined_mask_test LIMIT 5'
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.masked_order_id).toBeGreaterThan(0);
       }
@@ -1586,6 +1856,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
          FROM view_mask_test LIMIT 5`
       );
       expect(res.rows.length).toBeGreaterThan(0);
+
       for (const row of res.rows) {
         expect(row.view_mask_base_pid_full).toBe(-1);
         expect(row.view_mask_base_pid_cube_ref).toBe(-1);
@@ -1627,6 +1898,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['sc_ua_mask_test.masked_price']).toBe('1');
       }
@@ -1639,6 +1911,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(Number(row['sc_cube_mask_test.masked_product'])).toBeLessThan(0);
       }
@@ -1651,6 +1924,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(Number(row['yaml_ua_mask_test.masked_status'])).toBeGreaterThan(0);
       }
@@ -1663,6 +1937,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(Number(row['sc_joined_mask_test.masked_order_id'])).toBeGreaterThan(0);
       }
@@ -1675,6 +1950,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['view_mask_test.view_mask_base_pid_full']).toBe('-1');
       }
@@ -1687,6 +1963,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['view_mask_test.view_mask_base_pid_cube_ref']).toBe('-1');
       }
@@ -1699,6 +1976,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['view_mask_test.view_mask_base_pid_cube_col']).toBe('-1');
       }
@@ -1711,6 +1989,7 @@ describe('Cube RBAC Engine [Tesseract]', () => {
       });
       const rows = result.rawData();
       expect(rows.length).toBeGreaterThan(0);
+
       for (const row of rows) {
         expect(row['view_mask_test.view_mask_base_pid_cube_name']).toBe('-1');
       }
@@ -1756,14 +2035,15 @@ describe('Cube RBAC Engine [dev mode]', () => {
   }, JEST_BEFORE_ALL_DEFAULT_TIMEOUT);
 
   afterAll(async () => {
-    await birdbox.stop();
-    await db.stop();
+    await stopIfStarted('birdbox', birdbox);
+    await stopIfStarted('db', db);
   }, JEST_AFTER_ALL_DEFAULT_TIMEOUT);
 
   test('line_items hidden created_at', async () => {
     const meta = await client.meta();
     const dimensions = meta.meta.cubes.find(c => c.name === 'orders')?.dimensions;
     expect(dimensions?.length).toBe(2);
+
     for (const dim of dimensions || []) {
       expect(dim.isVisible).toBe(false);
       expect(dim.public).toBe(false);
@@ -1812,8 +2092,8 @@ describe('Cube RBAC Engine [Python config]', () => {
   }, JEST_BEFORE_ALL_DEFAULT_TIMEOUT);
 
   afterAll(async () => {
-    await birdbox.stop();
-    await db.stop();
+    await stopIfStarted('birdbox', birdbox);
+    await stopIfStarted('db', db);
   }, JEST_AFTER_ALL_DEFAULT_TIMEOUT);
 
   describe('RBAC via SQL API [python config]', () => {
@@ -1879,8 +2159,8 @@ describe('Cube RBAC Engine [Python config][dev mode]', () => {
   }, JEST_BEFORE_ALL_DEFAULT_TIMEOUT);
 
   afterAll(async () => {
-    await birdbox.stop();
-    await db.stop();
+    await stopIfStarted('birdbox', birdbox);
+    await stopIfStarted('db', db);
   }, JEST_AFTER_ALL_DEFAULT_TIMEOUT);
 
   test('products with no matching policy', async () => {

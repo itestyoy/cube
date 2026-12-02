@@ -3325,6 +3325,25 @@ async fn test_pg_locks() -> Result<(), CubeError> {
 }
 
 #[tokio::test]
+async fn test_pg_opclass() -> Result<(), CubeError> {
+    insta::assert_snapshot!(
+        "pg_opclass",
+        execute_query(
+            r#"
+            SELECT *
+            FROM pg_opclass
+            ORDER BY oid
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_pg_operator() -> Result<(), CubeError> {
     insta::assert_snapshot!(
         "pg_operator",
@@ -3436,4 +3455,317 @@ async fn test_pg_user_mapping() -> Result<(), CubeError> {
     );
 
     Ok(())
+}
+
+/// Domo's live Postgres connection issues this to inspect the columns of a table picked in
+/// its UI. It tests `atttypid` against a set of types spelled as a `regtype[]` literal.
+///
+/// The `is_matched` columns are not part of Domo's query; they project the type test itself
+/// so that the snapshot pins which OIDs a `regtype[]` literal resolves to. Every row here has
+/// `atttypmod = -1`, so Domo's own columns are `NULL` either way.
+#[tokio::test]
+async fn domo_column_inspection_query() -> Result<(), CubeError> {
+    insta::assert_snapshot!(
+        "domo_column_inspection_query",
+        execute_query(
+            r#"
+            SELECT
+              a.attname AS column_name,
+              format_type(a.atttypid, NULL) AS data_type,
+              a.atttypid = ANY ('{int8,numeric,bool}'::regtype[]) AS is_matched,
+              a.atttypid::regtype = ANY ('{int8,numeric,bool}'::regtype[]) AS is_matched_as_regtype,
+              CASE
+                WHEN a.atttypid = ANY ('{int,int8,int2}'::regtype[]) THEN NULL
+                ELSE CASE
+                  WHEN a.atttypmod = -1 THEN NULL
+                  ELSE (a.atttypmod - 4) >> 16
+                END
+              END AS numeric_precision,
+              CASE
+                WHEN a.atttypid = ANY ('{int,int8,int2}'::regtype[]) THEN NULL
+                ELSE CASE
+                  WHEN a.atttypmod = -1 THEN NULL
+                  ELSE (a.atttypmod - 4) & 65535
+                END
+              END AS numeric_scale
+            FROM pg_catalog.pg_attribute a
+              JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+              JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+            WHERE c.relname = 'KibanaSampleDataEcommerce'
+              AND n.nspname = 'public'
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+              AND c.relkind IN ('r', 'v', 'm')
+            ORDER BY a.attnum
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?
+    );
+
+    Ok(())
+}
+
+/// An empty `regtype[]` literal is rewritten to an empty `ARRAY[]`, which has to plan and
+/// compare false, as Postgres answers for an empty array. Pins both spellings: the column keeps
+/// its OID when the literal resolves, and renders as a type name when there is no regtype to
+/// key off, as with the untyped `ARRAY[]`.
+#[tokio::test]
+async fn empty_regtype_array_comparison() -> Result<(), CubeError> {
+    insta::assert_snapshot!(
+        "empty_regtype_array_comparison",
+        execute_query(
+            r#"
+            SELECT
+              a.atttypid = ANY ('{}'::regtype[]) AS is_matched,
+              a.atttypid::regtype = ANY ('{}'::regtype[]) AS is_matched_as_regtype,
+              a.atttypid::regtype = ANY (ARRAY[]) AS is_matched_in_untyped_array
+            FROM pg_catalog.pg_attribute a
+              JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+            WHERE c.relname = 'KibanaSampleDataEcommerce'
+              AND a.attnum = 1
+            "#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?
+    );
+
+    Ok(())
+}
+
+// Index reflection query issued by SQLAlchemy 2.x (PGDialect.get_multi_indexes),
+// e.g. by Apache Superset / Preset when creating a physical dataset.
+// https://github.com/cube-js/cube/issues/12725
+#[tokio::test]
+async fn sqlalchemy_get_multi_indexes_pg_opclass() -> Result<(), CubeError> {
+    init_testing_logger();
+
+    insta::assert_snapshot!(
+        "sqlalchemy_get_multi_indexes_pg_opclass",
+        execute_query(
+            r#"SELECT
+                pg_catalog.pg_index.indrelid,
+                pg_catalog.pg_class.relname,
+                pg_catalog.pg_index.indisunique,
+                pg_catalog.pg_constraint.conrelid IS NOT NULL AS has_constraint,
+                pg_catalog.pg_index.indoption,
+                pg_catalog.pg_class.reloptions,
+                pg_catalog.pg_am.amname,
+                CASE
+                    WHEN (pg_catalog.pg_index.indpred IS NOT NULL)
+                    THEN pg_catalog.pg_get_expr(pg_catalog.pg_index.indpred, pg_catalog.pg_index.indrelid)
+                END AS filter_definition,
+                pg_catalog.pg_index.indnkeyatts,
+                false AS indnullsnotdistinct,
+                idx_cols.elements,
+                idx_cols.elements_is_expr,
+                idx_cols.elements_opclass,
+                idx_cols.elements_opdefault
+            FROM pg_catalog.pg_index
+            JOIN pg_catalog.pg_class ON pg_catalog.pg_index.indexrelid = pg_catalog.pg_class.oid
+            JOIN pg_catalog.pg_am ON pg_catalog.pg_class.relam = pg_catalog.pg_am.oid
+            LEFT OUTER JOIN (
+                SELECT
+                    idx_attr.indexrelid AS indexrelid,
+                    min(idx_attr.indrelid) AS min_1,
+                    array_agg(idx_attr.element ORDER BY idx_attr.ord) AS elements,
+                    array_agg(idx_attr.is_expr ORDER BY idx_attr.ord) AS elements_is_expr,
+                    array_agg(idx_attr.opcname ORDER BY idx_attr.ord) AS elements_opclass,
+                    array_agg(idx_attr.opcdefault ORDER BY idx_attr.ord) AS elements_opdefault
+                FROM (
+                    SELECT
+                        idx.indexrelid AS indexrelid,
+                        idx.indrelid AS indrelid,
+                        idx.ord AS ord,
+                        CASE
+                            WHEN (idx.attnum = 0)
+                            THEN pg_catalog.pg_get_indexdef(idx.indexrelid, idx.ord + 1, true)
+                            ELSE CAST(pg_catalog.pg_attribute.attname AS TEXT)
+                        END AS element,
+                        idx.attnum = 0 AS is_expr,
+                        pg_catalog.pg_opclass.opcname AS opcname,
+                        pg_catalog.pg_opclass.opcdefault AS opcdefault
+                    FROM (
+                        SELECT
+                            pg_catalog.pg_index.indexrelid AS indexrelid,
+                            pg_catalog.pg_index.indrelid AS indrelid,
+                            unnest(pg_catalog.pg_index.indkey) AS attnum,
+                            unnest(pg_catalog.pg_index.indclass) AS att_opclass,
+                            generate_subscripts(pg_catalog.pg_index.indkey, 1) AS ord
+                        FROM pg_catalog.pg_index
+                        WHERE
+                            NOT pg_catalog.pg_index.indisprimary
+                            AND pg_catalog.pg_index.indrelid IN (18000)
+                    ) AS idx
+                    LEFT OUTER JOIN pg_catalog.pg_attribute ON
+                        pg_catalog.pg_attribute.attnum = idx.attnum
+                        AND pg_catalog.pg_attribute.attrelid = idx.indrelid
+                    LEFT OUTER JOIN pg_catalog.pg_opclass ON pg_catalog.pg_opclass.oid = idx.att_opclass
+                    WHERE idx.indrelid IN (18000)
+                ) AS idx_attr
+                GROUP BY idx_attr.indexrelid
+            ) AS idx_cols ON pg_catalog.pg_index.indexrelid = idx_cols.indexrelid
+            LEFT OUTER JOIN pg_catalog.pg_constraint ON
+                pg_catalog.pg_index.indrelid = pg_catalog.pg_constraint.conrelid
+                AND pg_catalog.pg_index.indexrelid = pg_catalog.pg_constraint.conindid
+                AND pg_catalog.pg_constraint.contype = ANY(ARRAY['p', 'u', 'x'])
+            WHERE
+                pg_catalog.pg_index.indrelid IN (18000)
+                AND NOT pg_catalog.pg_index.indisprimary
+            ORDER BY
+                pg_catalog.pg_index.indrelid,
+                pg_catalog.pg_class.relname"#
+                .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?
+    );
+
+    Ok(())
+}
+
+mod pg_stat_activity {
+    use std::{any::Any, sync::Arc};
+
+    use serde_json::json;
+
+    use crate::{
+        compile::{test::TestContext, DatabaseProtocol},
+        sql::{AuthContext, Session},
+        CubeError,
+    };
+
+    #[derive(Debug)]
+    struct TestPrincipal {
+        user: Option<String>,
+        security_context: Option<serde_json::Value>,
+        superuser: bool,
+    }
+
+    impl AuthContext for TestPrincipal {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn user(&self) -> Option<&String> {
+            self.user.as_ref()
+        }
+
+        fn security_context(&self) -> Option<&serde_json::Value> {
+            self.security_context.as_ref()
+        }
+
+        fn superuser(&self) -> bool {
+            self.superuser
+        }
+    }
+
+    async fn add_session(
+        ctx: &TestContext,
+        user: Option<&str>,
+        tenant: Option<&str>,
+        superuser: bool,
+        active_query: Option<&str>,
+    ) -> Arc<Session> {
+        let session = ctx
+            .session()
+            .session_manager
+            .create_session(
+                DatabaseProtocol::PostgreSQL,
+                "127.0.0.1".to_string(),
+                1234,
+                None,
+            )
+            .await
+            .unwrap();
+        session.state.set_user(user.map(str::to_string));
+        session.state.set_auth_context(Some(Arc::new(TestPrincipal {
+            user: user.map(str::to_string),
+            security_context: tenant.map(|tenant| json!({ "tenant": tenant })),
+            superuser,
+        })));
+        if let Some(query) = active_query {
+            session.state.begin_query(query.to_string());
+        }
+        session
+    }
+
+    async fn activity(ctx: &TestContext, viewer: &Arc<Session>) -> Result<String, CubeError> {
+        ctx.with_session(viewer.clone())
+            .execute_query(
+                "SELECT pid, usename, client_addr, client_port, query FROM pg_catalog.pg_stat_activity ORDER BY pid"
+                    .to_string(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_pg_stat_activity_hides_other_principals_queries() -> Result<(), CubeError> {
+        let ctx = TestContext::new(DatabaseProtocol::PostgreSQL).await;
+
+        let alice = add_session(
+            &ctx,
+            Some("alice"),
+            Some("t1"),
+            false,
+            Some("SELECT 'alice-1'"),
+        )
+        .await;
+        add_session(
+            &ctx,
+            Some("alice"),
+            Some("t1"),
+            false,
+            Some("SELECT 'alice-2'"),
+        )
+        .await;
+        add_session(&ctx, Some("bob"), Some("t1"), false, Some("SELECT 'bob'")).await;
+        add_session(
+            &ctx,
+            Some("alice"),
+            Some("t2"),
+            false,
+            Some("SELECT 'alice-t2'"),
+        )
+        .await;
+        let anonymous = add_session(&ctx, None, Some("t1"), false, None).await;
+        let placeholder = add_session(
+            &ctx,
+            Some("unknown"),
+            None,
+            false,
+            Some("SELECT 'placeholder-1'"),
+        )
+        .await;
+        add_session(
+            &ctx,
+            Some("unknown"),
+            None,
+            false,
+            Some("SELECT 'placeholder-2'"),
+        )
+        .await;
+        let admin = add_session(&ctx, Some("admin"), Some("t1"), true, None).await;
+
+        insta::assert_snapshot!(
+            "pg_stat_activity_viewer_alice",
+            activity(&ctx, &alice).await?
+        );
+        insta::assert_snapshot!(
+            "pg_stat_activity_viewer_without_user",
+            activity(&ctx, &anonymous).await?
+        );
+        insta::assert_snapshot!(
+            "pg_stat_activity_viewer_without_security_context",
+            activity(&ctx, &placeholder).await?
+        );
+        insta::assert_snapshot!(
+            "pg_stat_activity_viewer_superuser",
+            activity(&ctx, &admin).await?
+        );
+
+        Ok(())
+    }
 }

@@ -151,6 +151,7 @@ describe('SQLInterface', () => {
       pgPort: 5555,
       ...methods,
       canSwitchUserForSession: (_payload) => true,
+      preAggregationMatch: async ({ queries }) => ({ matches: queries.map(() => false) }),
     });
     console.log(instance);
 
@@ -308,6 +309,7 @@ describe('SQLInterface', () => {
         pgPort: 5555,
         ...interfaceMethods(),
         canSwitchUserForSession: (_payload) => true,
+        preAggregationMatch: async ({ queries }) => ({ matches: queries.map(() => false) }),
       });
 
       let buf = '';
@@ -359,6 +361,7 @@ describe('SQLInterface', () => {
     const instance = await native.registerInterface({
       ...interfaceMethods_,
       canSwitchUserForSession: (_payload) => true,
+      preAggregationMatch: async ({ queries }) => ({ matches: queries.map(() => false) }),
     });
 
     let schemaReceived = false;
@@ -424,6 +427,119 @@ describe('SQLInterface', () => {
     await native.shutdownInterface(instance, 'fast');
   });
 
+  // Both `throwContinueWait` states, because the flag is an opt-in that only
+  // `@cubejs-client/core` sets: with it the client polls and comes back for
+  // another attempt, without it this disconnect is the end of the road. The
+  // reporting is the same either way — the attempt delivered no result and has
+  // to be closed out — so pin both rather than leave the off case incidental.
+  test.each([
+    ['throwContinueWait off', undefined],
+    ['throwContinueWait on', true],
+  ])(
+    'client disconnect ends the /cubesql stream gracefully, not as an error (%s)',
+    async (_name, throwContinueWait) => {
+      // A client that closes the response stream before the result set has
+      // been fully written ends the attempt without delivering anything. It
+      // must not be reported as `Cube SQL Error` — that event feeds error rates
+      // and query history — and no error payload should be pushed into the
+      // stream that is already gone.
+      const loadEvents: string[] = [];
+      const methods = {
+        ...interfaceMethods(),
+        // Return data in both stream and non-stream mode: `CUBESQL_STREAM_MODE`
+        // only picks the streaming branch for limits above
+        // `non_streaming_query_max_row_limit`, and this test must behave the
+        // same either way.
+        sqlApiLoad: jest.fn(async ({ streaming, query }: any) => {
+          if (streaming) {
+            return { stream: new FakeRowStream(query) };
+          }
+          return {
+            results: [
+              {
+                annotation: {
+                  measures: {},
+                  dimensions: {},
+                  segments: {},
+                  timeDimensions: {},
+                },
+                data: {
+                  members: ['KibanaSampleDataEcommerce.order_date'],
+                  columns: [['2024-01-01T00:00:00.000']],
+                },
+              },
+            ],
+          };
+        }),
+        logLoadEvent: ({ event }: { event: string; properties: any }) => {
+          loadEvents.push(event);
+        },
+      };
+
+      const instance = await native.registerInterface({
+        ...methods,
+        canSwitchUserForSession: (_payload: any) => true,
+        preAggregationMatch: async ({ queries }: any) => ({ matches: queries.map(() => false) }),
+      });
+
+      const chunks: string[] = [];
+      const cubeSqlStream = new Writable({
+        write(chunk, _enc, callback) {
+          chunks.push(chunk.toString('utf-8'));
+          callback();
+          // Simulate the client going away right after the JSONL schema header.
+          this.destroy();
+        },
+      });
+      // The native side holds a reference to the stream and only learns it is
+      // gone through the `close` event, so the writes already in flight (and the
+      // final `end()`) hit a destroyed stream and emit ERR_STREAM_DESTROYED.
+      // Swallow them: an unhandled 'error' would fail the test.
+      cubeSqlStream.on('error', jest.fn());
+      // `exec_sql` delivers a failure as the *argument* to the stream's `end`,
+      // not through `write`, so the spy has to be in place before `execSql`
+      // roots the function.
+      const endSpy = jest.spyOn(cubeSqlStream, 'end');
+
+      try {
+        await native.execSql(
+          instance,
+          'SELECT order_date FROM KibanaSampleDataEcommerce ORDER BY order_date DESC LIMIT 100000;',
+          cubeSqlStream,
+          null,
+          'stale-if-slow',
+          undefined,
+          throwContinueWait
+        );
+
+        expect(loadEvents).toContain('Load Request');
+        expect(loadEvents).not.toContain('Cube SQL Error');
+        // `Load Request` is logged when the attempt starts, so the disconnect
+        // owes it a terminal event — otherwise the request dangles and query
+        // history cannot account for its running time. `Continue wait` is the
+        // event that closes an attempt which produced no result, which is what
+        // happened here whether or not the client intends to poll again.
+        // Asserting `Load Request Success` is absent also keeps the test honest:
+        // it would pass vacuously had the query simply finished before the
+        // `close` event arrived.
+        expect(loadEvents).toContain('Continue wait');
+        expect(loadEvents).not.toContain('Load Request Success');
+        // The stream is closed with no error payload. This is the half of the
+        // fix that `loadEvents` does not cover, and it has to be asserted on
+        // `end` rather than on the written chunks: `exec_sql` passes the
+        // `{"error": ...}` JSONL line to `end` as an argument.
+        expect(endSpy).toHaveBeenCalled();
+        expect(endSpy.mock.calls[0]).toHaveLength(0);
+        // Only the JSONL schema header made it out — everything after it hit a
+        // stream that was already destroyed.
+        expect(chunks).toHaveLength(1);
+        expect(JSON.parse(chunks[0].trim()).schema).toBeDefined();
+      } finally {
+        await native.shutdownInterface(instance, 'fast');
+      }
+    }
+  );
+
   test('external flag is surfaced in /cubesql JSONL schema header when set to true', async () => {
     // End-to-end coverage of the cubesql -> backend-native -> JSONL path:
     // the non-streaming `load` returns a V1LoadResponseColumnar with
@@ -471,6 +587,7 @@ describe('SQLInterface', () => {
     const instance = await native.registerInterface({
       ...methods,
       canSwitchUserForSession: (_payload: any) => true,
+      preAggregationMatch: async ({ queries }: any) => ({ matches: queries.map(() => false) }),
     });
 
     let buf = '';
@@ -478,6 +595,7 @@ describe('SQLInterface', () => {
     const write = jest.fn((chunk, _enc, callback) => {
       const raw = (buf + chunk.toString('utf-8')).split('\n');
       buf = raw.pop() || '';
+
       for (const l of raw) {
         if (l.trim().length) {
           lines.push(JSON.parse(l));
@@ -535,6 +653,7 @@ describe('SQLInterface', () => {
     const instance = await native.registerInterface({
       ...methods,
       canSwitchUserForSession: (_payload: any) => true,
+      preAggregationMatch: async ({ queries }: any) => ({ matches: queries.map(() => false) }),
     });
 
     let buf = '';
@@ -542,6 +661,7 @@ describe('SQLInterface', () => {
     const write = jest.fn((chunk, _enc, callback) => {
       const raw = (buf + chunk.toString('utf-8')).split('\n');
       buf = raw.pop() || '';
+
       for (const l of raw) {
         if (l.trim().length) {
           lines.push(JSON.parse(l));
@@ -567,5 +687,407 @@ describe('SQLInterface', () => {
     } finally {
       await native.shutdownInterface(instance, 'fast');
     }
+  });
+
+  // A calculated projection over MEASURE() (a query-level member expression,
+  // e.g. an "average order value" field) leaves the cube scan wrapped in
+  // DataFusion Projection/Sort nodes. Those build their own output schema and
+  // drop the scan's `lastRefreshTime` / `external` metadata, so the JSONL
+  // header used to come back without them while the same base measures queried
+  // plainly did carry them.
+  //
+  // Both queries carry a small explicit LIMIT to pin them to the buffered path.
+  // `CubeScanExecutionPlan::execute` switches to `load_stream` when stream mode
+  // is on and the request either has no limit or one above
+  // `CUBESQL_NON_STREAMING_QUERY_MAX_ROW_LIMIT`, and that branch never runs
+  // `load_data`, so no result metadata is recorded at all — a known gap, and
+  // this suite runs under CUBESQL_STREAM_MODE=true in CI.
+  test.each([
+    [
+      'plain measure projection',
+      'SELECT customer_gender, MEASURE(count) AS cnt FROM KibanaSampleDataEcommerce GROUP BY 1 LIMIT 10;',
+    ],
+    [
+      'calculated projection over MEASURE()',
+      'SELECT customer_gender, ROUND(MEASURE(maxPrice) / MEASURE(count), 2) AS avg_value, MEASURE(count) AS cnt FROM KibanaSampleDataEcommerce GROUP BY 1 ORDER BY 3 DESC LIMIT 10;',
+    ],
+  ])(
+    'lastRefreshTime, external and usedPreAggregations survive in /cubesql JSONL header for a %s',
+    async (_name, sql) => {
+      const methods = {
+        ...interfaceMethods(),
+        sqlApiLoad: jest.fn(async ({ streaming, query }: any) => {
+          if (streaming) {
+            return { stream: new FakeRowStream(query) };
+          }
+          return {
+            results: [
+              {
+                annotation: {
+                  measures: {},
+                  dimensions: {},
+                  segments: {},
+                  timeDimensions: {},
+                },
+                data: {
+                  members: [
+                    'KibanaSampleDataEcommerce.customer_gender',
+                    'KibanaSampleDataEcommerce.maxPrice',
+                    'KibanaSampleDataEcommerce.count',
+                  ],
+                  columns: [['female'], [10], [4]],
+                },
+                lastRefreshTime: '2024-01-01T00:00:00.000Z',
+                external: true,
+                usedPreAggregations: {
+                  'schema.kibana_main': {
+                    preAggregationId: 'KibanaSampleDataEcommerce.main',
+                    lastUpdatedAt: 1712000000000,
+                    type: 'rollup',
+                  },
+                },
+              },
+            ],
+          };
+        }),
+      };
+
+      const instance = await native.registerInterface({
+        ...methods,
+        canSwitchUserForSession: (_payload: any) => true,
+        preAggregationMatch: async ({ queries }: any) => ({ matches: queries.map(() => false) }),
+      });
+
+      let buf = '';
+      const lines: any[] = [];
+      const write = jest.fn((chunk, _enc, callback) => {
+        const raw = (buf + chunk.toString('utf-8')).split('\n');
+        buf = raw.pop() || '';
+
+        for (const l of raw) {
+          if (l.trim().length) {
+            lines.push(JSON.parse(l));
+          }
+        }
+        callback();
+      });
+      const cubeSqlStream = new Writable({ write });
+
+      try {
+        await native.execSql(instance, sql, cubeSqlStream);
+
+        const schemaLine = lines.find((o) => o.schema);
+        expect(schemaLine).toBeDefined();
+        expect(schemaLine.lastRefreshTime).toBe('2024-01-01T00:00:00.000Z');
+        expect(schemaLine.external).toBe(true);
+        expect(schemaLine.usedPreAggregations['schema.kibana_main'].preAggregationId)
+          .toBe('KibanaSampleDataEcommerce.main');
+      } finally {
+        await native.shutdownInterface(instance, 'fast');
+      }
+    }
+  );
+
+  test.each([
+    ['two rows', [['female', 'male'], [4, 6]]],
+    ['no rows', [[], []]],
+  ])('responseFormat columnar sends one array per schema column (%s)', async (_name, columns) => {
+    const instance = await native.registerInterface({
+      ...interfaceMethods(),
+      sqlApiLoad: jest.fn(async () => ({
+        results: [
+          {
+            annotation: {
+              measures: {},
+              dimensions: {},
+              segments: {},
+              timeDimensions: {},
+            },
+            data: {
+              members: [
+                'KibanaSampleDataEcommerce.customer_gender',
+                'KibanaSampleDataEcommerce.count',
+              ],
+              columns,
+            },
+          },
+        ],
+      })),
+      canSwitchUserForSession: (_payload: any) => true,
+      preAggregationMatch: async ({ queries }: any) => ({ matches: queries.map(() => false) }),
+    });
+
+    const run = async (responseFormat?: 'default' | 'columnar') => {
+      let buf = '';
+      const lines: any[] = [];
+      const cubeSqlStream = new Writable({
+        write(chunk, _enc, callback) {
+          const raw = (buf + chunk.toString('utf-8')).split('\n');
+          buf = raw.pop() || '';
+          for (const l of raw) {
+            if (l.trim().length) {
+              lines.push(JSON.parse(l));
+            }
+          }
+          callback();
+        },
+      });
+
+      await native.execSql(
+        instance,
+        'SELECT customer_gender, MEASURE(count) AS cnt FROM KibanaSampleDataEcommerce GROUP BY 1 LIMIT 10;',
+        cubeSqlStream,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        responseFormat,
+      );
+
+      expect(lines.find((o) => o.error)).toBeUndefined();
+      return lines;
+    };
+
+    try {
+      const rowLines = await run();
+      const columnarLines = await run('columnar');
+
+      expect(columnarLines[0]).toEqual(rowLines[0]);
+
+      const rows = rowLines.filter((o) => o.data).flatMap((o) => o.data);
+      const columnarChunks = columnarLines.filter((o) => o.data);
+      for (const chunk of columnarChunks) {
+        expect(chunk.data).toHaveLength(2);
+      }
+
+      const transposed = columnarChunks.flatMap(
+        (chunk) => chunk.data[0].map((_: unknown, i: number) => chunk.data.map((col: unknown[]) => col[i]))
+      );
+      expect(transposed).toEqual(rows);
+      expect(rows).toHaveLength(columns[0].length);
+    } finally {
+      await native.shutdownInterface(instance, 'fast');
+    }
+  });
+
+  // Identity of the pre-aggregations behind the result, so a client can join a
+  // chart to the build it is watching. Arrow schema metadata is a string map,
+  // so the object round-trips through JSON on the way here.
+  test.each([
+    [
+      'surfaced when reported',
+      {
+        'schema.kibana_main': {
+          preAggregationId: 'KibanaSampleDataEcommerce.main',
+          lastUpdatedAt: 1712000000000,
+          type: 'rollup',
+        },
+      },
+      {
+        'schema.kibana_main': {
+          preAggregationId: 'KibanaSampleDataEcommerce.main',
+          lastUpdatedAt: 1712000000000,
+          type: 'rollup',
+        },
+      },
+    ],
+    // A query that hit no pre-aggregation must not leave an empty key behind.
+    ['absent when the object is empty', {}, undefined],
+    ['absent when not reported', undefined, undefined],
+  ])(
+    'usedPreAggregations is %s in /cubesql JSONL schema header',
+    async (_name, usedPreAggregations, expected) => {
+      const methods = {
+        ...interfaceMethods(),
+        sqlApiLoad: jest.fn(async ({ streaming, query }: any) => {
+          if (streaming) {
+            return { stream: new FakeRowStream(query) };
+          }
+          return {
+            results: [
+              {
+                annotation: {
+                  measures: {},
+                  dimensions: {},
+                  segments: {},
+                  timeDimensions: {},
+                },
+                data: {
+                  members: ['KibanaSampleDataEcommerce.order_date'],
+                  columns: [['2024-01-01T00:00:00.000']],
+                },
+                lastRefreshTime: '2024-01-01T00:00:00.000Z',
+                external: true,
+                usedPreAggregations,
+              },
+            ],
+          };
+        }),
+      };
+
+      const instance = await native.registerInterface({
+        ...methods,
+        canSwitchUserForSession: (_payload: any) => true,
+        preAggregationMatch: async ({ queries }: any) => ({ matches: queries.map(() => false) }),
+      });
+
+      let buf = '';
+      const lines: any[] = [];
+      const write = jest.fn((chunk, _enc, callback) => {
+        const raw = (buf + chunk.toString('utf-8')).split('\n');
+        buf = raw.pop() || '';
+
+        for (const l of raw) {
+          if (l.trim().length) {
+            lines.push(JSON.parse(l));
+          }
+        }
+        callback();
+      });
+      const cubeSqlStream = new Writable({ write });
+
+      try {
+        await native.execSql(
+          instance,
+          'SELECT order_date FROM KibanaSampleDataEcommerce LIMIT 1;',
+          cubeSqlStream
+        );
+
+        const schemaLine = lines.find((o) => o.schema);
+        expect(schemaLine).toBeDefined();
+        expect(schemaLine.usedPreAggregations).toEqual(expected);
+        expect(schemaLine.lastRefreshTime).toBe('2024-01-01T00:00:00.000Z');
+      } finally {
+        await native.shutdownInterface(instance, 'fast');
+      }
+    }
+  );
+
+  test('binds :name parameters as SQL expressions and describes their types', async () => {
+    const methods = interfaceMethods();
+    const instance = await native.registerInterface({
+      ...methods,
+      canSwitchUserForSession: (_payload) => true,
+      preAggregationMatch: async ({ queries }) => ({ matches: queries.map(() => false) }),
+    });
+
+    const sql = 'SELECT customer_gender FROM KibanaSampleDataEcommerce WHERE customer_gender = :gender AND taxful_total_price > :price LIMIT :n';
+
+    const lines: any[] = [];
+    const cubeSqlStream = () => new Writable({
+      write: (chunk, _, callback) => {
+        lines.push(...chunk.toString('utf-8').split('\n').filter((l: string) => l.trim()).map((l: string) => JSON.parse(l)));
+        callback();
+      },
+    });
+
+    try {
+      expect(await native.describeSqlParams(instance, sql, { foo: 'bar' })).toEqual({
+        params: [
+          { name: 'gender', type: 'string' },
+          { name: 'price', type: 'number' },
+          { name: 'n', type: 'number' },
+        ],
+      });
+      expect(await native.describeSqlParams(instance, 'SELEC 1', { foo: 'bar' })).toEqual({
+        error: expect.stringMatching(/Unable to parse/),
+      });
+
+      await native.execSql(instance, sql, cubeSqlStream(), { foo: 'bar' }, undefined, undefined, undefined, undefined, undefined, [
+        { name: 'gender', value: "it's female", type: 'string' },
+        { name: 'price', value: '10 * 2', type: 'expr' },
+        { name: 'n', value: 5, type: 'number' },
+      ]);
+      // The mocked load answers with an error; the request it received is what counts
+      expect(methods.sqlApiLoad.mock.calls[0][0].query).toMatchObject({
+        filters: [
+          { member: 'KibanaSampleDataEcommerce.customer_gender', operator: 'equals', values: ["it's female"] },
+          { member: 'KibanaSampleDataEcommerce.taxful_total_price', operator: 'gt', values: ['20'] },
+        ],
+        limit: 5,
+      });
+
+      lines.length = 0;
+      await native.execSql(instance, sql, cubeSqlStream(), { foo: 'bar' }, undefined, undefined, undefined, undefined, undefined, [
+        { name: 'gender', value: 'female', type: 'string' },
+        { name: 'price', value: '(SELECT 1)', type: 'expr' },
+      ]);
+      expect(lines.find((l) => l.error)?.error).toMatch(/Invalid value of parameter :price: a subquery is not allowed/);
+
+      lines.length = 0;
+      await native.execSql(instance, sql, cubeSqlStream(), { foo: 'bar' }, undefined, undefined, undefined, undefined, undefined, [
+        { name: 'gender', value: false, type: 'string' },
+      ]);
+      expect(lines.find((l) => l.error)?.error).toMatch(/Invalid value of parameter :gender: expected a string/);
+    } finally {
+      await native.shutdownInterface(instance, 'fast');
+    }
+  });
+});
+
+describe('security context argument of the native entry points', () => {
+  // The JS wrappers always pass a JSON string or null, so these call the
+  // native functions directly, the way an out-of-tree consumer could
+  const raw = native.loadNative();
+  let instance: native.SqlInterfaceInstance;
+
+  beforeAll(async () => {
+    instance = await native.registerInterface({
+      pgPort: 15556,
+      ...interfaceMethods(),
+      canSwitchUserForSession: (_payload: unknown) => true,
+      preAggregationMatch: async ({ queries }: any) => ({ matches: queries.map(() => false) }),
+    });
+  });
+
+  afterAll(async () => {
+    await native.shutdownInterface(instance, 'fast');
+  });
+
+  for (const [entryPoint, args] of [
+    ['rest4sql', (context: unknown) => [instance, 'SELECT 1', context]],
+    ['getSqlFilters', (context: unknown) => [instance, 'SELECT 1', context]],
+    ['addSqlFilters', (context: unknown) => [instance, 'SELECT 1', '[]', context]],
+    ['setSqlFilters', (context: unknown) => [instance, 'SELECT 1', '[]', context]],
+    ['deleteSqlFilters', (context: unknown) => [instance, 'SELECT 1', '[]', context]],
+    ['replaceSqlFilters', (context: unknown) => [instance, 'SELECT 1', '[]', '[]', context]],
+  ] as [string, (context: unknown) => unknown[]][]) {
+    it(`${entryPoint} refuses a security context that is not a JSON string`, () => {
+      expect(() => raw[entryPoint](...args(42))).toThrow('Security context must be a JSON string');
+      expect(() => raw[entryPoint](...args({ foo: 'bar' }))).toThrow('Security context must be a JSON string');
+      expect(() => raw[entryPoint](...args('{not json'))).toThrow('Security context is not valid JSON');
+    });
+
+    it(`${entryPoint} accepts a security context given as a JSON string`, async () => {
+      // Run under that context, each answers in band: `SELECT 1` has no rest
+      // query, and replace is given no filter to replace
+      const inBandErrors: Record<string, string> = {
+        rest4sql: 'can not be converted to rest query',
+        replaceSqlFilters: 'At least one filter to replace',
+      };
+      const response = await raw[entryPoint](...args('{"foo":"bar"}'));
+      expect(response).toEqual(entryPoint in inBandErrors
+        ? expect.objectContaining({ status: 'error', error: expect.stringContaining(inBandErrors[entryPoint]) })
+        : expect.objectContaining({ status: 'ok' }));
+    });
+  }
+
+  it('checks the security context before the filters', () => {
+    expect(() => raw.addSqlFilters(instance, 'SELECT 1', '{not json', 42))
+      .toThrow('Security context must be a JSON string');
+    expect(() => raw.replaceSqlFilters(instance, 'SELECT 1', '{not json', '[]', 42))
+      .toThrow('Security context must be a JSON string');
+  });
+
+  it('answers malformed filters in band when the security context is valid', async () => {
+    await expect(raw.addSqlFilters(instance, 'SELECT 1', '{not json', '{}')).resolves.toMatchObject({
+      status: 'error',
+      error: expect.stringContaining('Failed to parse filters'),
+    });
+    await expect(raw.replaceSqlFilters(instance, 'SELECT 1', '[]', '{not json', '{}')).resolves.toMatchObject({
+      status: 'error',
+      error: expect.stringContaining('Failed to parse new filters'),
+    });
   });
 });

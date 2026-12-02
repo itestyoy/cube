@@ -2,14 +2,13 @@ use crate::node_obj_deserializer::JsValueDeserializer;
 use crate::transport::MapCubeErrExt;
 use cubeorchestrator::query_message_parser::QueryResult;
 use cubeorchestrator::query_result_transform::{
-    DBResponsePrimitive, InternedKeyLookup, RequestResultData, RequestResultDataMulti,
-    TransformedData,
+    DBResponsePrimitive, RequestResultData, RequestResultDataMulti, TransformedData,
 };
 use cubeorchestrator::transport::{JsRawColumnarData, TransformDataRequest};
-use cubesql::compile::engine::df::scan::{ColumnarValueObject, FieldValue, ValueObject};
+use cubesql::compile::engine::df::scan::{ColumnarValueObject, FieldValue};
 use cubesql::CubeError;
 use neon::context::{Context, FunctionContext, ModuleContext};
-use neon::handle::Handle;
+use neon::handle::{Handle, Root};
 use neon::object::Object;
 use neon::prelude::{
     JsArray, JsArrayBuffer, JsBox, JsBuffer, JsFunction, JsObject, JsPromise, JsResult, JsString,
@@ -39,6 +38,7 @@ pub struct ResultWrapper {
     transformed_data: Option<TransformedData>,
     pub last_refresh_time: Option<String>,
     pub external: bool,
+    pub used_pre_aggregations: Option<serde_json::Value>,
 }
 
 impl ResultWrapper {
@@ -116,6 +116,7 @@ impl ResultWrapper {
             transformed_data: None,
             last_refresh_time: None,
             external: false,
+            used_pre_aggregations: None,
         })
     }
 
@@ -141,89 +142,6 @@ fn db_primitive_to_field_value(value: &DBResponsePrimitive) -> FieldValue<'_> {
             serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()),
         )),
         DBResponsePrimitive::Null => FieldValue::Null,
-    }
-}
-
-impl ValueObject for ResultWrapper {
-    fn len(&mut self) -> Result<usize, CubeError> {
-        if self.transformed_data.is_none() {
-            self.transform_result()?;
-        }
-
-        let data = self.transformed_data.as_ref().unwrap();
-
-        match data {
-            TransformedData::Compact {
-                members: _members,
-                dataset,
-            } => Ok(dataset.len()),
-            TransformedData::Columnar {
-                members: _members,
-                columns,
-            } => Ok(columns.first().map(|c| c.len()).unwrap_or(0)),
-            TransformedData::Vanilla(dataset) => Ok(dataset.len()),
-        }
-    }
-
-    fn get(&mut self, index: usize, field_name: &str) -> Result<FieldValue<'_>, CubeError> {
-        if self.transformed_data.is_none() {
-            self.transform_result()?;
-        }
-
-        let data = self.transformed_data.as_ref().unwrap();
-
-        let value = match data {
-            TransformedData::Compact { members, dataset } => {
-                let Some(row) = dataset.get(index) else {
-                    return Err(CubeError::internal(format!(
-                        "Unexpected response from Cube, can't get {} row",
-                        index
-                    )));
-                };
-
-                let Some(member_index) = members.iter().position(|m| m == field_name) else {
-                    // Missing field → NULL, matching `Vanilla` semantics below.
-                    return Ok(FieldValue::Null);
-                };
-
-                row.get(member_index).unwrap_or(&DBResponsePrimitive::Null)
-            }
-            TransformedData::Columnar { members, columns } => {
-                let Some(member_index) = members.iter().position(|m| m == field_name) else {
-                    // Missing field → NULL, matching `Vanilla` semantics below.
-                    return Ok(FieldValue::Null);
-                };
-
-                let Some(column) = columns.get(member_index) else {
-                    return Err(CubeError::internal(format!(
-                        "Unexpected response from Cube, missing column for '{}'",
-                        field_name
-                    )));
-                };
-
-                let Some(value) = column.get(index) else {
-                    return Err(CubeError::user(format!(
-                        "Unexpected response from Cube, can't get {} row",
-                        index
-                    )));
-                };
-
-                value
-            }
-            TransformedData::Vanilla(dataset) => {
-                let Some(row) = dataset.get(index) else {
-                    return Err(CubeError::internal(format!(
-                        "Unexpected response from Cube, can't get {} row",
-                        index
-                    )));
-                };
-
-                row.get(&InternedKeyLookup::new(field_name))
-                    .unwrap_or(&DBResponsePrimitive::Null)
-            }
-        };
-
-        Ok(db_primitive_to_field_value(value))
     }
 }
 
@@ -319,15 +237,62 @@ fn extract_query_result(
     }
 }
 
+/// Zero-copy view of a JS `Buffer` that keeps it rooted.
+struct JsBufferView {
+    root: Root<JsBuffer>,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `ptr` is only read, and the `Root` keeps its backing store alive; GC never moves
+// ArrayBuffer backing stores.
+unsafe impl Send for JsBufferView {}
+
+impl JsBufferView {
+    fn new<'a, C: Context<'a>>(cx: &mut C, buffer: Handle<'a, JsBuffer>) -> Self {
+        let slice = buffer.as_slice(cx);
+        let (ptr, len) = (slice.as_ptr(), slice.len());
+
+        Self {
+            root: buffer.root(cx),
+            ptr,
+            len,
+        }
+    }
+
+    /// # Safety
+    /// JS must not mutate, detach or transfer the buffer while the slice is in use.
+    unsafe fn as_slice(&self) -> &[u8] {
+        // N-API may return null for an empty buffer.
+        if self.len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(self.ptr, self.len)
+        }
+    }
+
+    fn release<'a, C: Context<'a>>(self, cx: &mut C) {
+        self.root.drop(cx);
+    }
+}
+
 pub fn parse_cubestore_result_message(mut cx: FunctionContext) -> JsResult<JsPromise> {
     let msg = cx.argument::<JsBuffer>(0)?;
-    let msg_data = msg.as_slice(&cx).to_vec();
+    let msg = JsBufferView::new(&mut cx, msg);
 
     let promise = cx
-        .task(move || QueryResult::from_cubestore_fb(&msg_data))
-        .promise(move |mut cx, res| match res {
-            Ok(result) => Ok(cx.boxed(Arc::new(result))),
-            Err(err) => cx.throw_error(err.to_string()),
+        .task(move || {
+            // SAFETY: JS doesn't mutate the message until the promise settles.
+            let res = QueryResult::from_cubestore_fb(unsafe { msg.as_slice() });
+            (msg, res)
+        })
+        .promise(move |mut cx, (msg, res)| {
+            msg.release(&mut cx);
+
+            match res {
+                Ok(result) => Ok(cx.boxed(Arc::new(result))),
+                Err(err) => cx.throw_error(err.to_string()),
+            }
         });
 
     Ok(promise)
@@ -336,7 +301,7 @@ pub fn parse_cubestore_result_message(mut cx: FunctionContext) -> JsResult<JsPro
 pub fn get_cubestore_result(mut cx: FunctionContext) -> JsResult<JsValue> {
     let result = cx.argument::<JsBox<Arc<QueryResult>>>(0)?;
 
-    let js_array = cx.execute_scoped(|mut cx| {
+    let js_array = cx.compute_scoped(|mut cx| {
         let js_keys: Vec<Handle<JsString>> =
             result.members().iter().map(|k| cx.string(k)).collect();
 
@@ -348,11 +313,11 @@ pub fn get_cubestore_result(mut cx: FunctionContext) -> JsResult<JsValue> {
         let js_array = JsArray::new(&mut cx, row_count);
 
         for row_idx in 0..row_count {
-            let js_row = cx.execute_scoped(|mut cx| {
+            let js_row = cx.compute_scoped(|mut cx| {
                 let js_row = JsObject::new(&mut cx);
 
-                for (col_idx, js_key) in js_keys.iter().enumerate() {
-                    let value = &columns[col_idx][row_idx];
+                for (js_key, column) in js_keys.iter().zip(columns.iter()) {
+                    let value = &column[row_idx];
                     let js_value: Handle<'_, JsValue> = match value {
                         DBResponsePrimitive::Null => cx.null().upcast(),
                         // For compatibility, we convert all primitives to strings

@@ -16,22 +16,24 @@ use super::information_schema::postgres::{
     InfoSchemaRoleTableGrantsProvider as PostgresInfoSchemaRoleTableGrantsProvider,
     InfoSchemaSqlImplementationInfoProvider as PostgresInfoSchemaSqlImplementationInfoProvider,
     InfoSchemaSqlSizingProvider as PostgresInfoSchemaSqlSizingProvider,
-    InfoSchemaTestingBlockingProvider, InfoSchemaTestingDatasetProvider, PgCatalogAmProvider,
-    PgCatalogAttrdefProvider, PgCatalogAttributeProvider, PgCatalogAuthMembersProvider,
+    InfoSchemaTestingBlockingProvider, InfoSchemaTestingDatasetProvider,
+    InfoSchemaTestingPanicProvider, PgCatalogAmProvider, PgCatalogAttrdefProvider,
+    PgCatalogAttributeProvider, PgCatalogAuthMembersProvider,
     PgCatalogAvailableExtensionVersionsProvider, PgCatalogCastProvider, PgCatalogClassProvider,
     PgCatalogCollationProvider, PgCatalogConstraintProvider, PgCatalogDatabaseProvider,
     PgCatalogDependProvider, PgCatalogDescriptionProvider, PgCatalogEnumProvider,
     PgCatalogEventTriggerProvider, PgCatalogExtensionProvider, PgCatalogForeignDataWrapperProvider,
     PgCatalogForeignServerProvider, PgCatalogForeignTableProvider, PgCatalogIndexProvider,
     PgCatalogInheritsProvider, PgCatalogLanguageProvider, PgCatalogLocksProvider,
-    PgCatalogMatviewsProvider, PgCatalogNamespaceProvider, PgCatalogOperatorProvider,
-    PgCatalogPartitionedTableProvider, PgCatalogProcProvider, PgCatalogRangeProvider,
-    PgCatalogRewriteProvider, PgCatalogRolesProvider, PgCatalogSequenceProvider,
-    PgCatalogSettingsProvider, PgCatalogShdescriptionProvider, PgCatalogStatActivityProvider,
-    PgCatalogStatUserTablesProvider, PgCatalogStatioUserTablesProvider, PgCatalogStatsProvider,
-    PgCatalogTableProvider, PgCatalogTablespaceProvider, PgCatalogTimezoneAbbrevsProvider,
-    PgCatalogTimezoneNamesProvider, PgCatalogTypeProvider, PgCatalogUserMappingProvider,
-    PgCatalogUserProvider, PgCatalogViewsProvider, PgPreparedStatementsProvider,
+    PgCatalogMatviewsProvider, PgCatalogNamespaceProvider, PgCatalogOpclassProvider,
+    PgCatalogOperatorProvider, PgCatalogPartitionedTableProvider, PgCatalogProcProvider,
+    PgCatalogRangeProvider, PgCatalogRewriteProvider, PgCatalogRolesProvider,
+    PgCatalogSequenceProvider, PgCatalogSettingsProvider, PgCatalogShdescriptionProvider,
+    PgCatalogStatActivityProvider, PgCatalogStatUserTablesProvider,
+    PgCatalogStatioUserTablesProvider, PgCatalogStatsProvider, PgCatalogTableProvider,
+    PgCatalogTablespaceProvider, PgCatalogTimezoneAbbrevsProvider, PgCatalogTimezoneNamesProvider,
+    PgCatalogTypeProvider, PgCatalogUserMappingProvider, PgCatalogUserProvider,
+    PgCatalogViewsProvider, PgPreparedStatementsProvider,
 };
 use crate::{
     compile::{
@@ -171,6 +173,8 @@ impl DatabaseProtocol {
             "pg_catalog.pg_cast".to_string()
         } else if let Some(_) = any.downcast_ref::<PgCatalogForeignTableProvider>() {
             "pg_catalog.pg_foreign_table".to_string()
+        } else if let Some(_) = any.downcast_ref::<PgCatalogOpclassProvider>() {
+            "pg_catalog.pg_opclass".to_string()
         } else if let Some(_) = any.downcast_ref::<PgCatalogOperatorProvider>() {
             "pg_catalog.pg_operator".to_string()
         } else if let Some(_) = any.downcast_ref::<PgCatalogRewriteProvider>() {
@@ -201,6 +205,8 @@ impl DatabaseProtocol {
             "information_schema.testing_dataset".to_string()
         } else if let Some(_) = any.downcast_ref::<InfoSchemaTestingBlockingProvider>() {
             "information_schema.testing_blocking".to_string()
+        } else if let Some(_) = any.downcast_ref::<InfoSchemaTestingPanicProvider>() {
+            "information_schema.testing_panic".to_string()
         } else {
             return Err(CubeError::internal(format!(
                 "Unknown table provider with schema: {:?}",
@@ -355,6 +361,8 @@ impl DatabaseProtocol {
                 "testing_blocking" => {
                     return Some(Arc::new(InfoSchemaTestingBlockingProvider::new()))
                 }
+                #[cfg(debug_assertions)]
+                "testing_panic" => return Some(Arc::new(InfoSchemaTestingPanicProvider::new())),
                 _ => return None,
             },
             "pg_catalog" => match table.as_str() {
@@ -414,6 +422,7 @@ impl DatabaseProtocol {
                 "pg_stat_activity" => {
                     return Some(Arc::new(PgCatalogStatActivityProvider::new(
                         context.sessions.clone(),
+                        context.session_state.clone(),
                     )))
                 }
                 "pg_statio_user_tables" => {
@@ -465,6 +474,7 @@ impl DatabaseProtocol {
                 "pg_language" => return Some(Arc::new(PgCatalogLanguageProvider::new())),
                 "pg_cast" => return Some(Arc::new(PgCatalogCastProvider::new())),
                 "pg_foreign_table" => return Some(Arc::new(PgCatalogForeignTableProvider::new())),
+                "pg_opclass" => return Some(Arc::new(PgCatalogOpclassProvider::new())),
                 "pg_operator" => return Some(Arc::new(PgCatalogOperatorProvider::new())),
                 "pg_rewrite" => return Some(Arc::new(PgCatalogRewriteProvider::new())),
                 "pg_external_schema" => {

@@ -5,6 +5,7 @@ import { Writable } from 'stream';
 import type { Request as ExpressRequest } from 'express';
 import { CacheMode } from '@cubejs-backend/shared';
 import { NativeQueryResultRef, ResultWrapper } from './ResultWrapper';
+import { ColumnarChunkBuilder } from './ColumnarChunkBuilder';
 
 export * from './ResultWrapper';
 
@@ -75,6 +76,21 @@ export interface SqlPayload {
   query: any,
   memberToAlias: Record<string, string>,
   expressionParams: string[],
+  /** When false, the SQL may read a Cube Store pre-aggregation; cubesql allows it when it
+   * can render the SQL on top in the Cube Store dialect */
+  disableExternalPreAggregations?: boolean,
+}
+
+export interface PreAggregationMatchPayload {
+  request: Request<LoadRequestMeta>,
+  session: SessionContext,
+  /** Cube queries the rewrite plans to read from a pre-aggregation */
+  queries: any[],
+}
+
+export interface PreAggregationMatchResponse {
+  /** For each query, in order: whether a Cube Store pre-aggregation would serve it */
+  matches: boolean[],
 }
 
 export interface SqlApiLoadPayload {
@@ -83,6 +99,10 @@ export interface SqlApiLoadPayload {
   query: any;
   queryKey: any;
   sqlQuery: any;
+  /** `sqlQuery` reads Cube Store pre-aggregations, so it runs on Cube Store */
+  external?: boolean;
+  /** Descriptions of the pre-aggregations `sqlQuery` reads, from the `sql` calls it was built on */
+  preAggregations?: any[];
   streaming: boolean;
   cacheMode: CacheMode;
 }
@@ -111,6 +131,7 @@ export type SQLInterfaceOptions = {
   checkAuth: (payload: CheckAuthPayload) => CheckAuthResponse | Promise<CheckAuthResponse>,
   checkSqlAuth: (payload: CheckSQLAuthPayload) => CheckSQLAuthResponse | Promise<CheckSQLAuthResponse>,
   sql: (payload: SqlPayload) => unknown | Promise<unknown>,
+  preAggregationMatch: (payload: PreAggregationMatchPayload) => unknown | Promise<unknown>,
   meta: (payload: MetaPayload) => unknown | Promise<unknown>,
   stream: (payload: LoadPayload) => unknown | Promise<unknown>,
   sqlApiLoad: (payload: SqlApiLoadPayload) => unknown | Promise<unknown>,
@@ -119,6 +140,9 @@ export type SQLInterfaceOptions = {
   canSwitchUserForSession: (payload: CanSwitchUserPayload) => unknown | Promise<unknown>,
   // gateway options
   gatewayPort?: number,
+  /** Development mode as server-core resolved it; the native side can only read
+   * CUBEJS_DEV_MODE, which CreateOptions.devServer overrides */
+  devServer?: boolean,
 };
 
 export interface TransformConfig {
@@ -150,7 +174,7 @@ export type DBResponsePrimitive =
 // TODO type this better, to make it proper disjoint union
 export type Sql4SqlOk = {
   sql: string,
-    values: Array<string | null>,
+  values: Array<string | null>,
 };
 export type Sql4SqlError = { error: string };
 export type Sql4SqlCommon = {
@@ -164,8 +188,23 @@ export type Sql4SqlCommon = {
 export type Sql4SqlResponse = Sql4SqlCommon & (Sql4SqlOk | Sql4SqlError);
 
 export type QueryConvertResponse = {
-  status: string;
+  status: 'ok' | 'error';
   query: any;
+  error?: string;
+};
+
+export type SqlFilterItem = {
+  member?: string;
+  operator?: string;
+  values?: string[];
+  and?: SqlFilterItem[];
+  or?: SqlFilterItem[];
+};
+
+export type SqlFiltersResponse = {
+  status: 'ok' | 'error';
+  sql?: string;
+  filters?: SqlFilterItem[];
   error?: string;
 };
 
@@ -216,6 +255,7 @@ function wrapNativeFunctionWithChannelCallback(
           e,
         });
       }
+
       try {
         channel.reject(e.message || 'Unknown JS exception');
       } catch (rejectErr: unknown) {
@@ -250,6 +290,7 @@ function wrapRawNativeFunctionWithChannelCallback(
           e,
         });
       }
+
       try {
         channel.reject(e.message || e.toString());
       } catch (error) {
@@ -280,22 +321,23 @@ function wrapNativeFunctionWithStream(
   );
   return async (extra: any, writerOrChannel: any) => {
     let response: any;
+
     try {
       response = await fn(JSON.parse(extra));
       if (response && response.stream) {
         writerOrChannel.start();
 
-        let chunkBuffer: any[] = [];
+        const chunkBuilder = new ColumnarChunkBuilder(chunkLength);
         const writable = new Writable({
           objectMode: true,
           highWaterMark: chunkLength,
           write(row: any, encoding: BufferEncoding, callback: (error?: (Error | null)) => void) {
-            chunkBuffer.push(row);
-            if (chunkBuffer.length < chunkLength) {
+            chunkBuilder.push(row);
+            if (chunkBuilder.count() < chunkLength) {
               callback(null);
             } else {
-              const toSend = chunkBuffer;
-              chunkBuffer = [];
+              const toSend = chunkBuilder.toBuffer();
+              chunkBuilder.reset();
               writerOrChannel.chunk(toSend, callback);
             }
           },
@@ -307,9 +349,9 @@ function wrapNativeFunctionWithStream(
                 writerOrChannel.end(callback);
               }
             };
-            if (chunkBuffer.length > 0) {
-              const toSend = chunkBuffer;
-              chunkBuffer = [];
+            if (!chunkBuilder.isEmpty()) {
+              const toSend = chunkBuilder.toBuffer();
+              chunkBuilder.reset();
               writerOrChannel.chunk(toSend, end);
             } else {
               end(null);
@@ -376,6 +418,12 @@ export const isFallbackBuild = (): boolean => {
   return native.isFallbackBuild();
 };
 
+/** The statement with its string literals replaced by 'redacted', as cubesql logs it. */
+export const redactSqlLiterals = (sql: string): string => {
+  const native = loadNative();
+  return native.redactSqlLiterals(sql);
+};
+
 export type SqlInterfaceInstance = { __typename: 'sqlinterfaceinstance' };
 
 export const registerInterface = async (options: SQLInterfaceOptions): Promise<SqlInterfaceInstance> => {
@@ -415,6 +463,10 @@ export const registerInterface = async (options: SQLInterfaceOptions): Promise<S
     throw new Error('options.sql must be a function');
   }
 
+  if (typeof options.preAggregationMatch !== 'function') {
+    throw new Error('options.preAggregationMatch must be a function');
+  }
+
   const native = loadNative();
   return native.registerInterface({
     ...options,
@@ -422,6 +474,7 @@ export const registerInterface = async (options: SQLInterfaceOptions): Promise<S
     checkAuth: wrapNativeFunctionWithChannelCallback(options.checkAuth),
     checkSqlAuth: wrapNativeFunctionWithChannelCallback(options.checkSqlAuth),
     sql: wrapNativeFunctionWithChannelCallback(options.sql),
+    preAggregationMatch: wrapNativeFunctionWithChannelCallback(options.preAggregationMatch),
     meta: wrapNativeFunctionWithChannelCallback(options.meta),
     stream: wrapNativeFunctionWithStream(options.stream),
     sqlApiLoad: wrapNativeFunctionWithStream(options.sqlApiLoad),
@@ -439,10 +492,60 @@ export const shutdownInterface = async (instance: SqlInterfaceInstance, shutdown
   await native.shutdownInterface(instance, shutdownMode);
 };
 
-export const execSql = async (instance: SqlInterfaceInstance, sqlQuery: string, stream: any, securityContext?: any, cacheMode: CacheMode = 'stale-if-slow', timezone?: string, throwContinueWait?: boolean, requestId?: string): Promise<void> => {
+export interface SqlResponseStream {
+  write(chunk: Buffer): boolean;
+  end(chunk?: Buffer): unknown;
+  on(event: 'close' | 'drain', listener: () => void): unknown;
+}
+
+/**
+ * Layout of the `data` chunks of a `/v1/cubesql` response: `default` sends
+ * rows (`[[row0], [row1], ...]`), `columnar` sends one array per schema column
+ * (`[[col0], [col1], ...]`).
+ */
+export type SqlResponseFormat = 'default' | 'columnar';
+
+/**
+ * Type of a SQL API parameter value: an `expr` is SQL, any other type is a literal.
+ */
+export type SqlParamValueType = 'number' | 'string' | 'time' | 'boolean' | 'expr';
+
+/**
+ * Value of a `:name` parameter of a SQL API query, e.g.
+ * `{ name: 'status', value: 'shipped', type: 'string' }`; `null` is SQL `NULL` whatever the type.
+ */
+export interface SqlParam {
+  name: string;
+  value: string | number | boolean | null;
+  type: SqlParamValueType;
+}
+
+export type SqlParams = SqlParam[];
+
+export const execSql = async (instance: SqlInterfaceInstance, sqlQuery: string, stream: SqlResponseStream, securityContext?: any, cacheMode: CacheMode = 'stale-if-slow', timezone?: string, throwContinueWait?: boolean, requestId?: string, responseFormat?: SqlResponseFormat, params?: SqlParams): Promise<void> => {
   const native = loadNative();
 
-  await native.execSql(instance, sqlQuery, stream, securityContext ? JSON.stringify(securityContext) : null, cacheMode, timezone, throwContinueWait, requestId);
+  await native.execSql(instance, sqlQuery, stream, securityContext ? JSON.stringify(securityContext) : null, cacheMode, timezone, throwContinueWait, requestId, responseFormat, params ? JSON.stringify(params) : null);
+};
+
+/** Cube type of a parameter; `unknown` when nothing around it implies a simple one. */
+export type SqlParamType = 'number' | 'string' | 'time' | 'boolean' | 'unknown';
+
+export interface SqlParamDescription {
+  name: string;
+  type: SqlParamType;
+}
+
+export type SqlParamsResponse = { params: SqlParamDescription[] } | { error: string };
+
+/**
+ * The `:name` parameters of a SQL API query in the order they first appear, each with
+ * the type its surroundings expect, or `{ error }` when the query is invalid.
+ */
+export const describeSqlParams = async (instance: SqlInterfaceInstance, sqlQuery: string, securityContext?: unknown): Promise<SqlParamsResponse> => {
+  const native = loadNative();
+
+  return native.describeSqlParams(instance, sqlQuery, securityContext ? JSON.stringify(securityContext) : null);
 };
 
 // TODO parse result from native code
@@ -458,14 +561,98 @@ export const rest4sql = async (instance: SqlInterfaceInstance, sqlQuery: string,
   return native.rest4sql(instance, sqlQuery, securityContext ? JSON.stringify(securityContext) : null);
 };
 
-export const buildSqlAndParams = (cubeEvaluator: any): any[] => {
+export const getSqlFilters = async (instance: SqlInterfaceInstance, sqlQuery: string, securityContext?: unknown): Promise<SqlFiltersResponse> => {
   const native = loadNative();
-  return native.buildSqlAndParams(cubeEvaluator);
+
+  return native.getSqlFilters(instance, sqlQuery, securityContext ? JSON.stringify(securityContext) : null);
+};
+
+export const addSqlFilters = async (instance: SqlInterfaceInstance, sqlQuery: string, filters: SqlFilterItem[], securityContext?: unknown): Promise<SqlFiltersResponse> => {
+  const native = loadNative();
+
+  return native.addSqlFilters(instance, sqlQuery, JSON.stringify(filters), securityContext ? JSON.stringify(securityContext) : null);
+};
+
+export const setSqlFilters = async (instance: SqlInterfaceInstance, sqlQuery: string, filters: SqlFilterItem[], securityContext?: unknown): Promise<SqlFiltersResponse> => {
+  const native = loadNative();
+
+  return native.setSqlFilters(instance, sqlQuery, JSON.stringify(filters), securityContext ? JSON.stringify(securityContext) : null);
+};
+
+export const deleteSqlFilters = async (instance: SqlInterfaceInstance, sqlQuery: string, filters: SqlFilterItem[], securityContext?: unknown): Promise<SqlFiltersResponse> => {
+  const native = loadNative();
+
+  return native.deleteSqlFilters(instance, sqlQuery, JSON.stringify(filters), securityContext ? JSON.stringify(securityContext) : null);
+};
+
+export const replaceSqlFilters = async (instance: SqlInterfaceInstance, sqlQuery: string, oldFilters: SqlFilterItem[], newFilters: SqlFilterItem[], securityContext?: unknown): Promise<SqlFiltersResponse> => {
+  const native = loadNative();
+
+  return native.replaceSqlFilters(instance, sqlQuery, JSON.stringify(oldFilters), JSON.stringify(newFilters), securityContext ? JSON.stringify(securityContext) : null);
+};
+
+/**
+ * Native planner state shared by the queries against one compiled data model,
+ * such as the compiled SQL templates of each dialect. Opaque on the JS side.
+ */
+export type ModelContext = { readonly __brand: 'ModelContext' };
+
+export const newModelContext = (): ModelContext => loadNative().newModelContext();
+
+/**
+ * Mirrors `BaseQueryOptions` in `cubesqlplanner/src/cube_bridge/base_query_options.rs`. Nested
+ * structures and schema-compiler objects are `unknown`: the planner validates them on deserialization.
+ */
+export type NativeQueryOptions = {
+  /** Member names or member expression definitions. */
+  measures?: (string | object)[];
+  dimensions?: (string | object)[];
+  segments?: (string | object)[];
+  timeDimensions?: unknown[];
+  timezone?: string;
+  filters?: unknown[];
+  order?: unknown[];
+  limit?: string | null;
+  rowLimit?: string | null;
+  offset?: string | null;
+  ungrouped?: boolean;
+  exportAnnotatedSql: boolean;
+  preAggregationQuery?: boolean;
+  preAggregationsMatchOnly?: boolean;
+  useOriginalSqlPreAggregationsInPreAggregation?: boolean;
+  totalQuery?: boolean;
+  cubestoreSupportMultistage?: boolean;
+  multiStageLeafMerge?: boolean;
+  multiStageScanSharing?: boolean;
+  cubestoreUnionFullKeyAggregate?: boolean;
+  unionFullKeyAggregate?: boolean;
+  maxMultiStageDepth?: number;
+  maxMultiStageStages?: number;
+  maxMemberResolutionDepth?: number;
+  disableExternalPreAggregations: boolean;
+  preAggregationId?: string | null;
+  convertTzForRawTimeDimension?: boolean;
+  maskedMembers?: unknown[];
+  memberToAlias?: Record<string, string>;
+  /** The data source whose dialect builds the query: its compiled templates are cached under it. `null` doesn't cache. */
+  dataSource?: string | null;
+  joinHints?: (string | string[])[];
+  subqueryJoins?: unknown[];
+  cubeEvaluator: unknown;
+  baseTools: unknown;
+  joinGraph: unknown;
+  securityContext: unknown;
+};
+
+export const buildSqlAndParams = (queryOptions: NativeQueryOptions, modelContext: ModelContext): any[] => {
+  const native = loadNative();
+  return native.buildSqlAndParams(queryOptions, modelContext);
 };
 
 export type ResultRow = Record<string, string>;
 
-export const parseCubestoreResultMessage = async (message: ArrayBuffer): Promise<ResultWrapper> => {
+/** Read without copying: don't mutate, detach or transfer `message` until the promise settles. */
+export const parseCubestoreResultMessage = async (message: Readonly<Buffer>): Promise<ResultWrapper> => {
   const native = loadNative();
 
   const msg = await native.parseCubestoreResultMessage(message) as NativeQueryResultRef;
@@ -529,7 +716,7 @@ export const transpileYaml = async (transpileRequests: TransformConfig[]): Promi
 export interface PyConfiguration {
   repositoryFactory?: (ctx: unknown) => Promise<unknown>,
   logger?: (msg: string, params: Record<string, any>) => void,
-  checkAuth?: (req: unknown, authorization: string) => Promise<{ 'security_context'?: unknown }>
+  checkAuth?: (req: unknown, authorization: string) => Promise<{ security_context?: unknown }>
   extendContext?: (req: unknown) => Promise<unknown>
   queryRewrite?: (query: unknown, ctx: unknown) => Promise<unknown>
   contextToApiScopes?: () => Promise<string[]>

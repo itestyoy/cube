@@ -43,7 +43,10 @@ use chrono::{
 use cubeclient::models::V1CubeMeta;
 use datafusion::{
     arrow::{
-        array::{Date32Array, Date64Array, TimestampNanosecondArray},
+        array::{
+            Date32Array, Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+            TimestampNanosecondArray, TimestampSecondArray,
+        },
         datatypes::{DataType, IntervalDayTimeType},
     },
     logical_plan::{Column, Expr, Operator},
@@ -163,8 +166,10 @@ impl RewriteRules for FilterRules {
                         "?members",
                         "?filters",
                         "?order",
-                        "?limit",
-                        "?offset",
+                        // Filter(CubeScan(limit, offset)) filters the limited rows, while
+                        // CubeScan(filters, limit, offset) would limit the filtered rows
+                        "CubeScanLimit:None",
+                        "CubeScanOffset:None",
                         "?split",
                         "?can_pushdown_join",
                         "?wrapped",
@@ -177,8 +182,8 @@ impl RewriteRules for FilterRules {
                     "?members",
                     cube_scan_filters("?filters", filter_simplify_push_down_replacer("?expr")),
                     "?order",
-                    "?limit",
-                    "?offset",
+                    "CubeScanLimit:None",
+                    "CubeScanOffset:None",
                     "?split",
                     "?can_pushdown_join",
                     "?wrapped",
@@ -2672,22 +2677,6 @@ impl RewriteRules for FilterRules {
                 cube_scan_filters("?tail", filter_op_filters("?left", "?right")),
                 cube_scan_filters("?tail", cube_scan_filters("?left", "?right")),
             ),
-            rewrite(
-                "filter-flatten-op-left",
-                filter_op(
-                    filter_op_filters(filter_op("?filters", "?op"), "?tail"),
-                    "?op",
-                ),
-                filter_op(filter_op_filters("?filters", "?tail"), "?op"),
-            ),
-            rewrite(
-                "filter-flatten-op-right",
-                filter_op(
-                    filter_op_filters("?tail", filter_op("?filters", "?op")),
-                    "?op",
-                ),
-                filter_op(filter_op_filters("?tail", "?filters"), "?op"),
-            ),
             transforming_rewrite(
                 "filter-flatten-empty-filter-op-left",
                 filter_op(
@@ -2843,16 +2832,13 @@ impl RewriteRules for FilterRules {
                             vec![literal_string("day"), column_expr("?column")],
                         ),
                         "?op",
-                        udf_expr(
-                            "to_date",
-                            vec![literal_expr("?literal"), literal_string("yyyy-MM-dd")],
-                        ),
+                        literal_expr("?timestamp"),
                     ),
                     "?alias_to_cube",
                     "?members",
                     "?filter_aliases",
                 ),
-                self.transform_date_column_compare_date_str("?op", "?literal"),
+                self.transform_date_column_compare_date_str("?op", "?literal", "?timestamp"),
             ),
             rewrite(
                 "filter-domo-date-column-between",
@@ -2888,33 +2874,19 @@ impl RewriteRules for FilterRules {
                 ),
                 filter_replacer(
                     binary_expr(
-                        binary_expr(
-                            column_expr("?column"),
-                            "<",
-                            udf_expr(
-                                "to_date",
-                                vec![literal_expr("?literal"), literal_string("yyyy-MM-dd")],
-                            ),
-                        ),
+                        binary_expr(column_expr("?column"), "<", literal_expr("?day_start")),
                         "OR",
                         binary_expr(
                             column_expr("?column"),
                             ">=",
-                            binary_expr(
-                                udf_expr(
-                                    "to_date",
-                                    vec![literal_expr("?literal"), literal_string("yyyy-MM-dd")],
-                                ),
-                                "+",
-                                literal_expr("?one_day"),
-                            ),
+                            literal_expr("?next_day_start"),
                         ),
                     ),
                     "?alias_to_cube",
                     "?members",
                     "?filter_aliases",
                 ),
-                self.transform_not_column_equals_date("?literal", "?one_day"),
+                self.transform_not_column_equals_date("?literal", "?day_start", "?next_day_start"),
             ),
             rewrite(
                 "filter-tableau-case-when-not-null",
@@ -3652,9 +3624,12 @@ impl FilterRules {
             let Some(right_columns) = &egraph[subst[right_var]].data.referenced_expr else {
                 return false;
             };
+            // A chain of ORs references the same columns over and over
+            let mut seen = HashSet::new();
             let columns = left_columns
                 .iter()
                 .chain(right_columns.iter())
+                .filter(|column| seen.insert(*column))
                 .cloned()
                 .collect::<Vec<_>>();
 
@@ -3690,7 +3665,7 @@ impl FilterRules {
                 }
                 if has_dimensions && has_measures {
                     // This filter references both measure and dimension in a single OR
-                    // It is not supported by Cube.js
+                    // It is not supported by Cube
                     return false;
                 }
             }
@@ -3873,6 +3848,9 @@ impl FilterRules {
                                             vec![Decimal::new(*value).to_string(*scale)]
                                         }
                                         ScalarValue::TimestampNanosecond(_, _)
+                                        | ScalarValue::TimestampMicrosecond(_, _)
+                                        | ScalarValue::TimestampMillisecond(_, _)
+                                        | ScalarValue::TimestampSecond(_, _)
                                         | ScalarValue::Date32(_)
                                         | ScalarValue::Date64(_) => {
                                             if let Ok(Some(timestamp)) =
@@ -4776,6 +4754,9 @@ impl FilterRules {
                 Decimal::new(*value).to_string(*scale)
             }
             ScalarValue::TimestampNanosecond(_, _)
+            | ScalarValue::TimestampMicrosecond(_, _)
+            | ScalarValue::TimestampMillisecond(_, _)
+            | ScalarValue::TimestampSecond(_, _)
             | ScalarValue::Date32(_)
             | ScalarValue::Date64(_) => {
                 if let Some(timestamp) = Self::scalar_to_native_datetime(literal)? {
@@ -4796,13 +4777,32 @@ impl FilterRules {
         literal: &ScalarValue,
     ) -> Result<Option<NaiveDateTime>, &'static str> {
         Ok(match literal {
+            // Plan normalization folds a date too far out for nanoseconds (`9999-12-31`) to a
+            // millisecond timestamp, so the coarser units are accepted here as well.
             ScalarValue::TimestampNanosecond(_, _)
+            | ScalarValue::TimestampMicrosecond(_, _)
+            | ScalarValue::TimestampMillisecond(_, _)
+            | ScalarValue::TimestampSecond(_, _)
             | ScalarValue::Date32(_)
             | ScalarValue::Date64(_) => {
+                // `value_as_datetime` ignores validity, so a NULL would read as the epoch.
+                if literal.is_null() {
+                    return Ok(None);
+                }
                 let array = literal.to_array();
                 let timestamp = if let Some(array) =
                     array.as_any().downcast_ref::<TimestampNanosecondArray>()
                 {
+                    array.value_as_datetime(0)
+                } else if let Some(array) =
+                    array.as_any().downcast_ref::<TimestampMicrosecondArray>()
+                {
+                    array.value_as_datetime(0)
+                } else if let Some(array) =
+                    array.as_any().downcast_ref::<TimestampMillisecondArray>()
+                {
+                    array.value_as_datetime(0)
+                } else if let Some(array) = array.as_any().downcast_ref::<TimestampSecondArray>() {
                     array.value_as_datetime(0)
                 } else if let Some(array) = array.as_any().downcast_ref::<Date32Array>() {
                     array.value_as_datetime(0)
@@ -5303,7 +5303,9 @@ impl FilterRules {
                                     utils::granularity_str_to_interval("min_unit")
                                 }
                                 Operator::Gt | Operator::LtEq => {
-                                    Some(ScalarValue::IntervalDayTime(Some(0)))
+                                    Some(ScalarValue::IntervalDayTime(Some(
+                                        IntervalDayTimeType::make_value(0, 0),
+                                    )))
                                 }
                                 _ => None,
                             },
@@ -5367,23 +5369,16 @@ impl FilterRules {
                 return false;
             };
 
-            let (Some(start_date), Some(end_date)) = (
-                start_date.and_utc().timestamp_nanos_opt(),
-                end_date.and_utc().timestamp_nanos_opt(),
-            ) else {
-                return false;
-            };
-
             subst.insert(
                 start_date_var,
                 egraph.add(LogicalPlanLanguage::LiteralExprValue(LiteralExprValue(
-                    ScalarValue::TimestampNanosecond(Some(start_date), None),
+                    Self::naive_datetime_to_timestamp_literal(start_date),
                 ))),
             );
             subst.insert(
                 end_date_var,
                 egraph.add(LogicalPlanLanguage::LiteralExprValue(LiteralExprValue(
-                    ScalarValue::TimestampNanosecond(Some(end_date), None),
+                    Self::naive_datetime_to_timestamp_literal(end_date),
                 ))),
             );
             true
@@ -5953,13 +5948,24 @@ impl FilterRules {
         }
     }
 
+    /// Converts a date/time literal to a datetime. String literals are parsed with Cube's date
+    /// parser to also support date-only strings (e.g. `'2019-01-01'`).
+    fn filter_scalar_to_naive_datetime(literal: &ScalarValue) -> Option<NaiveDateTime> {
+        match literal {
+            ScalarValue::Utf8(Some(value)) => parse_date_str(value).ok(),
+            _ => Self::scalar_to_native_datetime(literal).ok()?,
+        }
+    }
+
     fn transform_date_column_compare_date_str(
         &self,
         op_var: &'static str,
         literal_var: &'static str,
+        timestamp_var: &'static str,
     ) -> impl Fn(&mut CubeEGraph, &mut Subst) -> bool {
         let op_var = var!(op_var);
         let literal_var = var!(literal_var);
+        let timestamp_var = var!(timestamp_var);
         move |egraph, subst| {
             for op in var_iter!(egraph[subst[op_var]], BinaryExprOp) {
                 match op {
@@ -5972,9 +5978,17 @@ impl FilterRules {
                 };
 
                 for literal in var_iter!(egraph[subst[literal_var]], LiteralExprValue) {
-                    if let ScalarValue::Utf8(_) = literal {
-                        return true;
-                    }
+                    let Some(timestamp) = Self::filter_scalar_to_naive_datetime(literal) else {
+                        continue;
+                    };
+
+                    subst.insert(
+                        timestamp_var,
+                        egraph.add(LogicalPlanLanguage::LiteralExprValue(LiteralExprValue(
+                            Self::naive_datetime_to_timestamp_literal(timestamp),
+                        ))),
+                    );
+                    return true;
                 }
             }
 
@@ -5985,23 +5999,39 @@ impl FilterRules {
     fn transform_not_column_equals_date(
         &self,
         literal_var: &'static str,
-        one_day_var: &'static str,
+        day_start_var: &'static str,
+        next_day_start_var: &'static str,
     ) -> impl Fn(&mut CubeEGraph, &mut Subst) -> bool {
         let literal_var = var!(literal_var);
-        let one_day_var = var!(one_day_var);
+        let day_start_var = var!(day_start_var);
+        let next_day_start_var = var!(next_day_start_var);
         move |egraph, subst| {
             for literal in var_iter!(egraph[subst[literal_var]], LiteralExprValue) {
-                if let ScalarValue::Utf8(_) = literal {
-                    subst.insert(
-                        one_day_var,
-                        egraph.add(LogicalPlanLanguage::LiteralExprValue(LiteralExprValue(
-                            ScalarValue::IntervalDayTime(Some(IntervalDayTimeType::make_value(
-                                1, 0,
-                            ))),
-                        ))),
-                    );
-                    return true;
-                }
+                let Some(day_start) = Self::filter_scalar_to_naive_datetime(literal) else {
+                    continue;
+                };
+                // A member filter value is a four-digit-year ISO string, so 9999-12-31 has no
+                // next day to bound it; the predicate is pushed down as SQL instead.
+                let Some(next_day_start) = day_start
+                    .checked_add_signed(Duration::days(1))
+                    .filter(|next_day_start| next_day_start.year() <= 9999)
+                else {
+                    continue;
+                };
+
+                subst.insert(
+                    day_start_var,
+                    egraph.add(LogicalPlanLanguage::LiteralExprValue(LiteralExprValue(
+                        Self::naive_datetime_to_timestamp_literal(day_start),
+                    ))),
+                );
+                subst.insert(
+                    next_day_start_var,
+                    egraph.add(LogicalPlanLanguage::LiteralExprValue(LiteralExprValue(
+                        Self::naive_datetime_to_timestamp_literal(next_day_start),
+                    ))),
+                );
+                return true;
             }
 
             false
@@ -6217,6 +6247,16 @@ impl FilterRules {
         }
     }
 
+    /// A timestamp literal for a date range bound: nanoseconds where they reach, milliseconds
+    /// beyond 2262-04-11, which filter rules accept as well.
+    fn naive_datetime_to_timestamp_literal(dt: NaiveDateTime) -> ScalarValue {
+        let dt = dt.and_utc();
+        match dt.timestamp_nanos_opt() {
+            Some(nanos) => ScalarValue::TimestampNanosecond(Some(nanos), None),
+            None => ScalarValue::TimestampMillisecond(Some(dt.timestamp_millis()), None),
+        }
+    }
+
     // The outer Option's purpose is to signal when the type is incorrect
     // or parsing couldn't interpret the value as a NativeDateTime.
     // The inner Option is None when the ScalarValue is None.
@@ -6230,6 +6270,13 @@ impl FilterRules {
             let dt = DateTime::from_timestamp(ts_seconds, ts_nanos).map(|dt| Some(dt.naive_utc()));
             return dt;
         };
+        // Same units as `scalar_to_native_datetime`.
+        if let ScalarValue::TimestampMicrosecond(_, None)
+        | ScalarValue::TimestampMillisecond(_, None)
+        | ScalarValue::TimestampSecond(_, None) = literal
+        {
+            return Self::scalar_to_native_datetime(literal).ok();
+        }
 
         let ScalarValue::Utf8(str) = literal else {
             return None;
@@ -6512,7 +6559,7 @@ impl Decimal {
         Decimal { raw_value }
     }
 
-    pub fn to_string(&self, scale: usize) -> String {
+    pub fn to_string(&self, scale: i8) -> String {
         let big_decimal = BigDecimal::new(BigInt::from(self.raw_value), scale as i64);
         let mut res = big_decimal.to_string();
         if res.contains('.') {
@@ -6532,7 +6579,45 @@ impl Decimal {
         res
     }
 
-    pub fn format_string(raw_value: i128, scale: usize) -> String {
+    pub fn format_string(raw_value: i128, scale: i8) -> String {
         Decimal::new(raw_value).to_string(scale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::scalar::ScalarValue;
+
+    use super::FilterRules;
+
+    /// A NULL temporal literal has no datetime. `value_as_datetime` ignores validity, so without
+    /// a guard it would read as 1970-01-01 and push down as a real bound.
+    #[test]
+    fn test_scalar_to_native_datetime_null() {
+        let timestamps = [
+            ScalarValue::TimestampNanosecond(None, None),
+            ScalarValue::TimestampMicrosecond(None, None),
+            ScalarValue::TimestampMillisecond(None, None),
+            ScalarValue::TimestampSecond(None, None),
+        ];
+        for literal in timestamps
+            .iter()
+            .chain(&[ScalarValue::Date32(None), ScalarValue::Date64(None)])
+        {
+            assert_eq!(
+                FilterRules::scalar_to_native_datetime(literal),
+                Ok(None),
+                "{:?}",
+                literal
+            );
+        }
+        for literal in &timestamps {
+            assert_eq!(
+                FilterRules::scalar_dt_to_naive_datetime(literal),
+                Some(None),
+                "{:?}",
+                literal
+            );
+        }
     }
 }

@@ -18,7 +18,8 @@ import {
   Query,
   QueryOrder,
   QueryType,
-  TransformedQuery
+  TransformedQuery,
+  UsedPreAggregation
 } from './types.js';
 
 export type LoadMethodCallback<T> = (error: Error | null, resultSet: T) => void;
@@ -59,7 +60,9 @@ export type LoadMethodOptions = {
   signal?: AbortSignal;
 
   /**
-   * Client provided request ID, if client wants to track request onb their own
+   * Client provided request ID, if client wants to track request on their own.
+   * For security, it must be unique and unpredictable, e.g., a random UUID.
+   * When omitted, a random UUID is generated.
    */
   baseRequestId?: string;
 };
@@ -111,11 +114,60 @@ export type DryRunResponse = {
   transformedQueries: TransformedQuery[];
 };
 
+export type MetaMethodOptions = LoadMethodOptions & {
+  /**
+   * Request views only — the response's `cubes` array then contains only entries
+   * whose `type` is `view`. Over HTTP, servers predating the flag ignore it and
+   * return the full model, so callers should not assume the response is filtered;
+   * over `WebSocketTransport` such servers reject the message with a 400.
+   */
+  onlyViews?: boolean;
+};
+
+/**
+ * How the SQL API binds a parameter value: as a literal of that type, or with
+ * `expr`, as a SQL expression given in a string. An `expr` value is SQL, not
+ * data, so untrusted input belongs in a literal type.
+ */
+export type CubeSqlParamType = 'number' | 'string' | 'time' | 'boolean' | 'expr';
+
+/**
+ * A value for one `:name` placeholder in a SQL API query.
+ */
+export type CubeSqlParam = {
+  /** The placeholder's name, without the leading colon. */
+  name: string;
+  value: string | number | boolean | null;
+  type: CubeSqlParamType;
+};
+
+/**
+ * One `:name` placeholder of a SQL API query, with the type its surroundings
+ * expect. `unknown` when nothing around it settles the type; never `expr`,
+ * which is a binding choice rather than something a query implies.
+ */
+export type CubeSqlParamDescription = {
+  name: string;
+  type: Exclude<CubeSqlParamType, 'expr'> | 'unknown';
+};
+
 export type CubeSqlOptions = LoadMethodOptions & {
   /**
    * Query timeout in milliseconds
    */
   timeout?: number;
+  /**
+   * IANA time zone name (e.g. `America/Los_Angeles`) to run the query in,
+   * same as `query.timezone` in the REST API's `/v1/load`. Passed through
+   * verbatim. When omitted, the deployment's default time zone is used.
+   */
+  timezone?: string;
+  /**
+   * Values for the query's `:name` placeholders, bound by the server rather
+   * than spliced into the SQL text. Servers older than 1.8.23 reject a request
+   * that carries this field, so it is sent only when set.
+   */
+  params?: CubeSqlParam[];
 };
 
 export type CubeSqlSchemaColumn = {
@@ -125,17 +177,51 @@ export type CubeSqlSchemaColumn = {
   format?: DimensionFormat | MeasureFormat;
 };
 
+/**
+ * Metadata the SQL API reports alongside the schema, describing the result as a
+ * whole rather than its columns. Optional throughout: a deployment older than the
+ * field, or a query that hit no pre-aggregation, simply omits it.
+ */
+export type CubeSqlResultMetadata = {
+  lastRefreshTime?: string;
+  /**
+   * Whether the result was served from the external (pre-aggregation) store.
+   * Only ever reported as `true`; absent means "not external, or not reported".
+   */
+  external?: boolean;
+  /**
+   * Pre-aggregations this result was served from, keyed by pre-aggregation table
+   * name. Absent when the query hit none. Carries identity only, so a client can
+   * match a result to the pre-aggregation build behind it.
+   */
+  usedPreAggregations?: Record<string, UsedPreAggregation>;
+};
+
 export type CubeSqlResult = {
   schema: CubeSqlSchemaColumn[];
   data: (string | number | boolean | null)[][];
-  lastRefreshTime?: string;
-};
+} & CubeSqlResultMetadata;
 
-export type CubeSqlStreamChunk = {
+/**
+ * Pick the result-level metadata out of a parsed SQL API schema line.
+ *
+ * Must cover every result-level field the writer puts on that line
+ * (`node_export.rs`), and must leave an absent field absent rather than set it to
+ * an explicit `undefined`. Shared by all three emitters — `cubeSql`, and
+ * `cubeSqlStream` for both its per-chunk and trailing-buffer paths.
+ */
+function pickCubeSqlResultMetadata(parsed: any): CubeSqlResultMetadata {
+  return {
+    ...(parsed.lastRefreshTime ? { lastRefreshTime: parsed.lastRefreshTime } : {}),
+    ...(parsed.external ? { external: parsed.external } : {}),
+    ...(parsed.usedPreAggregations ? { usedPreAggregations: parsed.usedPreAggregations } : {}),
+  };
+}
+
+export type CubeSqlStreamChunk = ({
   type: 'schema';
   schema: CubeSqlSchemaColumn[];
-  lastRefreshTime?: string;
-} | {
+} & CubeSqlResultMetadata) | {
   type: 'data';
   data: (string | number | boolean | null)[];
 } | {
@@ -168,7 +254,7 @@ export type ResponseFormat = 'compact' | 'columnar' | 'default' | undefined;
 
 export type CubeApiOptions = {
   /**
-   * URL of your Cube.js Backend. By default, in the development environment it is `http://localhost:4000/cubejs-api/v1`
+   * URL of your Cube Backend. By default, in the development environment it is `http://localhost:4000/cubejs-api/v1`
    */
   apiUrl: string;
   /**
@@ -387,27 +473,33 @@ class CubeApi {
         return continueWait();
       }
 
-      if (response.status !== 200) {
-        await checkMutex();
-        if (!options?.subscribe && requestInstance.unsubscribe) {
-          await requestInstance.unsubscribe();
-        }
+      await checkMutex();
+      if (!options?.subscribe && requestInstance.unsubscribe) {
+        await requestInstance.unsubscribe();
+      }
 
-        const error = new RequestError(body.error || (response as any).error || '', body, response.status);
+      let result;
+      let error: RequestError | null = null;
+      if (response.status !== 200) {
+        error = new RequestError(body.error || (response as any).error || '', body, response.status);
+      } else {
+        try {
+          result = toResult(body);
+        } catch (e) {
+          if (!(e instanceof RequestError)) {
+            throw e;
+          }
+          error = e;
+        }
+      }
+
+      if (error) {
         if (callback) {
           callback(error);
         } else {
           throw error;
         }
-
-        return subscribeNext();
-      }
-      await checkMutex();
-      if (!options?.subscribe && requestInstance.unsubscribe) {
-        await requestInstance.unsubscribe();
-      }
-      const result = toResult(body);
-      if (callback) {
+      } else if (callback) {
         callback(null, result);
       } else {
         return result;
@@ -484,6 +576,12 @@ class CubeApi {
    * to the network protocol.
    */
   protected loadResponseInternal(response: LoadResponse<any>, options: LoadMethodOptions | null = {}): ResultSet<any> {
+    // A 200 that isn't a load response, e.g. a non-JSON body like "[object Blob]" (#6149)
+    if (!Array.isArray(response?.results)) {
+      const body = (response as BodyResponse);
+      throw new RequestError(body.error || `Invalid load response: ${JSON.stringify(response)}`, response, 200);
+    }
+
     if (
       response.results.length
     ) {
@@ -702,18 +800,31 @@ class CubeApi {
     );
   }
 
-  public meta(options?: LoadMethodOptions): Promise<Meta>;
+  public meta(options?: MetaMethodOptions): Promise<Meta>;
 
-  public meta(options?: LoadMethodOptions, callback?: LoadMethodCallback<Meta>): UnsubscribeObj;
+  public meta(options?: MetaMethodOptions, callback?: LoadMethodCallback<Meta>): UnsubscribeObj;
 
   /**
    * Get meta description of cubes available for querying.
+   *
+   * Pass `onlyViews: true` to request views only — the response's `cubes` array
+   * then contains only entries whose `type` is `view`.
+   *
+   * ```js
+   * const meta = await cubeApi.meta({ onlyViews: true });
+   * ```
+   *
+   * Compatibility note: over HTTP, servers predating the flag ignore it and return
+   * the full model, so callers should not assume the response is filtered. Over
+   * `WebSocketTransport` such servers reject the message with a 400 instead, since
+   * they validate `meta` params strictly.
    */
-  public meta(options?: LoadMethodOptions, callback?: LoadMethodCallback<Meta>): Promise<Meta> | UnsubscribeObj {
+  public meta(options?: MetaMethodOptions, callback?: LoadMethodCallback<Meta>): Promise<Meta> | UnsubscribeObj {
     return this.loadMethod(
       () => this.request('meta', {
         signal: options?.signal,
         baseRequestId: options?.baseRequestId,
+        ...(options?.onlyViews ? { onlyViews: true } : {}),
       }),
       (body: MetaResponse) => new Meta(body),
       options,
@@ -741,6 +852,29 @@ class CubeApi {
     );
   }
 
+  public cubeSqlParams(sqlQuery: string, options?: LoadMethodOptions): Promise<CubeSqlParamDescription[]>;
+
+  public cubeSqlParams(sqlQuery: string, options: LoadMethodOptions, callback?: LoadMethodCallback<CubeSqlParamDescription[]>): UnsubscribeObj;
+
+  /**
+   * List the `:name` placeholders of a SQL API query in the order they first
+   * appear, each with the type its surroundings expect. Plans the query without
+   * running it. Needs a server of 1.8.23 or later.
+   */
+  public cubeSqlParams(sqlQuery: string, options?: LoadMethodOptions, callback?: LoadMethodCallback<CubeSqlParamDescription[]>): Promise<CubeSqlParamDescription[]> | UnsubscribeObj {
+    return this.loadMethod(
+      () => this.request('cubesql/params', {
+        query: sqlQuery,
+        method: 'POST',
+        signal: options?.signal,
+        baseRequestId: options?.baseRequestId,
+      }),
+      (response: { params: CubeSqlParamDescription[] }) => response.params,
+      options,
+      callback
+    );
+  }
+
   public cubeSql(sqlQuery: string, options?: CubeSqlOptions): Promise<CubeSqlResult>;
 
   public cubeSql(sqlQuery: string, options?: CubeSqlOptions, callback?: LoadMethodCallback<CubeSqlResult>): UnsubscribeObj;
@@ -762,6 +896,14 @@ class CubeApi {
 
         if (options?.cache) {
           cubesqlParams.cache = options.cache;
+        }
+
+        if (options?.timezone) {
+          cubesqlParams.timezone = options.timezone;
+        }
+
+        if (options?.params) {
+          cubesqlParams.params = options.params;
         }
 
         const request = this.request('cubesql', cubesqlParams);
@@ -817,7 +959,13 @@ class CubeApi {
             }
 
             if (parsed.data) {
-              rows.push(...parsed.data);
+              // Append rows one at a time instead of spreading the whole chunk as
+              // call arguments (`rows.push(...parsed.data)`). A large single-chunk
+              // result (e.g. 130k+ rows) otherwise exceeds V8's argument-count
+              // limit and throws "RangeError: Maximum call stack size exceeded".
+              for (let i = 0; i < parsed.data.length; i++) {
+                rows.push(parsed.data[i]);
+              }
             }
           }
         }
@@ -825,7 +973,7 @@ class CubeApi {
         return {
           schema: parsedSchema.schema,
           data: rows,
-          ...(parsedSchema.lastRefreshTime ? { lastRefreshTime: parsedSchema.lastRefreshTime } : {}),
+          ...pickCubeSqlResultMetadata(parsedSchema),
         };
       },
       options,
@@ -849,7 +997,9 @@ class CubeApi {
       baseRequestId: uuidv4(),
       params: {
         query: sqlQuery,
-        cache: options?.cache
+        cache: options?.cache,
+        timezone: options?.timezone,
+        params: options?.params,
       }
     });
 
@@ -874,7 +1024,7 @@ class CubeApi {
                 yield {
                   type: 'schema' as const,
                   schema: parsed.schema,
-                  ...(parsed.lastRefreshTime ? { lastRefreshTime: parsed.lastRefreshTime } : {}),
+                  ...pickCubeSqlResultMetadata(parsed),
                 };
               } else if (parsed.data) {
                 yield {
@@ -905,7 +1055,7 @@ class CubeApi {
             yield {
               type: 'schema' as const,
               schema: parsed.schema,
-              ...(parsed.lastRefreshTime ? { lastRefreshTime: parsed.lastRefreshTime } : {}),
+              ...pickCubeSqlResultMetadata(parsed),
             };
           } else if (parsed.data) {
             yield {

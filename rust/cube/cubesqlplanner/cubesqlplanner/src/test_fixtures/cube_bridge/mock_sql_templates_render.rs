@@ -27,6 +27,11 @@ impl MockSqlTemplatesRender {
     }
 
     pub fn default_templates() -> Self {
+        Self::try_new(Self::default_templates_map())
+            .expect("Default templates should always parse successfully")
+    }
+
+    fn default_templates_map() -> HashMap<String, String> {
         let mut templates = HashMap::new();
 
         // Functions - based on BaseQuery.js:4241-4315
@@ -182,10 +187,6 @@ impl MockSqlTemplatesRender {
         templates.insert(
             "functions/ROUND".to_string(),
             "ROUND({{ args_concat }})".to_string(),
-        );
-        templates.insert(
-            "functions/STDDEV".to_string(),
-            "STDDEV_SAMP({{ args_concat }})".to_string(),
         );
         templates.insert(
             "functions/SUBSTR".to_string(),
@@ -352,6 +353,10 @@ impl MockSqlTemplatesRender {
             "{{ expr }}".to_string(),
         );
         templates.insert(
+            "expressions/wrap_boolean_dimension".to_string(),
+            "{{ expr }}".to_string(),
+        );
+        templates.insert(
             "expressions/wrap_segment_filter".to_string(),
             "{{ expr }}".to_string(),
         );
@@ -385,6 +390,14 @@ impl MockSqlTemplatesRender {
         templates.insert(
             "tesseract/number_param_cast".to_string(),
             "{{ expr }}::numeric".to_string(),
+        );
+        templates.insert(
+            "tesseract/time_in_list_column_cast".to_string(),
+            "CAST({{ expr }} AS timestamp)".to_string(),
+        );
+        templates.insert(
+            "tesseract/time_in_list_param_cast".to_string(),
+            "{{ expr }}::timestamp".to_string(),
         );
 
         // Filters - based on BaseQuery.js:4398-4414
@@ -446,6 +459,7 @@ impl MockSqlTemplatesRender {
             "{% if start_wild %}'%' || {% endif %}{{ value }}{% if end_wild %}|| '%'{% endif %}"
                 .to_string(),
         );
+        templates.insert("filters/like_escape_char".to_string(), "\\".to_string());
         templates.insert("filters/always_true".to_string(), "1 = 1".to_string());
 
         // Quotes - based on BaseQuery.js:4417-4420
@@ -535,7 +549,28 @@ impl MockSqlTemplatesRender {
             "{% if original_sql %}{{ original_sql }}\n{% endif %}{% for group in groups  %}{% if original_sql or not loop.first %}CROSS JOIN\n{% endif %}(\n{% for value in group.values  %}SELECT {{ value }} as {{ group.name }}{% if not loop.last %} UNION ALL\n{% endif %}{% endfor %}) AS {{ group.alias }}\n{% endfor %}".to_string(),
         );
 
-        Self::try_new(templates).expect("Default templates should always parse successfully")
+        templates
+    }
+
+    /// Postgres defaults with positional `?` params instead of `$1`, mirroring
+    /// BigQuery, Snowflake, MySQL and the other `?` dialects.
+    pub fn default_templates_with_positional_params() -> Self {
+        let mut templates = Self::default_templates_map();
+        templates.insert("params/param".to_string(), "?".to_string());
+        Self::try_new(templates)
+            .expect("Positional params templates should always parse successfully")
+    }
+
+    /// Postgres defaults for a data source dialect that combines multi-stage
+    /// results with `UNION ALL`, as `TrinoQuery` does.
+    pub fn default_templates_with_union_full_key_aggregate() -> Self {
+        let mut templates = Self::default_templates_map();
+        templates.insert(
+            "tesseract/full_key_aggregate_union_null".to_string(),
+            "NULL".to_string(),
+        );
+        Self::try_new(templates)
+            .expect("Union full key aggregate templates should always parse successfully")
     }
 
     pub fn default_templates_with_generated_time_series() -> Self {
@@ -587,8 +622,9 @@ impl MockSqlTemplatesRender {
     /// Templates matching `CubeStoreQuery.sqlTemplates()` from the JS
     /// schema-compiler: BaseQuery defaults plus CubeStore-specific overrides.
     pub fn cubestore_templates() -> Self {
-        let render = Self::default_templates();
-        let mut templates = render.templates;
+        let mut templates = Self::default_templates_map();
+        // CubeStoreQuery keeps the base dialect's positional `?` params.
+        templates.insert("params/param".to_string(), "?".to_string());
         templates.insert(
             "statements/time_series_select".to_string(),
             concat!(
@@ -602,6 +638,14 @@ impl MockSqlTemplatesRender {
         templates.insert(
             "operators/is_not_distinct_from".to_string(),
             "IS NOT DISTINCT FROM".to_string(),
+        );
+        templates.insert(
+            "tesseract/full_key_aggregate_union_null".to_string(),
+            "NULL".to_string(),
+        );
+        templates.insert(
+            "expressions/wrap_segment_filter".to_string(),
+            "{{ expr }} = 1".to_string(),
         );
         Self::try_new(templates).expect("CubeStore templates should always parse successfully")
     }

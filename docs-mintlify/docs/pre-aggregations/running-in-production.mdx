@@ -3,12 +3,16 @@ title: Running in production
 description: "Cube makes use of two different kinds of cache:"
 ---
 
+import DevModeWarningShort from '/snippets/dev-mode-warning-short.mdx';
+
 - In-memory storage of query results
 - Pre-aggregations
 
 Cube Store is enabled by default when running Cube in development mode. In
 production, Cube Store **must** run as a separate process. The easiest way to do
 this is to use the official Docker images for Cube and Cube Store.
+
+<DevModeWarningShort />
 
 <Info>
 
@@ -74,7 +78,7 @@ services:
 <div style={{ textAlign: "center" }}>
   <img
     alt="Cube Store cluster with Cube"
-    src="https://ucarecdn.com/28747c64-bc0e-4f2c-a438-e5a112c68436/"
+    src="https://static.cube.dev/docs/shared/28747c64.png"
     style={{ border: "none" }}
     width="100%"
   />
@@ -364,12 +368,12 @@ Store operations.
 <Note>
 
 Available on the [Enterprise plan](https://cube.dev/pricing).
-Also requires the M [Cube Store Worker tier](/admin/account-billing/pricing#cube-store-worker-tiers).
+Also requires the Performance M or higher [Cube Store Worker tier](/admin/account-billing/pricing#cube-store-worker-tiers).
 
 </Note>
 
 You can provide, rotate, or drop your own [customer-managed keys][ref-cmk] (CMK)
-for Cube Store via the **Encryption Keys** page in Cube Cloud.
+for Cube Store via the **Encryption keys** page in Cube Cloud.
 
 ## Troubleshooting
 

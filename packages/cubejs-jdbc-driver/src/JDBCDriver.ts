@@ -8,6 +8,7 @@ import {
   getEnv,
   assertDataSource,
   CancelablePromise,
+  format,
   Pool,
 } from '@cubejs-backend/shared';
 import {
@@ -17,15 +18,14 @@ import {
   DownloadQueryResultsResult,
   StreamOptions,
 } from '@cubejs-backend/base-driver';
-import * as SqlString from 'sqlstring';
 import { promisify } from 'util';
 import path from 'path';
 
 import { SupportedDrivers } from './supported-drivers';
-import type { DriverOptionsInterface } from './supported-drivers';
+import type { DriverOptionsInterface, EscapeDialect } from './supported-drivers';
 import type { JDBCDriverConfiguration } from './types';
-import { QueryStream, transformRow } from './QueryStream';
-import type { nextFn } from './QueryStream';
+import { QueryStream } from './QueryStream';
+import type { NextBatchFn, Row } from './QueryStream';
 
 /* eslint-disable no-restricted-syntax,import/no-extraneous-dependencies */
 const DriverManager = require('@cubejs-backend/jdbc/lib/drivermanager');
@@ -65,13 +65,24 @@ const initMvn = (customClassPath: any) => {
   return mvnPromise;
 };
 
-const applyParams = (query: string, params: object | any[]) => SqlString.format(query, params);
-
 // promisify Connection methods
 Connection.prototype.getMetaDataAsync = promisify(Connection.prototype.getMetaData);
 // promisify DatabaseMetaData methods
 DatabaseMetaData.prototype.getSchemasAsync = promisify(DatabaseMetaData.prototype.getSchemas);
 DatabaseMetaData.prototype.getTablesAsync = promisify(DatabaseMetaData.prototype.getTables);
+
+// java.sql.Types
+const JDBC_TYPE_NAMES: Record<number, string> = {
+  [-5]: 'bigint',
+  2: 'bigdecimal',
+  3: 'bigdecimal',
+};
+
+type RowBatchIter = {
+  labels: string[],
+  types: number[],
+  next: NextBatchFn,
+};
 
 export class JDBCDriver extends BaseDriver {
   protected readonly config: JDBCDriverConfiguration;
@@ -128,7 +139,8 @@ export class JDBCDriver extends BaseDriver {
         getEnv('jdbcDriver', { dataSource, preAggregations }) ||
         dbTypeDescription && dbTypeDescription.driverClass,
       properties: dbTypeDescription && dbTypeDescription.properties,
-      ...dbOptions
+      ...dbOptions,
+      batchSize: config.batchSize || getEnv('jdbcBatchSize', { dataSource, preAggregations }),
     } as JDBCDriverConfiguration;
 
     if (!this.config.drivername) {
@@ -237,9 +249,24 @@ export class JDBCDriver extends BaseDriver {
       [];
   }
 
+  protected escapeDialect(): EscapeDialect {
+    const dbTypeDescription = JDBCDriver.dbTypeDescription(this.config.dbType);
+    if (dbTypeDescription?.escapeDialect) {
+      return dbTypeDescription.escapeDialect;
+    }
+
+    throw new Error(
+      `Unable to detect SQL escaping rules for db type "${this.config.dbType}"`
+    );
+  }
+
+  protected prepareQueryWithParams(query: string, values: unknown[]): string {
+    return format(this.escapeDialect(), query, values || []);
+  }
+
   public async query<R = unknown>(query: string, values: unknown[]): Promise<R[]> {
-    const queryWithParams = applyParams(query, values);
-    const cancelObj: {cancel?: Function} = {};
+    const queryWithParams = this.prepareQueryWithParams(query, values);
+    const cancelObj: { cancel?: Function } = {};
     const promise = this.queryPromised(queryWithParams, cancelObj, this.prepareConnectionQueries());
     (promise as CancelablePromise<any>).cancel =
       () => cancelObj.cancel && cancelObj.cancel() ||
@@ -262,8 +289,10 @@ export class JDBCDriver extends BaseDriver {
 
     try {
       const conn = await this.pool.acquire();
+
       try {
         const prepareConnectionQueries = options.prepareConnectionQueries || [];
+
         for (let i = 0; i < prepareConnectionQueries.length; i++) {
           await this.executeStatement(conn, prepareConnectionQueries[i]);
         }
@@ -282,9 +311,11 @@ export class JDBCDriver extends BaseDriver {
 
   public async stream(sql: string, values: unknown[], { highWaterMark }: StreamOptions): Promise<DownloadQueryResultsResult> {
     const conn = await this.pool.acquire();
-    const query = applyParams(sql, values);
-    const cancelObj: {cancel?: Function} = {};
+
     try {
+      const query = this.prepareQueryWithParams(sql, values);
+      const cancelObj: { cancel?: Function } = {};
+
       const createStatement = promisify(conn.createStatement.bind(conn));
       const statement = await createStatement();
 
@@ -294,37 +325,35 @@ export class JDBCDriver extends BaseDriver {
 
       const executeQuery = promisify(statement.execute.bind(statement));
       const resultSet = await executeQuery(query);
-      return (await new Promise((resolve, reject) => {
-        resultSet.toObjectIter(
-          (
-            err: unknown,
-            res: {
-                labels: string[],
-                types: number[],
-                rows: { next: nextFn },
-              },
-          ) => {
-            if (err) {
-              reject(err);
-              return;
-            }
+      const iter = await this.rowBatchIter(resultSet);
 
-            const rowStream = new QueryStream(res.rows.next, highWaterMark);
-            resolve({
-              rowStream,
-              release: () => this.pool.release(conn),
-              types: res.types.map(
-                (t, i) => ({
-                  name: res.labels[i],
-                  type: this.toGenericType(((t === -5 ? 'bigint' : resultSet._types[t]) || 'string').toLowerCase())
-                })
-              )
-            });
+      const rowStream = new QueryStream(iter.next, highWaterMark);
+
+      return {
+        rowStream,
+        // Called when either side of the pipe closes, possibly while a batch is still being
+        // fetched; handing the connection to another query then would use it concurrently.
+        release: async () => {
+          try {
+            try {
+              await rowStream.close();
+            } finally {
+              await this.closeStatement(statement);
+            }
+          } finally {
+            await this.pool.release(conn);
           }
-        );
-      }));
+        },
+        types: iter.types.map(
+          (t, i) => ({
+            name: iter.labels[i],
+            type: this.toGenericType(this.jdbcTypeName(t, resultSet._types))
+          })
+        )
+      };
     } catch (ex: any) {
       await this.pool.release(conn);
+
       if (ex.cause) {
         throw new Error(ex.cause.getMessageSync());
       } else {
@@ -352,17 +381,50 @@ export class JDBCDriver extends BaseDriver {
     const executeQueryAsync = promisify(statement.execute.bind(statement));
     const resultSet = await executeQueryAsync(query);
 
-    if (resultSet.toObjArray) {
-      const result: any = await (promisify(resultSet.toObjArray.bind(resultSet)))();
+    if (resultSet.toObjectBatchIter) {
+      const iter = await this.rowBatchIter(resultSet);
+      const result: Row[] = [];
 
-      for (const [key, row] of Object.entries(result)) {
-        result[key] = transformRow(row);
+      for (let rows = await iter.next(); rows; rows = await iter.next()) {
+        for (let i = 0; i < rows.length; i++) {
+          result.push(rows[i]);
+        }
       }
 
       return result;
     }
 
     return resultSet;
+  }
+
+  /**
+   * Never throws: callers await `release` in a `finally`, where a failed close would replace
+   * the error of the query or fail one that has already succeeded.
+   */
+  protected async closeStatement(statement: any): Promise<void> {
+    try {
+      await promisify(statement.close.bind(statement))();
+    } catch (e: any) {
+      if (this.logger) {
+        this.logger('Closing statement failed', { error: (e.stack || e).toString() });
+      }
+    }
+  }
+
+  /**
+   * `getterNames` is the table node-jdbc uses to pick a ResultSet getter. It reads BIGINT, NUMERIC
+   * and DECIMAL as strings to keep their precision, so their column types can't be taken from it.
+   */
+  protected jdbcTypeName(jdbcType: number, getterNames: (string | undefined)[]): string {
+    return (JDBC_TYPE_NAMES[jdbcType] || getterNames[jdbcType] || 'string').toLowerCase();
+  }
+
+  /**
+   * Rows are read and serialized inside the JVM, one batch per call. Reading them cell by cell
+   * from Node.js costs a synchronous JNI round trip per cell and blocks the event loop.
+   */
+  protected async rowBatchIter(resultSet: any): Promise<RowBatchIter> {
+    return resultSet.toObjectBatchIter({ batchSize: this.config.batchSize });
   }
 
   public async release() {

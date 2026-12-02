@@ -39,9 +39,33 @@ pre-aggregations.
 Cube goes through the following steps to determine whether a query matches a
 particular eligible pre-aggregation:
 
-<Frame>
-  <img src="https://ucarecdn.com/f986b0cb-a9ea-47b7-a743-ca9a4644c246/" />
-</Frame>
+```mermaid actions={false}
+flowchart TB
+  accTitle: Pre-aggregation matching flowchart
+  accDescr: If the query is leaf-measure additive, every query member exists in the pre-aggregation, and no query measure is multiplied, the pre-aggregation is used. Otherwise, it is used only if the query specifies a granularity for its time dimension, its filter dimensions are among its own dimensions, and the pre-aggregation has exactly the query's dimensions and every query measure. If any of these checks fails, the pre-aggregation is not used.
+  A(["<b>A query arrives</b>"]):::start
+  Q1{{"Is query leaf-measure<br/>additive?"}}:::ask
+  Q2{{"Does every member of the query<br/>exist in the pre-aggregation?"}}:::ask
+  Q3{{"Are any query measures<br/>multiplied in the cube's<br/>data model?"}}:::ask
+  Q4{{"Does the query specify<br/>granularity for its<br/>time dimension?"}}:::ask
+  Q5{{"Are query filter dimensions<br/>included in its own<br/>dimensions?"}}:::ask
+  Q6{{"Does the pre-aggregation have exactly<br/>the query's dimensions and<br/>every query measure?"}}:::ask
+  Y["<b>Use the pre-aggregation</b>"]:::out
+  N["<b>Don't use the pre-aggregation</b>"]:::out
+  A -.-> Q1
+  Q1 -.->|<b class=yes>Yes</b>| Q2
+  Q1 -.->|<b class=no>No</b>| Q4
+  Q2 -.->|<b class=yes>Yes</b>| Q3
+  Q2 -.->|<b class=no>No</b>| Q4
+  Q3 -.->|<b class=no>No</b>| Y
+  Q3 -.->|<b class=yes>Yes</b>| Q4
+  Q4 -.->|<b class=yes>Yes</b>| Q5
+  Q4 -.->|<b class=no>No</b>| N
+  Q5 -.->|<b class=yes>Yes</b>| Q6
+  Q5 -.->|<b class=no>No</b>| N
+  Q6 -.->|<b class=yes>Yes</b>| Y
+  Q6 -.->|<b class=no>No</b>| N
+```
 
 See the details for each step:
 
@@ -52,7 +76,8 @@ measures defined as `{sum} / {count}`), then referenced leaf measures will be
 checked for additivity.
 - **Does every member of the query exist in the pre-aggregation?** Cube checks
 that the pre-aggregation contains all dimensions, filter dimensions, and leaf
-measures from the query.
+measures from the query. [`switch` dimensions](#matching-switch-dimensions) are
+an exception: they don't have to be included in the pre-aggregation.
 - **Are any query measures multiplied in the cube's data model?** Cube checks
 if any measures are multiplied via a [`one_to_many`
 relationship][ref-schema-joins-rel] between cubes in the query.
@@ -60,8 +85,10 @@ relationship][ref-schema-joins-rel] between cubes in the query.
 that the time dimension granularity is set in the query.
 - **Are query filter dimensions included in its own dimensions?** Cube checks
 that all filter dimensions are also included as dimensions in the query.
-- **Does every member in the query exist in the pre-aggregation?** Cube checks
-that the pre-aggregation contains all dimensions and measures used in the query.
+- **Does the pre-aggregation have exactly the query's dimensions and every
+query measure?** Unlike the leaf-measure check, the pre-aggregation's dimensions
+must equal the query's dimensions, not just include them. It must contain the
+query's measures, or all of their leaf measures.
 
 ### Matching time dimensions
 
@@ -93,6 +120,16 @@ dimension, then a matching pre-aggregation with the same custom granularity will
 be used even if there is also an matching pre-aggregation with a default
 granularity (e.g., `day` or `month`).
 
+<Note>
+
+Provide the date range via [`timeDimensions`][ref-time-dimensions-format] rather
+than an [`inDateRange` filter][ref-in-date-range]. A date range expressed as a
+filter is applied as a generic dimension filter, so it matches only when that
+time dimension is also listed in the pre-aggregation's `dimensions` — the
+granularity matching rules above don't apply to it.
+
+</Note>
+
 ### Matching ungrouped queries
 
 There are extra considerations that apply to matching [ungrouped
@@ -103,6 +140,70 @@ cubes involved in the query.
 - If multiple cubes are referenced in the query, the pre-aggregation should
 include only members of these cubes.
 
+### Matching switch dimensions
+
+A [`switch` dimension][ref-switch] holds a predefined set of values rather than
+data from the upstream data source, and [`case` measures][ref-case] dispatch on
+the selected value. Because its values are known from the data model, a
+pre-aggregation **does not need to include a `switch` dimension** to match a
+query that uses one: the selected value is applied over the pre-aggregation scan.
+
+Leaving the `switch` dimension out keeps the pre-aggregation small — including
+it multiplies the rows by every value in the set:
+
+<CodeGroup>
+
+```yaml title="YAML"
+cubes:
+  - name: sales
+    # ...
+
+    pre_aggregations:
+      - name: rolling
+        measures:
+          - total
+          - r3_amount
+          - ytd_amount
+        dimensions:
+          - account
+          - product
+        time_dimension: date
+        granularity: month
+```
+
+```javascript title="JavaScript"
+cube(`sales`, {
+  // ...
+
+  pre_aggregations: {
+    rolling: {
+      measures: [total, r3_amount, ytd_amount],
+      dimensions: [account, product],
+      time_dimension: date,
+      granularity: `month`
+    }
+  }
+});
+```
+
+</CodeGroup>
+
+Pre-aggregations that *do* include the `switch` dimension keep matching as well,
+so existing definitions are unaffected.
+
+Matching is unaffected by how the `switch` dimension is modeled across cubes. If
+a query returns more rows than expected, that's a modeling concern — see
+[`case` measures][ref-case] — and pre-aggregations accelerate that result rather
+than preventing it.
+
+<Warning>
+
+`switch` dimensions and `case` measures are powered by Tesseract, the
+[next-generation data modeling engine][link-tesseract]. In versions before
+v1.7.0, it was not enabled by default.
+
+</Warning>
+
 ## Matching multi-fact and multi-stage queries
 
 A query can decompose into multiple subqueries — for example, a query over a
@@ -112,12 +213,100 @@ matches a pre-aggregation to each subquery independently, so a single query can
 be served by several pre-aggregations at once — one per subquery — rather than
 requiring a single pre-aggregation that covers the whole query.
 
+Matching is all-or-nothing across the query, though: if any subquery can't be
+served, the pre-aggregations matched for the others are dropped too and the whole
+query runs against the upstream data source. A common cause is a pre-aggregation
+keyed on its own cube's time dimension while the query groups by another cube's —
+the two are equal by the join condition, but matching only considers members the
+pre-aggregation stores. Key every pre-aggregation on the time dimension the query
+groups by. Results stay correct either way; only the acceleration is lost.
+
 <Warning>
 
 Matching separate pre-aggregations to multi-fact and multi-stage subqueries is
 powered by Tesseract, the [next-generation data modeling engine][link-tesseract]. In versions before v1.7.0, it was not enabled by default.
 
 </Warning>
+
+### Matching time-shift measures
+
+Cube can serve a [time-shift measure][ref-time-shift] from a rollup
+pre-aggregation that stores the referenced measure and the time dimension: it
+shifts the stored time dimension values by the interval. A time shift on a time
+dimension of a [calendar cube][ref-calendar-cubes] cannot be applied this way.
+For such a time shift, add the time-shift measure to the `measures` of the
+rollup:
+
+```yaml
+cubes:
+  - name: fiscal_calendar
+    calendar: true
+    # ...
+
+    dimensions:
+      - name: date
+        sql: calendar_date
+        type: time
+        primary_key: true
+        time_shift:
+          - type: prior
+            interval: 1 year
+            sql: "{CUBE}.year_ago"
+
+  - name: orders
+    # ...
+
+    measures:
+      - name: revenue
+        sql: amount
+        type: sum
+
+      - name: revenue_prior_year
+        multi_stage: true
+        sql: "{revenue}"
+        type: number
+        time_shift:
+          - type: prior
+            interval: 1 year
+
+    pre_aggregations:
+      - name: revenue_by_day
+        measures:
+          - revenue
+          - revenue_prior_year
+        dimensions:
+          - status
+        time_dimension: fiscal_calendar.date
+        granularity: day
+```
+
+Each row of `revenue_by_day` holds the revenue of the prior fiscal year for its
+day and status. A query with the same dimensions and granularity matches the
+rollup. Cube can also roll the stored values up, e.g., to the `month`
+granularity or without `status`. This requires that the time-shift measure meets
+all of these conditions:
+
+- Its `sql` references one measure, e.g., `{revenue}`. An expression, e.g.,
+`{revenue} * 2`, does not roll up.
+- Its type is `number`, `string`, `time`, `boolean`, `sum`, `min`, `max`, or
+`avg`.
+- It has no `grain`, `filter`, `filters`, `case`, or `rolling_window`
+parameters, and no `group_by`, `reduce_by`, or `add_group_by` parameters.
+- The measure that it references is [additive][ref-measure-additivity] and has
+no `rolling_window` parameter. That measure can also be another time-shift
+measure that meets these conditions.
+
+Cube rolls the stored values up with the aggregation of the referenced measure.
+For example, a `number` time-shift measure that references a `max` measure rolls
+up with `max`.
+
+To roll the stored values up, the query must group or filter by each time
+dimension in the rollup (in `time_dimension` or `dimensions`) that the time
+shift applies to. A time shift with `time_dimension` applies to that time
+dimension. A time shift without
+`time_dimension`, e.g., a named time shift, applies to all time dimensions in
+the rollup. If the query does not use one of them, Cube does not read the
+stored values of the time-shift measure.
 
 ## Troubleshooting
 
@@ -159,5 +348,10 @@ configuration option.
 [ref-views]: /docs/data-modeling/views
 [ref-multi-fact-views]: /docs/data-modeling/multi-fact-views
 [ref-multi-stage]: /docs/data-modeling/measures#multi_stage
-[ref-tesseract-env]: /reference/configuration/environment-variables#cubejs_tesseract_sql_planner
+[ref-time-shift]: /reference/data-modeling/measures#time_shift
+[ref-calendar-cubes]: /docs/data-modeling/concepts/calendar-cubes
+[ref-switch]: /reference/data-modeling/dimensions#type
+[ref-case]: /reference/data-modeling/measures#case
+[ref-time-dimensions-format]: /reference/core-data-apis/rest-api/query-format#time-dimensions-format
+[ref-in-date-range]: /reference/core-data-apis/rest-api/query-format#indaterange
 [link-tesseract]: https://cube.dev/blog/introducing-tesseract

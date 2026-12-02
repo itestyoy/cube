@@ -3,6 +3,8 @@ title: Create a project
 description: In this step, we will create a Cube Core project on your computer, connect a data source, and generate data models.
 ---
 
+import DevModeWarning from '/snippets/dev-mode-warning.mdx';
+
 ## Scaffold a project
 
 Start by opening your terminal to create a new folder for the project, then
@@ -30,9 +32,11 @@ services:
 ```
 
 Note that we're setting the [`CUBEJS_DEV_MODE`](/reference/configuration/environment-variables#cubejs_dev_mode) environment variable to `true` to
-enable the [Development Mode](/docs/data-modeling/dev-mode). This is
+enable [development mode](/reference/configuration/environment-variables#cubejs_dev_mode). This is
 handy for local development but not suitable for
 [production](/cube-core/running-in-production).
+
+<DevModeWarning />
 
 <Info>
 
@@ -67,7 +71,7 @@ started up and no `.env` file is found. After database credentials have been set
 up, an `.env` file will automatically be created and populated with credentials.
 
 <Frame>
-  <img src="https://ucarecdn.com/fb36b103-1102-488d-a4aa-f0a44cd0b8ea/" />
+  <img src="https://static.cube.dev/docs/cube-core/getting-started/create-a-project/fb36b103.png" />
 </Frame>
 
 <Info>
@@ -92,7 +96,7 @@ click **Apply**. Check the [Connecting to Databases][ref-conf-db] page
 for more details on specific data sources.
 
 <Frame>
-  <img src="https://ucarecdn.com/ca898215-9d0a-4bae-ad2b-33fd89a525f8/" />
+  <img src="https://static.cube.dev/docs/cube-core/getting-started/create-a-project/ca898215.png" />
 </Frame>
 
 You should see tables available to you from the configured database; select the
@@ -100,7 +104,7 @@ You should see tables available to you from the configured database; select the
 and pick either **YAML** (recommended) or **JavaScript** format:
 
 <Frame>
-  <img src="https://ucarecdn.com/c43d0904-d744-429b-96a8-af7a8db959e0/" />
+  <img src="https://static.cube.dev/docs/cube-core/getting-started/create-a-project/c43d0904.png" />
 </Frame>
 
 Finally, click **Build** in the dialog, which should take you to

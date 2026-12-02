@@ -1,5 +1,6 @@
 use std::{
     any::type_name,
+    collections::BTreeSet,
     convert::TryInto,
     mem::swap,
     sync::{Arc, LazyLock},
@@ -11,14 +12,14 @@ use datafusion::{
     arrow::{
         array::{
             new_null_array, Array, ArrayBuilder, ArrayRef, BooleanArray, BooleanBuilder,
-            Date32Array, Float64Array, Float64Builder, GenericStringArray, Int32Array,
-            Int32Builder, Int64Array, Int64Builder, IntervalMonthDayNanoArray, ListArray,
-            ListBuilder, PrimitiveArray, PrimitiveBuilder, StringArray, StringBuilder,
+            Date32Array, Date32Builder, Float64Array, Float64Builder, GenericStringArray,
+            Int32Array, Int32Builder, Int64Array, Int64Builder, IntervalMonthDayNanoArray,
+            ListArray, ListBuilder, PrimitiveArray, PrimitiveBuilder, StringArray, StringBuilder,
             StructBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
             TimestampNanosecondArray, TimestampNanosecondBuilder, TimestampSecondArray,
             UInt32Builder, UInt64Builder,
         },
-        compute::{cast, concat},
+        compute::{cast, concat, kernels::zip::zip},
         datatypes::{
             ArrowPrimitiveType, DataType, Date32Type, Field, Float64Type, Int32Type, Int64Type,
             IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType,
@@ -31,8 +32,7 @@ use datafusion::{
     logical_plan::create_udf,
     physical_plan::{
         functions::{
-            datetime_expressions::date_trunc, make_scalar_function, make_table_function, Signature,
-            TypeSignature, Volatility,
+            make_scalar_function, make_table_function, Signature, TypeSignature, Volatility,
         },
         udaf::AggregateUDF,
         udf::ScalarUDF,
@@ -47,10 +47,13 @@ use regex::Regex;
 use sha1_smol::Sha1;
 
 use crate::{
-    compile::engine::{
-        df::{coerce::common_type_coercion, columar::if_then_else},
-        information_schema::postgres::{PG_NAMESPACE_CATALOG_OID, PG_NAMESPACE_PUBLIC_OID},
-        udf::utils::*,
+    compile::{
+        date_parser::parse_date_str,
+        engine::{
+            df::coerce::common_type_coercion,
+            information_schema::postgres::{PG_NAMESPACE_CATALOG_OID, PG_NAMESPACE_PUBLIC_OID},
+            udf::utils::*,
+        },
     },
     sql::SessionState,
 };
@@ -68,8 +71,8 @@ pub type AccumulatorFunctionImplementation =
 
 pub fn create_version_udf(v: String) -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = StringBuilder::new(1);
-        builder.append_value(v.to_string()).unwrap();
+        let mut builder = StringBuilder::new();
+        builder.append_value(v.to_string());
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -87,8 +90,8 @@ pub fn create_db_udf(name: String, state: Arc<SessionState>) -> ScalarUDF {
     let db_state = state.database().unwrap_or("db".to_string());
 
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = StringBuilder::new(1);
-        builder.append_value(db_state.clone()).unwrap();
+        let mut builder = StringBuilder::new();
+        builder.append_value(db_state.clone());
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -104,15 +107,15 @@ pub fn create_db_udf(name: String, state: Arc<SessionState>) -> ScalarUDF {
 
 pub fn create_current_user_udf(state: Arc<SessionState>, name: &str, with_host: bool) -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = StringBuilder::new(1);
+        let mut builder = StringBuilder::new();
         if let Some(user) = &state.user() {
             if with_host {
-                builder.append_value(user.clone() + "@%").unwrap();
+                builder.append_value(user.clone() + "@%");
             } else {
-                builder.append_value(user.clone()).unwrap();
+                builder.append_value(user.clone());
             }
         } else {
-            builder.append_null()?;
+            builder.append_null();
         }
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
@@ -129,11 +132,11 @@ pub fn create_current_user_udf(state: Arc<SessionState>, name: &str, with_host: 
 
 pub fn create_session_user_udf(state: Arc<SessionState>) -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = StringBuilder::new(1);
+        let mut builder = StringBuilder::new();
         if let Some(user) = &state.user() {
-            builder.append_value(user.clone()).unwrap();
+            builder.append_value(user.clone());
         } else {
-            builder.append_null()?;
+            builder.append_null();
         }
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
@@ -150,8 +153,8 @@ pub fn create_session_user_udf(state: Arc<SessionState>) -> ScalarUDF {
 
 pub fn create_connection_id_udf(state: Arc<SessionState>) -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = UInt32Builder::new(1);
-        builder.append_value(state.connection_id).unwrap();
+        let mut builder = UInt32Builder::with_capacity(1);
+        builder.append_value(state.connection_id);
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -167,8 +170,8 @@ pub fn create_connection_id_udf(state: Arc<SessionState>) -> ScalarUDF {
 
 pub fn create_pg_backend_pid_udf(state: Arc<SessionState>) -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = UInt32Builder::new(1);
-        builder.append_value(state.connection_id).unwrap();
+        let mut builder = UInt32Builder::with_capacity(1);
+        builder.append_value(state.connection_id);
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -184,9 +187,9 @@ pub fn create_pg_backend_pid_udf(state: Arc<SessionState>) -> ScalarUDF {
 
 pub fn create_current_schema_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = StringBuilder::new(1);
+        let mut builder = StringBuilder::new();
 
-        builder.append_value("public").unwrap();
+        builder.append_value("public");
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -333,9 +336,9 @@ pub fn create_isnull_udf() -> ScalarUDF {
         let result = match args.len() {
             1 => {
                 let len = args[0].len();
-                let mut builder = BooleanBuilder::new(len);
+                let mut builder = BooleanBuilder::with_capacity(len);
                 for i in 0..len {
-                    builder.append_value(args[0].is_null(i))?;
+                    builder.append_value(args[0].is_null(i));
                 }
 
                 Arc::new(builder.finish()) as ArrayRef
@@ -426,13 +429,13 @@ pub fn create_if_udf() -> ScalarUDF {
             // // Arrow doesnt support UTF8 -> Boolean cast
             DataType::Utf8 => {
                 let cond_array = downcast_string_arg!(condition, "condition", i32);
-                let mut result = BooleanBuilder::new(cond_array.len());
+                let mut result = BooleanBuilder::with_capacity(cond_array.len());
 
                 for i in 0..cond_array.len() {
                     if condition.is_null(i) {
-                        result.append_value(false)?;
+                        result.append_value(false);
                     } else {
-                        result.append_value(true)?;
+                        result.append_value(true);
                     }
                 }
 
@@ -444,11 +447,11 @@ pub fn create_if_udf() -> ScalarUDF {
         let left = cast(&left, &return_type)?;
         let right = cast(&right, &return_type)?;
 
-        let result = if_then_else(
-            &cond_array.as_any().downcast_ref::<BooleanArray>().unwrap(),
-            left,
-            right,
-            &return_type,
+        // A NULL condition selects the negative branch
+        let result = zip(
+            cond_array.as_any().downcast_ref::<BooleanArray>().unwrap(),
+            &left,
+            &right,
         )?;
 
         Ok(result)
@@ -460,7 +463,7 @@ pub fn create_if_udf() -> ScalarUDF {
         let base_type = common_type_coercion(&types[1], &types[2]).ok_or_else(|| {
             DataFusionError::Execution(format!(
                 "Positive and negative results must be the same type, actual: [{}, {}]",
-                &types[1], &types[2],
+                types[1], types[2],
             ))
         })?;
 
@@ -491,7 +494,7 @@ pub fn create_least_udf() -> ScalarUDF {
             base_type = common_type_coercion(&base_type, arg.data_type()).ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "Unable to coercion types, actual: [{}, {}]",
-                    &base_type,
+                    base_type,
                     arg.data_type(),
                 ))
             })?;
@@ -499,9 +502,9 @@ pub fn create_least_udf() -> ScalarUDF {
 
         // Creating a new builder with the base_type
         let mut builder: Box<dyn ArrayBuilder> = match base_type {
-            DataType::UInt64 => Box::new(UInt64Builder::new(array_len)),
-            DataType::Int64 => Box::new(Int64Builder::new(array_len)),
-            DataType::Float64 => Box::new(Float64Builder::new(array_len)),
+            DataType::UInt64 => Box::new(UInt64Builder::with_capacity(array_len)),
+            DataType::Int64 => Box::new(Int64Builder::with_capacity(array_len)),
+            DataType::Float64 => Box::new(Float64Builder::with_capacity(array_len)),
             _ => {
                 return Err(DataFusionError::NotImplemented(format!(
                     "unsupported type in greatest function, actual: {}",
@@ -540,18 +543,18 @@ pub fn create_least_udf() -> ScalarUDF {
                         .as_any_mut()
                         .downcast_mut::<UInt64Builder>()
                         .unwrap();
-                    builder.append_value(v)?;
+                    builder.append_value(v);
                 }
                 Some(ScalarValue::Int64(Some(v))) => {
                     let builder = builder.as_any_mut().downcast_mut::<Int64Builder>().unwrap();
-                    builder.append_value(v)?;
+                    builder.append_value(v);
                 }
                 Some(ScalarValue::Float64(Some(v))) => {
                     let builder = builder
                         .as_any_mut()
                         .downcast_mut::<Float64Builder>()
                         .unwrap();
-                    builder.append_value(v)?;
+                    builder.append_value(v);
                 }
                 _ => match base_type {
                     DataType::UInt64 => {
@@ -559,18 +562,18 @@ pub fn create_least_udf() -> ScalarUDF {
                             .as_any_mut()
                             .downcast_mut::<UInt64Builder>()
                             .unwrap();
-                        builder.append_null()?;
+                        builder.append_null();
                     }
                     DataType::Int64 => {
                         let builder = builder.as_any_mut().downcast_mut::<Int64Builder>().unwrap();
-                        builder.append_null()?;
+                        builder.append_null();
                     }
                     DataType::Float64 => {
                         let builder = builder
                             .as_any_mut()
                             .downcast_mut::<Float64Builder>()
                             .unwrap();
-                        builder.append_null()?;
+                        builder.append_null();
                     }
                     _ => {
                         return Err(DataFusionError::NotImplemented(format!(
@@ -596,7 +599,7 @@ pub fn create_least_udf() -> ScalarUDF {
             base_type = common_type_coercion(&base_type, t).ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "Unable to coercion types, actual: [{}, {}]",
-                    &base_type, t,
+                    base_type, t,
                 ))
             })?;
         }
@@ -631,7 +634,7 @@ pub fn create_greatest_udf() -> ScalarUDF {
             base_type = common_type_coercion(&base_type, arg.data_type()).ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "Unable to coercion types, actual: [{}, {}]",
-                    &base_type,
+                    base_type,
                     arg.data_type(),
                 ))
             })?;
@@ -639,9 +642,9 @@ pub fn create_greatest_udf() -> ScalarUDF {
 
         // Creating a new builder with the base_type
         let mut builder: Box<dyn ArrayBuilder> = match base_type {
-            DataType::UInt64 => Box::new(UInt64Builder::new(array_len)),
-            DataType::Int64 => Box::new(Int64Builder::new(array_len)),
-            DataType::Float64 => Box::new(Float64Builder::new(array_len)),
+            DataType::UInt64 => Box::new(UInt64Builder::with_capacity(array_len)),
+            DataType::Int64 => Box::new(Int64Builder::with_capacity(array_len)),
+            DataType::Float64 => Box::new(Float64Builder::with_capacity(array_len)),
             _ => {
                 return Err(DataFusionError::NotImplemented(format!(
                     "unsupported type in greatest function, actual: {}",
@@ -680,18 +683,18 @@ pub fn create_greatest_udf() -> ScalarUDF {
                         .as_any_mut()
                         .downcast_mut::<UInt64Builder>()
                         .unwrap();
-                    builder.append_value(v)?;
+                    builder.append_value(v);
                 }
                 Some(ScalarValue::Int64(Some(v))) => {
                     let builder = builder.as_any_mut().downcast_mut::<Int64Builder>().unwrap();
-                    builder.append_value(v)?;
+                    builder.append_value(v);
                 }
                 Some(ScalarValue::Float64(Some(v))) => {
                     let builder = builder
                         .as_any_mut()
                         .downcast_mut::<Float64Builder>()
                         .unwrap();
-                    builder.append_value(v)?;
+                    builder.append_value(v);
                 }
                 _ => match base_type {
                     DataType::UInt64 => {
@@ -699,18 +702,18 @@ pub fn create_greatest_udf() -> ScalarUDF {
                             .as_any_mut()
                             .downcast_mut::<UInt64Builder>()
                             .unwrap();
-                        builder.append_null()?;
+                        builder.append_null();
                     }
                     DataType::Int64 => {
                         let builder = builder.as_any_mut().downcast_mut::<Int64Builder>().unwrap();
-                        builder.append_null()?;
+                        builder.append_null();
                     }
                     DataType::Float64 => {
                         let builder = builder
                             .as_any_mut()
                             .downcast_mut::<Float64Builder>()
                             .unwrap();
-                        builder.append_null()?;
+                        builder.append_null();
                     }
                     _ => {
                         return Err(DataFusionError::NotImplemented(format!(
@@ -736,7 +739,7 @@ pub fn create_greatest_udf() -> ScalarUDF {
             base_type = common_type_coercion(&base_type, t).ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "Unable to coercion types, actual: [{}, {}]",
-                    &base_type, t,
+                    base_type, t,
                 ))
             })?;
         }
@@ -786,24 +789,46 @@ pub fn create_ends_with_udf() -> ScalarUDF {
 
 pub fn create_to_date_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |args: &[ArrayRef]| {
-        assert!(args.len() == 2 || args.len() == 3);
+        assert!(args.len() == 2);
 
-        return Err(DataFusionError::NotImplemented(format!(
-            "to_date is not implemented, it's stub"
-        )));
+        let dates = downcast_string_arg!(args[0], "date", i32);
+        let formats = downcast_string_arg!(args[1], "format", i32);
+
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let mut builder = Date32Builder::with_capacity(dates.len());
+        for i in 0..dates.len() {
+            if dates.is_null(i) || formats.is_null(i) {
+                builder.append_null();
+                continue;
+            }
+
+            let chrono_format = match formats.value(i) {
+                "YYYY-MM-DD" | "yyyy-MM-dd" => "%Y-%m-%d",
+                format => {
+                    return Err(DataFusionError::NotImplemented(format!(
+                        "TO_DATE format is not supported: {}",
+                        format
+                    )))
+                }
+            };
+            let date = NaiveDate::parse_from_str(dates.value(i), chrono_format).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "Error parsing {:?} in TO_DATE: {}",
+                    dates.value(i),
+                    e
+                ))
+            })?;
+            builder.append_value(date.signed_duration_since(epoch).num_days() as i32);
+        }
+
+        Ok(Arc::new(builder.finish()) as ArrayRef)
     });
 
     let return_type: ReturnTypeFunction = Arc::new(move |_| Ok(Arc::new(DataType::Date32)));
 
     ScalarUDF::new(
         "to_date",
-        &Signature::one_of(
-            vec![
-                TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
-                TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8, DataType::Boolean]),
-            ],
-            Volatility::Immutable,
-        ),
+        &Signature::exact(vec![DataType::Utf8, DataType::Utf8], Volatility::Immutable),
         &return_type,
         &fun,
     )
@@ -849,14 +874,14 @@ pub fn create_time_format_udf() -> ScalarUDF {
             )));
         }
 
-        if input_date != 0 {
+        if input_date != IntervalDayTimeType::make_value(0, 0) {
             return Err(DataFusionError::NotImplemented(format!(
                 "time_format is not implemented, it's stub"
             )));
         }
 
-        let mut result = StringBuilder::new(1);
-        result.append_value("00:00".to_string())?;
+        let mut result = StringBuilder::new();
+        result.append_value("00:00".to_string());
 
         Ok(Arc::new(result.finish()) as ArrayRef)
     });
@@ -875,46 +900,39 @@ pub fn create_date_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |args: &[ArrayRef]| {
         assert!(args.len() == 1);
 
-        let mut args = args
-            .iter()
-            .map(|i| -> Result<ColumnarValue> {
-                if let Some(strings) = i.as_any().downcast_ref::<StringArray>() {
-                    let mut builder = TimestampNanosecondArray::builder(strings.len());
-                    for i in 0..strings.len() {
-                        builder.append_value(
-                            NaiveDateTime::parse_from_str(strings.value(i), "%Y-%m-%d %H:%M:%S%.f")
-                                .map_err(|e| DataFusionError::Execution(e.to_string()))?
-                                .and_utc()
-                                .timestamp_nanos_opt()
-                                .unwrap(),
-                        )?;
-                    }
-                    Ok(ColumnarValue::Array(Arc::new(builder.finish())))
-                } else {
-                    assert!(i
-                        .as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .is_some());
-                    Ok(ColumnarValue::Array(i.clone()))
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        args.insert(
-            0,
-            ColumnarValue::Scalar(ScalarValue::Utf8(Some("day".to_string()))),
-        );
+        const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
 
-        let res = date_trunc(args.as_slice())?;
-        match res {
-            ColumnarValue::Array(a) => Ok(a),
-            ColumnarValue::Scalar(_) => Err(DataFusionError::Internal(
-                "Date trunc returned scalar value for array input".to_string(),
-            )),
+        let mut builder = Date32Builder::with_capacity(args[0].len());
+        if let Some(strings) = args[0].as_any().downcast_ref::<StringArray>() {
+            for i in 0..strings.len() {
+                if strings.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let date = parse_date_str(strings.value(i))?.date();
+                    builder.append_value(date.signed_duration_since(epoch).num_days() as i32);
+                }
+            }
+        } else if let Some(timestamps) = args[0].as_any().downcast_ref::<TimestampNanosecondArray>()
+        {
+            for i in 0..timestamps.len() {
+                if timestamps.is_null(i) {
+                    builder.append_null();
+                } else {
+                    builder.append_value(timestamps.value(i).div_euclid(NANOS_PER_DAY) as i32);
+                }
+            }
+        } else {
+            return Err(DataFusionError::Execution(format!(
+                "DATE expects a string or timestamp argument, actual: {}",
+                args[0].data_type()
+            )));
         }
+
+        Ok(Arc::new(builder.finish()) as ArrayRef)
     });
 
-    let return_type: ReturnTypeFunction =
-        Arc::new(move |_| Ok(Arc::new(DataType::Timestamp(TimeUnit::Nanosecond, None))));
+    let return_type: ReturnTypeFunction = Arc::new(move |_| Ok(Arc::new(DataType::Date32)));
 
     ScalarUDF::new(
         "date",
@@ -934,8 +952,7 @@ pub fn create_date_udf() -> ScalarUDF {
 pub fn create_makedate_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| todo!("Not implemented"));
 
-    let return_type: ReturnTypeFunction =
-        Arc::new(move |_| Ok(Arc::new(DataType::Timestamp(TimeUnit::Millisecond, None))));
+    let return_type: ReturnTypeFunction = Arc::new(move |_| Ok(Arc::new(DataType::Date32)));
 
     ScalarUDF::new(
         "makedate",
@@ -1083,16 +1100,17 @@ macro_rules! date_math_udf {
         let mut builder = TimestampNanosecondArray::builder(timestamps.len());
         for i in 0..timestamps.len() {
             if timestamps.is_null(i) || intervals.is_null(i) {
-                builder.append_null()?;
+                builder.append_null();
             } else {
                 let timestamp = timestamps.value_as_datetime(i).unwrap();
                 let interval = intervals.value(i).into();
+                let result = $FUN(timestamp, interval, $IS_ADD)?;
                 builder.append_value(
-                    $FUN(timestamp, interval, $IS_ADD)?
+                    result
                         .and_utc()
                         .timestamp_nanos_opt()
-                        .unwrap(),
-                )?;
+                        .ok_or_else(|| date_out_of_timestamp_range(result))?,
+                );
             }
         }
         return Ok(Arc::new(builder.finish()));
@@ -1145,7 +1163,7 @@ pub fn create_date_add_udf() -> ScalarUDF {
                     DataType::Interval(IntervalUnit::DayTime),
                 ]),
                 TypeSignature::Exact(vec![
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".to_string())),
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
                     DataType::Interval(IntervalUnit::DayTime),
                 ]),
                 TypeSignature::Exact(vec![
@@ -1153,7 +1171,7 @@ pub fn create_date_add_udf() -> ScalarUDF {
                     DataType::Interval(IntervalUnit::YearMonth),
                 ]),
                 TypeSignature::Exact(vec![
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".to_string())),
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
                     DataType::Interval(IntervalUnit::YearMonth),
                 ]),
                 TypeSignature::Exact(vec![
@@ -1161,7 +1179,7 @@ pub fn create_date_add_udf() -> ScalarUDF {
                     DataType::Interval(IntervalUnit::MonthDayNano),
                 ]),
                 TypeSignature::Exact(vec![
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".to_string())),
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
                     DataType::Interval(IntervalUnit::MonthDayNano),
                 ]),
             ],
@@ -1229,7 +1247,7 @@ pub fn create_date_sub_udf() -> ScalarUDF {
                     DataType::Interval(IntervalUnit::DayTime),
                 ]),
                 TypeSignature::Exact(vec![
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".to_string())),
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
                     DataType::Interval(IntervalUnit::DayTime),
                 ]),
                 TypeSignature::Exact(vec![
@@ -1237,7 +1255,7 @@ pub fn create_date_sub_udf() -> ScalarUDF {
                     DataType::Interval(IntervalUnit::YearMonth),
                 ]),
                 TypeSignature::Exact(vec![
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".to_string())),
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
                     DataType::Interval(IntervalUnit::YearMonth),
                 ]),
                 TypeSignature::Exact(vec![
@@ -1387,7 +1405,7 @@ fn postgres_datetime_format_to_iso(format: String) -> String {
         .replace("mi", "%M")
         .replace("SS", "%S")
         .replace("ss", "%S")
-        .replace(".US", "%.f")
+        .replace(".US", "%.6f")
         .replace("MM", "%m")
         .replace(".MS", "%.3f")
 }
@@ -1437,7 +1455,11 @@ pub fn create_str_to_date_udf() -> ScalarUDF {
             let res = res?;
 
             Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
-                Some(res.and_utc().timestamp_nanos_opt().unwrap()),
+                Some(
+                    res.and_utc()
+                        .timestamp_nanos_opt()
+                        .ok_or_else(|| date_out_of_timestamp_range(res))?,
+                ),
                 None,
             )))
         });
@@ -1452,6 +1474,10 @@ pub fn create_str_to_date_udf() -> ScalarUDF {
         &fun,
     )
 }
+
+/// The names `create_current_timestamp_udf` is registered under, whose body
+/// panics if the rewrite has not replaced it.
+pub const CURRENT_TIMESTAMP_STAND_INS: [&str; 2] = ["current_timestamp", "localtimestamp"];
 
 pub fn create_current_timestamp_udf(name: &str) -> ScalarUDF {
     let fun: Arc<dyn Fn(&[ColumnarValue]) -> Result<ColumnarValue> + Send + Sync> =
@@ -1523,11 +1549,11 @@ pub fn create_to_char_udf() -> ScalarUDF {
             let durations = durations.unwrap();
             let formats = downcast_string_arg!(&args[1], "format_str", i32);
 
-            let mut builder = StringBuilder::new(durations.len());
+            let mut builder = StringBuilder::with_capacity(durations.len(), durations.len());
 
             for (i, duration) in durations.iter().enumerate() {
                 if duration.is_zero() {
-                    builder.append_null().unwrap();
+                    builder.append_null();
                 } else {
                     let format = formats.value(i);
                     let format = postgres_datetime_format_to_iso(format.to_string())
@@ -1543,9 +1569,7 @@ pub fn create_to_char_udf() -> ScalarUDF {
                     let quarter = &format!("{}", timestamp.date().month0() / 3 + 1);
                     let format = format.replace("%q", quarter);
 
-                    builder
-                        .append_value(timestamp.format(&format).to_string())
-                        .unwrap();
+                    builder.append_value(timestamp.format(&format).to_string());
                 }
             }
 
@@ -1566,16 +1590,16 @@ pub fn create_current_schemas_udf() -> ScalarUDF {
     let current_schemas = make_scalar_function(move |args: &[ArrayRef]| {
         assert!(args.len() == 1);
 
-        let primitive_builder = StringBuilder::new(2);
+        let primitive_builder = StringBuilder::new();
         let mut builder = ListBuilder::new(primitive_builder);
 
         let including_implicit = downcast_boolean_arr!(&args[0], "implicit");
         for i in 0..including_implicit.len() {
             if including_implicit.value(i) {
-                builder.values().append_value("pg_catalog").unwrap();
+                builder.values().append_value("pg_catalog");
             }
-            builder.values().append_value("public").unwrap();
-            builder.append(true).unwrap();
+            builder.values().append_value("public");
+            builder.append(true);
         }
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
@@ -1584,7 +1608,7 @@ pub fn create_current_schemas_udf() -> ScalarUDF {
     create_udf(
         "current_schemas",
         vec![DataType::Boolean],
-        Arc::new(DataType::List(Box::new(Field::new(
+        Arc::new(DataType::List(Arc::new(Field::new(
             "item",
             DataType::Utf8,
             true,
@@ -1816,7 +1840,7 @@ pub fn create_pg_datetime_precision_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |args: &[ArrayRef]| {
         let typids = downcast_primitive_arg!(args[0], "typid", Int64Type);
         let typmods = downcast_primitive_arg!(args[1], "typmod", Int64Type);
-        let mut builder = Int64Builder::new(typids.len());
+        let mut builder = Int64Builder::with_capacity(typids.len());
         for i in 0..typids.len() {
             let typid = typids.value(i);
             let typmod = typmods.value(i);
@@ -1842,9 +1866,9 @@ pub fn create_pg_datetime_precision_udf() -> ScalarUDF {
             };
 
             if precision.is_some() {
-                builder.append_value(precision.unwrap()).unwrap();
+                builder.append_value(precision.unwrap());
             } else {
-                builder.append_null().unwrap();
+                builder.append_null();
             }
         }
 
@@ -1864,7 +1888,7 @@ pub fn create_pg_numeric_precision_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |args: &[ArrayRef]| {
         let typids = downcast_primitive_arg!(args[0], "typid", Int64Type);
         let typmods = downcast_primitive_arg!(args[1], "typmod", Int64Type);
-        let mut builder = Int64Builder::new(typids.len());
+        let mut builder = Int64Builder::with_capacity(typids.len());
         for i in 0..typids.len() {
             let typid = typids.value(i);
             let typmod = typmods.value(i);
@@ -1884,9 +1908,9 @@ pub fn create_pg_numeric_precision_udf() -> ScalarUDF {
             };
 
             if precision.is_some() {
-                builder.append_value(precision.unwrap()).unwrap();
+                builder.append_value(precision.unwrap());
             } else {
-                builder.append_null().unwrap();
+                builder.append_null();
             }
         }
 
@@ -1959,7 +1983,7 @@ pub fn create_pg_numeric_scale_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |args: &[ArrayRef]| {
         let typids = downcast_primitive_arg!(args[0], "typid", Int64Type);
         let typmods = downcast_primitive_arg!(args[1], "typmod", Int64Type);
-        let mut builder = Int64Builder::new(typids.len());
+        let mut builder = Int64Builder::with_capacity(typids.len());
         for i in 0..typids.len() {
             let typid = typids.value(i);
             let typmod = typmods.value(i);
@@ -1975,9 +1999,9 @@ pub fn create_pg_numeric_scale_udf() -> ScalarUDF {
             };
 
             if scale.is_some() {
-                builder.append_value(scale.unwrap()).unwrap();
+                builder.append_value(scale.unwrap());
             } else {
-                builder.append_null().unwrap();
+                builder.append_null();
             }
         }
 
@@ -2086,8 +2110,8 @@ pub fn create_pg_sleep_udf() -> ScalarUDF {
             thread::sleep(core::time::Duration::new(secs_arr.value(0) as u64, 0));
         }
 
-        let mut result = StringBuilder::new(1);
-        result.append_null()?;
+        let mut result = StringBuilder::new();
+        result.append_null();
 
         Ok(Arc::new(result.finish()))
     });
@@ -2233,8 +2257,218 @@ pub fn create_patch_measure_udaf() -> AggregateUDF {
     )
 }
 
+pub fn create_string_agg_udaf() -> AggregateUDF {
+    // The bytea variant is advertised to match Postgres' signatures, but only
+    // text values are supported; the accumulator errors on binary input
+    let signature = Signature::one_of(
+        vec![
+            TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
+            TypeSignature::Exact(vec![DataType::Binary, DataType::Binary]),
+        ],
+        Volatility::Immutable,
+    );
+    let return_type: ReturnTypeFunction =
+        Arc::new(|inputs| Ok(Arc::new(inputs.first().cloned().unwrap_or(DataType::Utf8))));
+    let accumulator: AccumulatorFunctionImplementation =
+        Arc::new(|distinct| Ok(Box::new(StringAggAccumulator::new(distinct))));
+    let state_type: StateTypeFunction = Arc::new(|_, _| {
+        Ok(Arc::new(vec![
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+        ]))
+    });
+    AggregateUDF::new(
+        "string_agg",
+        &signature,
+        &return_type,
+        &accumulator,
+        &state_type,
+    )
+}
+
+#[derive(Debug)]
+struct StringAggAccumulator {
+    values: Vec<String>,
+    delimiter: Option<String>,
+    distinct: bool,
+}
+
+impl StringAggAccumulator {
+    fn new(distinct: bool) -> Self {
+        Self {
+            values: vec![],
+            delimiter: None,
+            distinct,
+        }
+    }
+}
+
+impl Accumulator for StringAggAccumulator {
+    fn state(&self) -> Result<Vec<ScalarValue>> {
+        let values = self
+            .values
+            .iter()
+            .map(|v| ScalarValue::Utf8(Some(v.clone())))
+            .collect::<Vec<_>>();
+        let delimiter = match &self.delimiter {
+            Some(delimiter) => vec![ScalarValue::Utf8(Some(delimiter.clone()))],
+            None => vec![],
+        };
+        Ok(vec![
+            ScalarValue::List(Some(Box::new(values)), Box::new(DataType::Utf8)),
+            ScalarValue::List(Some(Box::new(delimiter)), Box::new(DataType::Utf8)),
+        ])
+    }
+
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if matches!(
+            values[0].data_type(),
+            DataType::Binary | DataType::LargeBinary
+        ) {
+            return Err(DataFusionError::NotImplemented(
+                "STRING_AGG over bytea values is not supported".to_string(),
+            ));
+        }
+        let value_array = cast(&values[0], &DataType::Utf8)?;
+        let value_array = value_array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("cast to Utf8 must produce a StringArray");
+        let delimiter_array = cast(&values[1], &DataType::Utf8)?;
+        let delimiter_array = delimiter_array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("cast to Utf8 must produce a StringArray");
+        for (value, delimiter) in value_array.iter().zip(delimiter_array.iter()) {
+            if self.delimiter.is_none() {
+                if let Some(delimiter) = delimiter {
+                    self.delimiter = Some(delimiter.to_string());
+                }
+            }
+            if let Some(value) = value {
+                self.values.push(value.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let values_list = states[0]
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                DataFusionError::Execution(
+                    "STRING_AGG state `values` must be a ListArray".to_string(),
+                )
+            })?;
+        for i in 0..values_list.len() {
+            if values_list.is_null(i) {
+                continue;
+            }
+            let row = values_list.value(i);
+            let row = cast(&row, &DataType::Utf8)?;
+            let row = row
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("cast to Utf8 must produce a StringArray");
+            for value in row.iter().flatten() {
+                self.values.push(value.to_string());
+            }
+        }
+
+        let delimiters_list = states[1]
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| {
+                DataFusionError::Execution(
+                    "STRING_AGG state `delimiter` must be a ListArray".to_string(),
+                )
+            })?;
+        for i in 0..delimiters_list.len() {
+            if self.delimiter.is_some() {
+                break;
+            }
+            if delimiters_list.is_null(i) {
+                continue;
+            }
+            let row = delimiters_list.value(i);
+            let row = cast(&row, &DataType::Utf8)?;
+            let row = row
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("cast to Utf8 must produce a StringArray");
+            if let Some(delimiter) = row.iter().flatten().next() {
+                self.delimiter = Some(delimiter.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self) -> Result<ScalarValue> {
+        if self.values.is_empty() {
+            return Ok(ScalarValue::Utf8(None));
+        }
+        let delimiter = self.delimiter.as_deref().unwrap_or("");
+        let result = if self.distinct {
+            self.values
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(delimiter)
+        } else {
+            self.values
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(delimiter)
+        };
+        Ok(ScalarValue::Utf8(Some(result)))
+    }
+}
+
+fn generate_series_validate_f64(start: f64, end: f64, step: f64) -> Result<()> {
+    for (name, value) in [
+        ("start value", start),
+        ("stop value", end),
+        ("step size", step),
+    ] {
+        if value.is_nan() {
+            return Err(DataFusionError::Execution(format!("{name} cannot be NaN")));
+        }
+        if value.is_infinite() {
+            return Err(DataFusionError::Execution(format!(
+                "{name} cannot be infinity"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The `n`-th element of the series, or `None` when it is past the type's range (and so past
+/// any `end`).
+fn generate_series_nth_i64(start: i64, step: i64, n: i64) -> Option<i64> {
+    (start as i128 + step as i128 * n as i128).try_into().ok()
+}
+
+/// The `n`-th element of the series. Computed from `start` instead of accumulating `step`, so
+/// rounding does not drift.
+fn generate_series_nth_f64(start: f64, step: f64, n: i64) -> Option<f64> {
+    Some(start + (n as f64) * step)
+}
+
+/// The step for `row`, a scalar step being shared by every row. `None` when it is NULL.
+fn generate_series_step<T: ArrowPrimitiveType>(
+    step_arr: &PrimitiveArray<T>,
+    row: usize,
+) -> Option<T::Native> {
+    let idx = if step_arr.len() > row { row } else { 0 };
+    step_arr.is_valid(idx).then(|| step_arr.value(idx))
+}
+
 macro_rules! generate_series_udtf {
-    ($ARGS:expr, $TYPE: ident, $PRIMITIVE_TYPE: ident) => {{
+    ($ARGS:expr, $TYPE: ident, $PRIMITIVE_TYPE: ident, $VALIDATE:expr, $NTH:expr) => {{
         let mut section_sizes: Vec<usize> = Vec::new();
         let l_arr = &$ARGS[0].as_any().downcast_ref::<PrimitiveArray<$TYPE>>();
         if l_arr.is_some() {
@@ -2247,30 +2481,38 @@ macro_rules! generate_series_udtf {
                 &step_arr
             };
 
-            let mut builder = PrimitiveBuilder::<$TYPE>::new(1);
+            let mut builder = PrimitiveBuilder::<$TYPE>::with_capacity(1);
             for (i, (start, end)) in l_arr.iter().zip(r_arr.iter()).enumerate() {
-                let step = if step_arr.len() > i {
-                    step_arr.value(i)
-                } else {
-                    step_arr.value(0)
+                // generate_series is strict: a NULL argument yields no rows, as in Postgres.
+                let (Some(start), Some(end), Some(step)) =
+                    (start, end, generate_series_step(step_arr, i))
+                else {
+                    section_sizes.push(0);
+                    continue;
                 };
+                $VALIDATE(start, end, step)?;
 
-                let start = start.unwrap();
-                let end = end.unwrap();
-                let mut section_size: i64 = 0;
+                let mut n: i64 = 0;
                 if start <= end && step > 0 as $PRIMITIVE_TYPE {
-                    let mut current = start;
-                    loop {
+                    let mut last = None;
+                    while let Some(current) = $NTH(start, step, n) {
                         if current > end {
                             break;
                         }
-                        builder.append_value(current).unwrap();
-
-                        section_size += 1;
-                        current += step;
+                        // A float step below the precision of `current` rounds to the previous
+                        // value: the series would repeat it, or never reach `end`.
+                        if last.is_some_and(|last| current <= last) {
+                            return Err(DataFusionError::Execution(
+                                "step size is below the float precision of the series values"
+                                    .to_string(),
+                            ));
+                        }
+                        builder.append_value(current);
+                        last = Some(current);
+                        n += 1;
                     }
                 }
-                section_sizes.push(section_size as usize);
+                section_sizes.push(n as usize);
             }
 
             return Ok((Arc::new(builder.finish()) as ArrayRef, section_sizes));
@@ -2289,26 +2531,27 @@ macro_rules! generate_series_helper_date32 {
                 ))
             })?;
         let res = date_addsub_month_day_nano(current_dt, $STEP, true)?;
-        $CURRENT = (res.and_utc().timestamp() / 86400) as $PRIMITIVE_TYPE;
+        $CURRENT = Date32Type::from_naive_date(res.date());
     };
 }
 
 macro_rules! generate_series_helper_timestamp {
     ($CURRENT:ident, $STEP:ident, $PRIMITIVE_TYPE: ident) => {
-        let current_dt = ::chrono::DateTime::from_timestamp(
-            ($CURRENT as i64) / 1_000_000_000,
-            ($CURRENT % 1_000_000_000) as u32,
-        )
-        .map(|dt| dt.naive_utc())
-        .ok_or_else(|| {
-            DataFusionError::Execution(format!(
-                "Cannot convert timestamp to NaiveDateTime: {}",
-                $CURRENT
-            ))
-        })?;
+        let current_dt = timestamp_ns_to_datetime_checked($CURRENT)?;
         let res = date_addsub_month_day_nano(current_dt, $STEP, true)?;
-        $CURRENT = res.and_utc().timestamp_nanos_opt().unwrap() as $PRIMITIVE_TYPE;
+        // A step past 2262-04-11 has no nanosecond timestamp, so it is also past `end`: stop.
+        let Some(next) = res.and_utc().timestamp_nanos_opt() else {
+            break;
+        };
+        $CURRENT = next as $PRIMITIVE_TYPE;
     };
+}
+
+/// Postgres compares intervals with a month counted as 30 days, so `1 month -40 days` is
+/// negative even though its month part is positive.
+fn generate_series_interval_is_positive(step: IntervalMonthDayNano) -> bool {
+    let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(step);
+    (months as i128 * 30 + days as i128) * 86_400_000_000_000 + nanos as i128 > 0
 }
 
 macro_rules! generate_series_non_primitive_udtf {
@@ -2329,30 +2572,36 @@ macro_rules! generate_series_non_primitive_udtf {
                 &step_arr
             };
 
-            let mut builder = PrimitiveBuilder::<$TYPE>::new(1);
+            let mut builder = PrimitiveBuilder::<$TYPE>::with_capacity(1);
             for (i, (start, end)) in l_arr.iter().zip(r_arr.iter()).enumerate() {
-                let step = if step_arr.len() > i {
-                    step_arr.value(i)
-                } else {
-                    step_arr.value(0)
+                // generate_series is strict: a NULL argument yields no rows, as in Postgres.
+                let (Some(start), Some(end), Some(step)) =
+                    (start, end, generate_series_step(step_arr, i))
+                else {
+                    section_sizes.push(0);
+                    continue;
                 };
 
-                if let (Some(start), Some(end)) = (start, end) {
-                    let mut section_size: i64 = 0;
-                    if start <= end && step > 0 {
-                        let mut current = start;
-                        loop {
-                            if current > end {
-                                break;
-                            }
-                            builder.append_value(current).unwrap();
+                let mut section_size: usize = 0;
+                if generate_series_interval_is_positive(step) {
+                    let mut current = start;
+                    while current <= end {
+                        builder.append_value(current);
 
-                            section_size += 1;
-                            $HANDLE_MACRO!(current, step, $PRIMITIVE_TYPE);
+                        section_size += 1;
+                        let previous = current;
+                        $HANDLE_MACRO!(current, step, $PRIMITIVE_TYPE);
+                        // A sub-day step on a date rounds back to the same day, and a
+                        // mixed-sign interval can be positive yet not move a given date
+                        // forward (Jan 31 + `1 month -29 days`).
+                        if current <= previous {
+                            return Err(DataFusionError::Execution(
+                                "step size does not advance the series".to_string(),
+                            ));
                         }
                     }
-                    section_sizes.push(section_size as usize);
                 }
+                section_sizes.push(section_size);
             }
 
             return Ok((Arc::new(builder.finish()) as ArrayRef, section_sizes));
@@ -2365,9 +2614,21 @@ pub fn create_generate_series_udtf() -> TableUDF {
         assert!(args.len() == 2 || args.len() == 3);
 
         if args[0].as_any().downcast_ref::<Int64Array>().is_some() {
-            generate_series_udtf!(args, Int64Type, i64)
+            generate_series_udtf!(
+                args,
+                Int64Type,
+                i64,
+                |_: i64, _: i64, _: i64| -> Result<()> { Ok(()) },
+                generate_series_nth_i64
+            )
         } else if args[0].as_any().downcast_ref::<Float64Array>().is_some() {
-            generate_series_udtf!(args, Float64Type, f64)
+            generate_series_udtf!(
+                args,
+                Float64Type,
+                f64,
+                generate_series_validate_f64,
+                generate_series_nth_f64
+            )
         } else if args[0].as_any().downcast_ref::<Date32Array>().is_some() {
             generate_series_non_primitive_udtf!(
                 args,
@@ -2562,7 +2823,7 @@ fn create_array_lower_upper_fun(upper: bool) -> ScalarFunctionImplementation {
             None
         };
 
-        let mut builder = Int32Builder::new(input_arr.len());
+        let mut builder = Int32Builder::with_capacity(input_arr.len());
 
         for (idx, element) in input_arr.iter().enumerate() {
             let element_dim = if let Some(d) = dims {
@@ -2581,19 +2842,19 @@ fn create_array_lower_upper_fun(upper: bool) -> ScalarFunctionImplementation {
                     element_dim
                 )));
             } else if element_dim < 1 {
-                builder.append_null()?;
+                builder.append_null();
             } else {
                 match element {
-                    None => builder.append_null()?,
+                    None => builder.append_null(),
                     Some(arr) => {
                         if arr.len() == 0 {
-                            builder.append_null()?
+                            builder.append_null()
                         } else if upper {
-                            builder.append_value(arr.len() as i32)?
+                            builder.append_value(arr.len() as i32)
                         } else {
                             // PostgreSQL allows to define array with n-based arrays,
                             // e.g. '[-7:-5]={1,2,3}'::int[], but it's not possible in the DF
-                            builder.append_value(1)?
+                            builder.append_value(1)
                         }
                     }
                 }
@@ -2630,8 +2891,8 @@ pub fn create_array_lower_udf() -> ScalarUDF {
 /// Returns the OID of the current session's temporary schema, or zero if it has none (because it has not created any temporary tables).
 pub fn create_pg_my_temp_schema() -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = Int64Builder::new(1);
-        builder.append_value(0).unwrap();
+        let mut builder = Int64Builder::with_capacity(1);
+        builder.append_value(0);
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -2704,7 +2965,7 @@ pub fn create_generate_subscripts_udtf() -> TableUDF {
             None
         };
 
-        let mut result = Int64Builder::new(0);
+        let mut result = Int64Builder::with_capacity(0);
         let mut section_sizes: Vec<usize> = Vec::new();
 
         for i in 0..input_arr.len() {
@@ -2721,7 +2982,7 @@ pub fn create_generate_subscripts_udtf() -> TableUDF {
             };
 
             for _ in 0..current_row.len() {
-                result.append_value(current_step)?;
+                result.append_value(current_step);
 
                 if reverse {
                     current_step -= step_arr.value(i);
@@ -2769,8 +3030,8 @@ pub fn create_pg_expandarray_udtf() -> TableUDF {
         }
         let arr = arr.unwrap();
 
-        let mut value_builder = Int64Builder::new(1);
-        let mut index_builder = Int64Builder::new(1);
+        let mut value_builder = Int64Builder::with_capacity(1);
+        let mut index_builder = Int64Builder::with_capacity(1);
 
         let mut section_sizes: Vec<usize> = Vec::new();
         let mut total_count: usize = 0;
@@ -2791,8 +3052,8 @@ pub fn create_pg_expandarray_udtf() -> TableUDF {
             let values_arr = values_arr.unwrap();
 
             for j in 0..values_arr.len() {
-                value_builder.append_value(values_arr.value(j)).unwrap();
-                index_builder.append_value((j + 1) as i64).unwrap();
+                value_builder.append_value(values_arr.value(j));
+                index_builder.append_value((j + 1) as i64);
             }
 
             section_sizes.push(values_arr.len());
@@ -2806,7 +3067,7 @@ pub fn create_pg_expandarray_udtf() -> TableUDF {
 
         let mut builder = StructBuilder::new(fields(), field_builders);
         for _ in 0..total_count {
-            builder.append(true).unwrap();
+            builder.append(true);
         }
 
         Ok((Arc::new(builder.finish()) as ArrayRef, section_sizes))
@@ -2815,18 +3076,18 @@ pub fn create_pg_expandarray_udtf() -> TableUDF {
     let return_type: ReturnTypeFunction =
         // FIXME: it is likely more correct to analyze List type and match type of `x`.
         // For now, in order to avoid unexpected breakages, this is left as `Int64`.
-        Arc::new(move |_| Ok(Arc::new(DataType::Struct(fields()))));
+        Arc::new(move |_| Ok(Arc::new(DataType::Struct(fields().into()))));
 
     TableUDF::new(
         "information_schema._pg_expandarray",
         &Signature::one_of(
             vec![
-                TypeSignature::Exact(vec![DataType::List(Box::new(Field::new(
+                TypeSignature::Exact(vec![DataType::List(Arc::new(Field::new(
                     "item",
                     DataType::Int64,
                     true,
                 )))]),
-                TypeSignature::Exact(vec![DataType::List(Box::new(Field::new(
+                TypeSignature::Exact(vec![DataType::List(Arc::new(Field::new(
                     "item",
                     DataType::Int16,
                     true,
@@ -3041,11 +3302,11 @@ pub fn create_cube_regclass_cast_udf() -> ScalarUDF {
         match args[0].data_type() {
             DataType::Utf8 => {
                 let string_arr = downcast_string_arg!(args[0], "expr", i32);
-                let mut builder = Int64Builder::new(args[0].len());
+                let mut builder = Int64Builder::with_capacity(args[0].len());
 
                 for value in string_arr {
                     match value {
-                        None => builder.append_null()?,
+                        None => builder.append_null(),
                         Some(as_str) => {
                             match PgType::get_all().iter().find(|e| e.typname == as_str) {
                                 None => {
@@ -3054,7 +3315,7 @@ pub fn create_cube_regclass_cast_udf() -> ScalarUDF {
                                     // For now, we'll return 0 so metabase can sync without failing
                                     // TODO actually read `pg_type`
                                     if as_str.contains('.') {
-                                        builder.append_value(0)?;
+                                        builder.append_value(0);
                                     } else {
                                         return Err(DataFusionError::Execution(format!(
                                             "Unable to cast expression to Regclass: Unknown type: {}",
@@ -3063,7 +3324,7 @@ pub fn create_cube_regclass_cast_udf() -> ScalarUDF {
                                     }
                                 }
                                 Some(ty) => {
-                                    builder.append_value(ty.oid as i64)?;
+                                    builder.append_value(ty.oid as i64);
                                 }
                             }
                         }
@@ -3125,10 +3386,10 @@ pub fn create_col_description_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |args: &[ArrayRef]| {
         // Ensure the output array has the same length as the input
         let input_length = args[0].len();
-        let mut builder = StringBuilder::new(input_length);
+        let mut builder = StringBuilder::with_capacity(input_length, input_length);
 
         for _ in 0..input_length {
-            builder.append_null()?;
+            builder.append_null();
         }
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
@@ -3175,11 +3436,11 @@ pub fn create_format_udf() -> ScalarUDF {
         }
 
         let format_strings = downcast_string_arg!(&args[0], "format_str", i32);
-        let mut builder = StringBuilder::new(format_strings.len());
+        let mut builder = StringBuilder::with_capacity(format_strings.len(), format_strings.len());
 
         for i in 0..format_strings.len() {
             if format_strings.is_null(i) {
-                builder.append_null()?;
+                builder.append_null();
                 continue;
             }
 
@@ -3299,7 +3560,7 @@ pub fn create_format_udf() -> ScalarUDF {
                 }
             }
 
-            builder.append_value(result)?;
+            builder.append_value(result);
         }
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
@@ -3364,6 +3625,12 @@ pub fn create_position_udf() -> ScalarUDF {
     )
 }
 
+/// Error for a date or datetime no nanosecond timestamp can hold, i.e. one outside
+/// 1677-09-21..2262-04-11.
+fn date_out_of_timestamp_range(date: impl std::fmt::Display) -> DataFusionError {
+    DataFusionError::Execution(format!("Date {} is out of range for a timestamp", date))
+}
+
 pub fn create_date_to_timestamp_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |args: &[ArrayRef]| {
         assert!(args.len() == 1);
@@ -3376,12 +3643,23 @@ pub fn create_date_to_timestamp_udf() -> ScalarUDF {
                     .iter()
                     .map(|date| {
                         date.map(|date| {
-                            let nanoseconds_in_day = 86_400_000_000_000_i64;
-                            let timestamp = date as i64 * nanoseconds_in_day;
-                            timestamp
+                            const NANOSECONDS_IN_DAY: i64 = 86_400_000_000_000;
+                            (date as i64)
+                                .checked_mul(NANOSECONDS_IN_DAY)
+                                .ok_or_else(|| {
+                                    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+                                    match epoch.checked_add_signed(Duration::days(date as i64)) {
+                                        Some(date) => date_out_of_timestamp_range(date),
+                                        None => date_out_of_timestamp_range(format!(
+                                            "{} days from 1970-01-01",
+                                            date
+                                        )),
+                                    }
+                                })
                         })
+                        .transpose()
                     })
-                    .collect::<PrimitiveArray<TimestampNanosecondType>>();
+                    .collect::<Result<PrimitiveArray<TimestampNanosecondType>>>()?;
 
                 Ok(Arc::new(result) as ArrayRef)
             }
@@ -3399,12 +3677,11 @@ pub fn create_date_to_timestamp_udf() -> ScalarUDF {
                                     "Cannot initalize default zero NaiveTime".to_string(),
                                 ),
                             )?;
-                            Ok(Some(
-                                NaiveDateTime::new(date, time)
-                                    .and_utc()
-                                    .timestamp_nanos_opt()
-                                    .unwrap(),
-                            ))
+                            NaiveDateTime::new(date, time)
+                                .and_utc()
+                                .timestamp_nanos_opt()
+                                .ok_or_else(|| date_out_of_timestamp_range(date))
+                                .map(Some)
                         }
                         None => Ok(None),
                     })
@@ -3570,11 +3847,11 @@ pub fn create_array_to_string_udf() -> ScalarUDF {
         let input_arr = downcast_list_arg!(args[0], "strs");
         let join_strs = downcast_string_arg!(args[1], "join_str", i32);
 
-        let mut builder = StringBuilder::new(input_arr.len());
+        let mut builder = StringBuilder::with_capacity(input_arr.len(), input_arr.len());
 
         for i in 0..input_arr.len() {
             if input_arr.is_null(i) || join_strs.is_null(i) {
-                builder.append_null()?;
+                builder.append_null();
                 continue;
             }
 
@@ -3584,7 +3861,7 @@ pub fn create_array_to_string_udf() -> ScalarUDF {
             let joined_string =
                 itertools::Itertools::intersperse(strings.iter().flatten(), join_str)
                     .collect::<String>();
-            builder.append_value(joined_string)?;
+            builder.append_value(joined_string);
         }
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
@@ -3593,7 +3870,7 @@ pub fn create_array_to_string_udf() -> ScalarUDF {
     create_udf(
         "array_to_string",
         vec![
-            DataType::List(Box::new(Field::new("item", DataType::Utf8, true))),
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
             DataType::Utf8,
         ],
         Arc::new(DataType::Utf8),
@@ -3687,7 +3964,7 @@ pub fn create_age_udf() -> ScalarUDF {
                 .map(|older_date| {
                     older_date
                         .map(|older_date| {
-                            let older_date = timestamp_ns_to_datetime(older_date);
+                            let older_date = timestamp_ns_to_datetime_checked(older_date)?;
                             timestamp_difference_to_interval_month_day_nano(
                                 current_date,
                                 older_date,
@@ -3710,8 +3987,8 @@ pub fn create_age_udf() -> ScalarUDF {
                 .zip(older_dates)
                 .map(|dates| match dates {
                     (Some(newer_date), Some(older_date)) => {
-                        let newer_date = timestamp_ns_to_datetime(newer_date);
-                        let older_date = timestamp_ns_to_datetime(older_date);
+                        let newer_date = timestamp_ns_to_datetime_checked(newer_date)?;
+                        let older_date = timestamp_ns_to_datetime_checked(older_date)?;
                         timestamp_difference_to_interval_month_day_nano(newer_date, older_date)
                             .map(Some)
                     }
@@ -3754,12 +4031,18 @@ pub fn create_age_udf() -> ScalarUDF {
     )
 }
 
+fn timestamp_ns_to_datetime_checked(v: i64) -> Result<NaiveDateTime> {
+    timestamp_ns_to_datetime(v).ok_or_else(|| {
+        DataFusionError::Execution(format!("Cannot convert timestamp to NaiveDateTime: {}", v))
+    })
+}
+
 fn timestamp_difference_to_interval_month_day_nano(
     newer_date: NaiveDateTime,
     older_date: NaiveDateTime,
-) -> Result<i128> {
+) -> Result<IntervalMonthDayNano> {
     if newer_date == older_date {
-        return Ok(0);
+        return Ok(IntervalMonthDayNanoType::make_value(0, 0, 0));
     }
     let mut newer_date = newer_date;
     let mut older_date = older_date;
@@ -3909,8 +4192,8 @@ pub fn create_udtf_stub(
 
 pub fn create_inet_server_addr_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |_: &[ArrayRef]| {
-        let mut builder = StringBuilder::new(1);
-        builder.append_value("127.0.0.1/32").unwrap();
+        let mut builder = StringBuilder::new();
+        builder.append_value("127.0.0.1/32");
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -3984,8 +4267,8 @@ pub fn create_pg_postmaster_start_time_udf() -> ScalarUDF {
         .expect("Unable to get current time as nanoseconds");
 
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = TimestampNanosecondBuilder::new(1);
-        builder.append_value(fun_registration_nanos).unwrap();
+        let mut builder = TimestampNanosecondBuilder::with_capacity(1);
+        builder.append_value(fun_registration_nanos);
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -4003,8 +4286,8 @@ pub fn create_pg_postmaster_start_time_udf() -> ScalarUDF {
 
 pub fn create_txid_current_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = Int64Builder::new(1);
-        builder.append_value(1).unwrap();
+        let mut builder = Int64Builder::with_capacity(1);
+        builder.append_value(1);
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -4021,8 +4304,8 @@ pub fn create_txid_current_udf() -> ScalarUDF {
 
 pub fn create_pg_is_in_recovery_udf() -> ScalarUDF {
     let fun = make_scalar_function(move |_args: &[ArrayRef]| {
-        let mut builder = BooleanBuilder::new(1);
-        builder.append_value(false).unwrap();
+        let mut builder = BooleanBuilder::with_capacity(1);
+        builder.append_value(false);
 
         Ok(Arc::new(builder.finish()) as ArrayRef)
     });
@@ -4116,7 +4399,7 @@ pub fn register_fun_stubs(mut ctx: SessionContext) -> SessionContext {
 
     macro_rules! __typ {
         (List<$LTYP:ident>) => {
-            DataType::List(Box::new(Field::new("item", DataType::$LTYP, true)))
+            DataType::List(Arc::new(Field::new("item", DataType::$LTYP, true)))
         };
         (ListUtf8) => {
             __typ!(List<Utf8>)
@@ -4134,7 +4417,7 @@ pub fn register_fun_stubs(mut ctx: SessionContext) -> SessionContext {
             DataType::Timestamp(TimeUnit::Nanosecond, None)
         };
         (TimestampTz) => {
-            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".to_string()))
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
         };
         (Oid) => {
             __typ!(UInt32)
@@ -5194,10 +5477,16 @@ pub fn register_fun_stubs(mut ctx: SessionContext) -> SessionContext {
         vol = Stable
     );
     register_fun_stub!(udf, "unistr", tsig = [Utf8], rettyp = Utf8);
+    // In Postgres the bucket count is int4, but integer literals are parsed as Int64 here,
+    // and Int64 is never coerced down to Int32. Accept both so that a plain literal count
+    // like "width_bucket(x, 0, 100, 10)" plans.
     register_fun_stub!(
         udf,
         "width_bucket",
-        tsig = [Float64, Float64, Float64, Int32],
+        tsigs = [
+            [Float64, Float64, Float64, Int32],
+            [Float64, Float64, Float64, Int64],
+        ],
         rettyp = Int32
     );
     // TODO: "width_bucket" also has a two-arg variant with anyarray args
@@ -5208,11 +5497,6 @@ pub fn register_fun_stubs(mut ctx: SessionContext) -> SessionContext {
     register_fun_stub!(udaf, "bit_xor", tsigs = [[Int16], [Int32], [Int64],]);
     register_fun_stub!(udaf, "every", tsig = [Boolean], rettyp = Boolean);
     register_fun_stub!(udaf, "median", argc = 1);
-    register_fun_stub!(
-        udaf,
-        "string_agg",
-        tsigs = [[Utf8, Utf8], [Binary, Binary],]
-    );
     register_fun_stub!(
         udaf,
         "regr_avgx",

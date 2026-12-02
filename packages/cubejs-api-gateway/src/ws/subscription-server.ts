@@ -1,13 +1,15 @@
 import { v4 as uuidv4 } from 'uuid';
 import type { ZodError } from 'zod';
+import { isValidRequestId } from '@cubejs-backend/shared';
 
 import { UserError } from '../user-error';
 import { ExtendedRequestContext, ContextAcceptorFn } from '../interfaces';
 import { CubejsHandlerError } from '../cubejs-handler-error';
 import {
   authMessageSchema,
-  unsubscribeMessageSchema,
+  rewriteLegacyUnsubscribe,
   methodMessageSchema,
+  validateMessageId,
   WsMessage,
 } from './message-schema';
 
@@ -18,7 +20,7 @@ const methodParams: Record<string, string[]> = Object.freeze({
   load: ['query', 'queryType', 'cache'],
   sql: ['query'],
   'dry-run': ['query'],
-  meta: [],
+  meta: ['onlyViews'],
   subscribe: ['query', 'queryType', 'cache'],
   unsubscribe: [],
 });
@@ -40,12 +42,28 @@ export class SubscriptionServer {
 
   protected resultFn(connectionId: string, messageId: string | undefined, requestId: string | undefined, logNetworkUsage: boolean = true) {
     return async (message, { status } = { status: 200 }) => {
-      if (logNetworkUsage) {
-        this.apiGateway.log({ type: 'Outgoing network usage', service: 'api-ws', bytes: calcMessageLength(message), }, { requestId });
-      }
+      try {
+        if (logNetworkUsage) {
+          this.apiGateway.log({ type: 'Outgoing network usage', service: 'api-ws', bytes: calcMessageLength(message), }, { requestId });
+        }
 
-      return this.sendMessage(connectionId, { messageId, message, status });
+        await this.sendMessage(connectionId, { messageId, message, status });
+      } catch (e: any) {
+        this.apiGateway.log({
+          type: 'WebSocket Send Error',
+          service: 'api-ws',
+          error: e?.stack || String(e),
+        }, { requestId });
+      }
     };
+  }
+
+  protected replyMessageId(message: unknown): string | undefined {
+    if (!message || typeof message !== 'object' || !('messageId' in message)) {
+      return undefined;
+    }
+
+    return validateMessageId(message.messageId);
   }
 
   protected deserializeMessage(message: any): any {
@@ -62,7 +80,11 @@ export class SubscriptionServer {
       .join(', ');
   }
 
-  protected validateMessage(message: object): WsMessage {
+  protected validateMessage(message: unknown): WsMessage {
+    if (!message || typeof message !== 'object') {
+      throw new CubejsHandlerError(400, 'Invalid message format', 'Message must be a JSON object');
+    }
+
     if ('authorization' in message) {
       const result = authMessageSchema.safeParse(message);
       if (!result.success) {
@@ -72,16 +94,7 @@ export class SubscriptionServer {
       return result.data;
     }
 
-    if ('unsubscribe' in message) {
-      const result = unsubscribeMessageSchema.safeParse(message);
-      if (!result.success) {
-        throw new CubejsHandlerError(400, 'Invalid unsubscribe message format', this.mapZodError(result.error));
-      }
-
-      return result.data;
-    }
-
-    const result = methodMessageSchema.safeParse(message);
+    const result = methodMessageSchema.safeParse(rewriteLegacyUnsubscribe(message));
     if (!result.success) {
       throw new CubejsHandlerError(400, 'Invalid message format', this.mapZodError(result.error));
     }
@@ -90,18 +103,17 @@ export class SubscriptionServer {
   }
 
   public async processMessage(connectionId: string, body: string) {
-    let message: any | undefined;
+    let rawMessage: unknown;
 
     try {
-      message = this.deserializeMessage(body);
-      message = this.validateMessage(message);
+      rawMessage = this.deserializeMessage(body);
+      const message = this.validateMessage(rawMessage);
 
       await this.handleMessage(connectionId, message, false);
     } catch (e) {
       this.apiGateway.handleError({
         e,
-        query: message?.query,
-        res: this.resultFn(connectionId, message?.messageId, undefined, false),
+        res: this.resultFn(connectionId, this.replyMessageId(rawMessage), undefined, false),
       });
     }
   }
@@ -110,31 +122,46 @@ export class SubscriptionServer {
     let authContext: any = {};
     let context: Partial<ExtendedRequestContext> = {};
 
-    const bytes = calcMessageLength(message);
-
     try {
-      if ('authorization' in message) {
-        authContext = { isSubscription, protocol: 'ws' };
-        await this.apiGateway.checkAuthFn(authContext, message.authorization);
+      const connection = this.subscriptionStore.connect(connectionId);
 
-        const acceptanceResult = await this.contextAcceptor(authContext);
-        if (!acceptanceResult.accepted) {
-          this.sendMessage(connectionId, acceptanceResult.rejectMessage);
-          return;
+      if ('authorization' in message) {
+        if (connection.isAuthorizing()) {
+          throw new CubejsHandlerError(409, 'Authorization in progress', 'Authorization is already in progress for this connection');
         }
 
-        await this.subscriptionStore.setAuthContext(connectionId, authContext);
-        this.sendMessage(connectionId, { handshake: true });
-        return;
-      }
+        await connection.trackAuth(async () => {
+          authContext = { isSubscription, protocol: 'ws' };
+          await this.apiGateway.checkAuthFn(authContext, message.authorization);
 
-      if ('unsubscribe' in message) {
-        await this.subscriptionStore.unsubscribe(connectionId, message.unsubscribe);
+          const acceptanceResult = await this.contextAcceptor(authContext);
+          if (!acceptanceResult.accepted) {
+            await this.sendMessage(connectionId, acceptanceResult.rejectMessage);
+            return;
+          }
+
+          if (connection.isClosed()) {
+            return;
+          }
+
+          await this.subscriptionStore.setAuthContext(connectionId, authContext);
+          await this.sendMessage(connectionId, { handshake: true });
+        });
+
         return;
       }
 
       if (!message.messageId) {
         throw new UserError('messageId is required');
+      }
+
+      // Stored synchronously, before the first await, so that an unsubscribe sent right after always finds it.
+      // The client sends a subscription again on every heartbeat, which must not reset the stored one.
+      if (
+        !isSubscription && message.method === 'subscribe' && connection.authContext &&
+        !connection.subscriptions.has(message.messageId)
+      ) {
+        this.subscriptionStore.subscribe(connectionId, message.messageId, { message, state: undefined, isActive: false });
       }
 
       authContext = await this.subscriptionStore.getAuthContext(connectionId);
@@ -160,6 +187,11 @@ export class SubscriptionServer {
 
       const subscriptionId = message.messageId;
       const baseRequestId = message.requestId || `${connectionId}-${subscriptionId}`;
+      // Without a requestId the id is built from the raw messageId, which the schema doesn't restrict
+      if (!isValidRequestId(baseRequestId)) {
+        throw new UserError(`Invalid request id: ${JSON.stringify(baseRequestId)}`);
+      }
+
       const requestId = `${baseRequestId}-span-${uuidv4()}`;
 
       context = await this.apiGateway.contextByReq(
@@ -169,10 +201,14 @@ export class SubscriptionServer {
         requestId
       );
 
+      if (connection.isClosed()) {
+        return;
+      }
+
       this.apiGateway.log({
         type: 'Incoming network usage',
         service: 'api-ws',
-        bytes,
+        bytes: calcMessageLength(message),
       }, context);
 
       const collectedParams: Record<string, unknown> = Object.create(null);
@@ -201,17 +237,20 @@ export class SubscriptionServer {
           const subscription = await this.subscriptionStore.getSubscription(connectionId, subscriptionId);
           return subscription && subscription.state;
         },
-        subscribe: async (state) => this.subscriptionStore.subscribe(connectionId, subscriptionId, {
-          message,
-          state
-        }),
-        unsubscribe: async () => this.subscriptionStore.unsubscribe(connectionId, subscriptionId)
+        subscribe: async (state) => {
+          this.subscriptionStore.updateSubscription(connectionId, subscriptionId, state);
+        },
+        unsubscribe: async () => {
+          this.subscriptionStore.unsubscribe(connectionId, subscriptionId);
+        },
       });
 
       await this.sendMessage(connectionId, { messageProcessedId: message.messageId });
     } catch (e) {
       const messageId = 'messageId' in message ? message.messageId : undefined;
-      const query = 'params' in message ? message.params?.query : undefined;
+      const query = 'params' in message && message.params && 'query' in message.params
+        ? message.params.query
+        : undefined;
 
       this.apiGateway.handleError({
         e,
@@ -225,7 +264,17 @@ export class SubscriptionServer {
   public async processSubscriptions() {
     const allSubscriptions = this.subscriptionStore.getAllSubscriptions();
     await Promise.all(allSubscriptions.map(async subscription => {
-      await this.handleMessage(subscription.connectionId, subscription.message, true);
+      // One failing subscription must not abort the tick for the others
+      try {
+        await this.handleMessage(subscription.connectionId, subscription.message, true);
+      } catch (e: any) {
+        this.apiGateway.log({
+          type: 'WebSocket Subscription Error',
+          service: 'api-ws',
+          connectionId: subscription.connectionId,
+          error: e?.stack || String(e),
+        });
+      }
     }));
   }
 

@@ -14,7 +14,7 @@ use crate::{
     CubeError,
 };
 use futures::future::join_all;
-use log::error;
+use log::{error, warn};
 
 use std::{
     env,
@@ -110,15 +110,25 @@ pub trait ConfigObj: DIService + Debug {
 
     fn push_down_pull_up_split(&self) -> bool;
 
+    /// Whether SQL pushed down to a data source may read Cube Store pre-aggregations:
+    /// the pushed down SQL is then rendered in the Cube Store dialect over the rollup
+    fn sql_push_down_pre_aggregations(&self) -> bool;
+
     fn stream_mode(&self) -> bool;
 
     fn non_streaming_query_max_row_limit(&self) -> i32;
+
+    fn fail_on_limitless_post_processing(&self) -> bool;
+
+    fn cube_scan_max_batch_rows(&self) -> usize;
 
     fn max_sessions(&self) -> usize;
 
     fn no_implicit_order(&self) -> bool;
 
     fn enable_tesseract_sql_planner(&self) -> bool;
+
+    fn log_redaction(&self) -> bool;
 }
 
 #[derive(Debug, Clone)]
@@ -136,11 +146,15 @@ pub struct ConfigObjImpl {
     pub enable_parameterized_rewrite_cache: bool,
     pub enable_rewrite_cache: bool,
     pub push_down_pull_up_split: bool,
+    pub sql_push_down_pre_aggregations: bool,
     pub stream_mode: bool,
     pub non_streaming_query_max_row_limit: i32,
+    pub fail_on_limitless_post_processing: bool,
+    pub cube_scan_max_batch_rows: usize,
     pub max_sessions: usize,
     pub no_implicit_order: bool,
     pub tesseract_sql_planner: bool,
+    pub log_redaction: bool,
 }
 
 impl ConfigObjImpl {
@@ -150,6 +164,26 @@ impl ConfigObjImpl {
             .map(|v| v.parse::<u64>().unwrap())
             .unwrap_or(120);
         let sql_push_down = env_parse("CUBESQL_SQL_PUSH_DOWN", true);
+
+        let db_query_limit: i32 = env_parse("CUBEJS_DB_QUERY_LIMIT", 50000);
+        // Only reached by an embedder of cubesql on its own: every registerInterface
+        // from Node passes the dev mode server-core resolved, which overrides this
+        // default in cubejs-native's config.rs
+        let dev_mode = env_parse_bool("CUBEJS_DEV_MODE", false);
+        let non_streaming_query_max_row_limit =
+            match env_optparse("CUBESQL_NON_STREAMING_QUERY_MAX_ROW_LIMIT") {
+                Some(limit) if limit > db_query_limit => {
+                    warn!(
+                        "CUBESQL_NON_STREAMING_QUERY_MAX_ROW_LIMIT ({}) exceeds \
+                        CUBEJS_DB_QUERY_LIMIT ({}), falling back to the latter",
+                        limit, db_query_limit
+                    );
+                    db_query_limit
+                }
+                Some(limit) => limit,
+                None => db_query_limit,
+            };
+
         Self {
             bind_address: env::var("CUBESQL_BIND_ADDR").ok().or_else(|| {
                 env::var("CUBESQL_PORT")
@@ -180,11 +214,21 @@ impl ConfigObjImpl {
             enable_rewrite_cache: env_optparse("CUBESQL_REWRITE_CACHE").unwrap_or(sql_push_down),
             push_down_pull_up_split: env_optparse("CUBESQL_PUSH_DOWN_PULL_UP_SPLIT")
                 .unwrap_or(sql_push_down),
+            sql_push_down_pre_aggregations: env_parse(
+                "CUBESQL_SQL_PUSH_DOWN_PRE_AGGREGATIONS",
+                true,
+            ),
             stream_mode: env_parse("CUBESQL_STREAM_MODE", false),
-            non_streaming_query_max_row_limit: env_parse("CUBEJS_DB_QUERY_LIMIT", 50000),
+            non_streaming_query_max_row_limit,
+            fail_on_limitless_post_processing: env_parse(
+                "CUBESQL_FAIL_ON_LIMITLESS_POST_PROCESSING",
+                false,
+            ),
+            cube_scan_max_batch_rows: env_parse("CUBESQL_CUBE_SCAN_MAX_BATCH_ROWS", 65536),
             max_sessions: env_parse("CUBEJS_MAX_SESSIONS", 1024),
             no_implicit_order: env_parse("CUBESQL_SQL_NO_IMPLICIT_ORDER", true),
             tesseract_sql_planner: env_parse("CUBEJS_TESSERACT_SQL_PLANNER", true),
+            log_redaction: env_parse_bool("CUBEJS_LOG_REDACTION", !dev_mode),
         }
     }
 }
@@ -240,12 +284,24 @@ impl ConfigObj for ConfigObjImpl {
         self.push_down_pull_up_split
     }
 
+    fn sql_push_down_pre_aggregations(&self) -> bool {
+        self.sql_push_down_pre_aggregations
+    }
+
     fn stream_mode(&self) -> bool {
         self.stream_mode
     }
 
     fn non_streaming_query_max_row_limit(&self) -> i32 {
         self.non_streaming_query_max_row_limit
+    }
+
+    fn fail_on_limitless_post_processing(&self) -> bool {
+        self.fail_on_limitless_post_processing
+    }
+
+    fn cube_scan_max_batch_rows(&self) -> usize {
+        self.cube_scan_max_batch_rows
     }
 
     fn no_implicit_order(&self) -> bool {
@@ -258,6 +314,10 @@ impl ConfigObj for ConfigObjImpl {
 
     fn enable_tesseract_sql_planner(&self) -> bool {
         self.tesseract_sql_planner
+    }
+
+    fn log_redaction(&self) -> bool {
+        self.log_redaction
     }
 }
 
@@ -288,11 +348,15 @@ impl Config {
                 enable_rewrite_cache: false,
                 query_cache_time_to_idle_secs: 1800,
                 push_down_pull_up_split: true,
+                sql_push_down_pre_aggregations: false,
                 stream_mode: false,
                 non_streaming_query_max_row_limit: 50000,
+                fail_on_limitless_post_processing: false,
+                cube_scan_max_batch_rows: 65536,
                 max_sessions: 1024,
                 no_implicit_order: true,
                 tesseract_sql_planner: false,
+                log_redaction: false,
             }),
         }
     }
@@ -418,6 +482,43 @@ where
             "Could not parse environment variable '{}' with '{}' value: {}",
             name, x, e
         ),
+    })
+}
+
+/// The spellings a boolean variable is honoured in. One definition, so a caller asking
+/// whether one was set cannot drift from what setting it actually does.
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `name` holds a value that would be honoured, as opposed to absent or
+/// unrecognised. The Node bridge asks this before moving a default of its own, so that
+/// a value this crate honours is never taken for a choice the user did not make.
+pub fn env_bool_is_set(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .as_deref()
+        .and_then(parse_bool)
+        .is_some()
+}
+
+/// An unrecognised value is reported and the default used; a variable that only
+/// picks a default must not fail startup.
+fn env_parse_bool(name: &str, default: bool) -> bool {
+    let Ok(value) = env::var(name) else {
+        return default;
+    };
+
+    parse_bool(&value).unwrap_or_else(|| {
+        warn!(
+            "Environment variable '{}' has value '{}', expected true or false; using {}",
+            name, value, default
+        );
+        default
     })
 }
 

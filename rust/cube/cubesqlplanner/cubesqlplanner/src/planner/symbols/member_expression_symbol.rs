@@ -1,8 +1,9 @@
 use super::common::CompiledMemberPath;
+use super::deps::{self, symbol_deps, DepVisitor, DepVisitorMut, SymbolDeps};
 use super::MemberSymbol;
 use crate::planner::collectors::member_childs;
 use crate::planner::sql_templates::PlanSqlTemplates;
-use crate::planner::{CubeRef, CubeTableSymbol, SqlCall};
+use crate::planner::{CubeId, CubeTableSymbol, MemberId, SqlCall};
 use crate::utils::debug::DebugSql;
 use cubenativeutils::CubeError;
 use itertools::Itertools;
@@ -20,22 +21,49 @@ pub enum MemberExpressionExpression {
     PatchedSymbol(Rc<MemberSymbol>),
 }
 
-/// `MemberSymbol::MemberExpression` body: a synthetic member built
-/// at query time from a SQL expression or from another member with
-/// query-time modifications. Not declared in the data model. Its
-/// full name lives in the `expr:` namespace.
+impl SymbolDeps for MemberExpressionExpression {
+    fn visit_deps(&self, visitor: &mut dyn DepVisitor) -> std::ops::ControlFlow<()> {
+        match self {
+            Self::SqlCall(sql_call) => sql_call.visit_deps(visitor),
+            Self::PatchedSymbol(symbol) => visitor.symbol(symbol),
+        }
+    }
+
+    fn visit_deps_mut(&mut self, visitor: &mut dyn DepVisitorMut) -> Result<(), CubeError> {
+        match self {
+            Self::SqlCall(sql_call) => sql_call.visit_deps_mut(visitor),
+            Self::PatchedSymbol(symbol) => visitor.symbol(symbol),
+        }
+    }
+}
+
+/// `MemberSymbol::MemberExpression` body: a member built from a SQL
+/// expression or from another member with query-time modifications.
+/// Query expressions live in the `expr:` namespace; a data-model segment
+/// compiled into one keeps its plain member id.
 #[derive(Clone)]
 pub struct MemberExpressionSymbol {
-    compiled_path: CompiledMemberPath,
-    expression: MemberExpressionExpression,
+    pub(super) compiled_path: CompiledMemberPath,
+    pub(super) expression: MemberExpressionExpression,
     #[allow(dead_code)]
-    definition: Option<String>,
-    is_reference: bool,
-    parenthesized: bool,
+    pub(super) definition: Option<String>,
+    pub(super) is_reference: bool,
+    pub(super) parenthesized: bool,
     /// True when this expression materialises a `segments:` entry used as a
     /// selected dimension (in a pre-aggregation). Such a boolean must be
     /// wrapped per dialect when projected/grouped (e.g. MSSQL `BIT`).
-    is_segment: bool,
+    pub(super) is_segment: bool,
+}
+
+symbol_deps! {
+    MemberExpressionSymbol {
+        expression: dep,
+        compiled_path: skip,
+        definition: skip,
+        is_reference: skip,
+        parenthesized: skip,
+        is_segment: skip,
+    }
 }
 
 impl MemberExpressionSymbol {
@@ -45,15 +73,49 @@ impl MemberExpressionSymbol {
         expression: MemberExpressionExpression,
         definition: Option<String>,
         alias: Option<String>,
-        path: Vec<String>,
+        path: Vec<CubeId>,
     ) -> Result<Rc<Self>, CubeError> {
-        let full_name = format!("expr:{}.{}", cube.cube_name(), name);
+        let id = MemberId::expression(cube.cube_id().clone(), name.clone());
+        Self::try_new_with_id(cube, id, name, expression, definition, alias, path)
+    }
+
+    /// A `segments:` entry of the data model. It is declared there, so it is
+    /// identified like the cube's other members rather than in the `expr:`
+    /// namespace, where a query expression of the same name would share its id.
+    pub fn try_new_segment(
+        cube: Rc<CubeTableSymbol>,
+        name: String,
+        sql_call: Rc<SqlCall>,
+        alias: Option<String>,
+        path: Vec<CubeId>,
+    ) -> Result<Rc<Self>, CubeError> {
+        let id = MemberId::member(cube.cube_id().clone(), name.clone());
+        Self::try_new_with_id(
+            cube,
+            id,
+            name,
+            MemberExpressionExpression::SqlCall(sql_call),
+            None,
+            alias,
+            path,
+        )
+    }
+
+    fn try_new_with_id(
+        cube: Rc<CubeTableSymbol>,
+        id: MemberId,
+        name: String,
+        expression: MemberExpressionExpression,
+        definition: Option<String>,
+        alias: Option<String>,
+        path: Vec<CubeId>,
+    ) -> Result<Rc<Self>, CubeError> {
         let alias = alias.unwrap_or_else(|| PlanSqlTemplates::alias_name(&name));
         let is_reference = match &expression {
             MemberExpressionExpression::SqlCall(sql_call) => sql_call.is_direct_reference(),
             MemberExpressionExpression::PatchedSymbol(_symbol) => false,
         };
-        let compiled_path = CompiledMemberPath::new(cube, full_name, name, alias, path);
+        let compiled_path = CompiledMemberPath::new(cube, id, name, alias, path);
         Ok(Rc::new(Self {
             compiled_path,
             expression,
@@ -96,16 +158,14 @@ impl MemberExpressionSymbol {
         &self.compiled_path
     }
 
-    /// Trims the join-chain prefix from `compiled_path` in place so
-    /// the path points only at the owning cube.
-    pub fn strip_join_prefix(&mut self) {
-        self.compiled_path = self.compiled_path.strip_join_prefix();
-    }
-
-    /// Full unique identifier of the symbol; lives in the `expr:`
-    /// namespace to keep it disjoint from data-model member names.
+    /// Full unique identifier of the symbol; see the type doc for which
+    /// namespace it lives in.
     pub fn full_name(&self) -> String {
         self.compiled_path.full_name().clone()
+    }
+
+    pub fn id(&self) -> &crate::planner::MemberId {
+        self.compiled_path.id()
     }
 
     /// Default alias of the expression, derived from the compiled
@@ -125,50 +185,11 @@ impl MemberExpressionSymbol {
         if !self.is_reference() {
             return None;
         }
-        let deps = self.get_dependencies();
-        if deps.is_empty() {
-            return None;
-        }
-        deps.first().cloned()
-    }
-
-    pub fn apply_to_deps<F: Fn(&Rc<MemberSymbol>) -> Result<Rc<MemberSymbol>, CubeError>>(
-        &self,
-        f: &F,
-    ) -> Result<Rc<MemberSymbol>, CubeError> {
-        let mut result = self.clone();
-        match &mut result.expression {
-            MemberExpressionExpression::SqlCall(sql_call) => {
-                *sql_call = sql_call.apply_recursive(f)?
-            }
-            MemberExpressionExpression::PatchedSymbol(member_symbol) => {
-                *member_symbol = f(member_symbol)?
-            }
-        }
-
-        Ok(MemberSymbol::new_member_expression(Rc::new(result)))
+        self.get_dependencies().first().cloned()
     }
 
     pub fn get_dependencies(&self) -> Vec<Rc<MemberSymbol>> {
-        let mut deps = vec![];
-        match &self.expression {
-            MemberExpressionExpression::SqlCall(sql_call) => {
-                sql_call.extract_symbol_deps(&mut deps)
-            }
-            MemberExpressionExpression::PatchedSymbol(member_symbol) => {
-                deps.push(member_symbol.clone())
-            }
-        }
-        deps
-    }
-
-    pub fn get_cube_refs(&self) -> Vec<CubeRef> {
-        let mut refs = vec![];
-        match &self.expression {
-            MemberExpressionExpression::SqlCall(sql_call) => sql_call.extract_cube_refs(&mut refs),
-            MemberExpressionExpression::PatchedSymbol(_) => {}
-        }
-        refs
+        deps::collect_deps(self)
     }
 
     /// If every leaf member referenced by the expression is a
@@ -177,7 +198,7 @@ impl MemberExpressionSymbol {
     /// non-dimension member.
     pub fn cube_names_if_dimension_only_expression(
         self: Rc<Self>,
-    ) -> Result<Option<Vec<String>>, CubeError> {
+    ) -> Result<Option<Vec<CubeId>>, CubeError> {
         let childs = member_childs(&MemberSymbol::new_member_expression(self), true)?;
         if childs.iter().any(|s| !s.is_dimension()) {
             Ok(None)
@@ -186,22 +207,22 @@ impl MemberExpressionSymbol {
             // the same cube
             let cube_names = childs
                 .into_iter()
-                .map(|child| child.cube_name())
+                .map(|child| child.cube_id())
                 .unique()
                 .collect_vec();
             Ok(Some(cube_names))
         }
     }
 
-    pub fn cube_name(&self) -> String {
-        self.compiled_path.cube_name().clone()
+    pub fn cube_id(&self) -> CubeId {
+        self.compiled_path.cube_id().clone()
     }
 
     pub fn name(&self) -> String {
         self.compiled_path.name().clone()
     }
 
-    pub fn path(&self) -> &Vec<String> {
+    pub fn path(&self) -> &Vec<CubeId> {
         self.compiled_path.path()
     }
 

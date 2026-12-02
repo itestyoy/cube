@@ -1,13 +1,17 @@
-<p align="center"><a href="https://cube.dev"><img src="https://i.imgur.com/zYHXm4o.png" alt="Cube.js" width="300px"></a></p>
+<p align="center"><a href="https://cube.dev"><img src="https://i.imgur.com/zYHXm4o.png" alt="Cube" width="300px"></a></p>
 
-[Website](https://cube.dev) • [Docs](https://cube.dev/docs) • [Blog](https://cube.dev/blog) • [Slack](https://slack.cube.dev) • [Twitter](https://twitter.com/the_cube_dev)
+[Website](https://cube.dev) • [Docs](https://docs.cube.dev) • [Blog](https://cube.dev/blog) • [Slack](https://slack.cube.dev) • [Twitter](https://twitter.com/the_cube_dev)
 
 [![npm version](https://badge.fury.io/js/%40cubejs-backend%2Fserver.svg)](https://badge.fury.io/js/%40cubejs-backend%2Fserver)
 [![GitHub Actions](https://github.com/cube-js/cube.js/workflows/Build/badge.svg)](https://github.com/cube-js/cube.js/actions?query=workflow%3ABuild+branch%3Amaster)
 
-# Cube.js Native
+# Cube Native
 
-Native module for Cube.js (binding to Rust codebase).
+Native module for Cube (binding to Rust codebase).
+
+The native module is required: Cube does not run without it, whichever SQL
+planner is enabled. Every platform Cube supports has at least the fallback
+build; Cube does not run on platforms with no build at all (e.g. `linux-musl`).
 
 ## Supported architectures and platforms
 
@@ -39,5 +43,5 @@ Supported python versions: `3.12`, `3.11`, `3.10`, `3.9`.
 
 ### License
 
-Cube.js Native is [Apache 2.0 licensed](./LICENSE).
+Cube Native is [Apache 2.0 licensed](./LICENSE).
 

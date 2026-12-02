@@ -7,14 +7,13 @@ use crate::{base_rocks_secondary_index, rocks_table_new, CubeError};
 use chrono::serde::{ts_seconds, ts_seconds_option};
 use chrono::{DateTime, Duration, Utc};
 use cuberockstore::rocksdb::WriteBatch;
-use std::cmp::Ordering;
-use std::sync::Arc;
+use std::cmp::{max, Ordering};
 
 use crate::cachestore::QueueKey;
 use serde::{Deserialize, Deserializer, Serialize};
 
-// We use ${uuidv4()}-span-${u32}, it's 36 + 6 + 8 = 50, let's limit to 96
-pub const QUEUE_ITEM_PROCESS_ID_MAX_LEN: usize = 96;
+// It's the x-process-id header, a uuid (36 chars), bounded on ingress in src/http
+pub const QUEUE_ITEM_PROCESS_ID_MAX_LEN: usize = 64;
 // We use ${uuidv4()}, it's 36, let's limit to 48
 pub const QUEUE_ITEM_EXTERNAL_ID_MAX_LEN: usize = 48;
 
@@ -41,18 +40,14 @@ fn merge(a: serde_json::Value, b: serde_json::Value) -> Option<serde_json::Value
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq, Hash)]
 pub enum QueueResultAckEventResult {
     Empty,
-    WithResult {
-        // It can be a large string, 20 mb
-        // Arc is used as temporarily solution to protect cloning on receiving from broadcast::channel
-        // TODO(ovr): Rewrite Queue without holding queue result in channel
-        result: Arc<String>,
-    },
+    // The result itself (can be ~20 MB) stays in QueueResultRocksTable, the event is broadcast
+    // to every cachestore subscriber, so it must stay small
+    WithResult,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq, Hash)]
 pub struct QueueResultAckEvent {
     pub id: u64,
-    pub path: String,
     pub result: QueueResultAckEventResult,
 }
 
@@ -164,8 +159,13 @@ impl QueueItem {
             } else {
                 None
             },
+            // Never shorter than an item without ORPHANED gets, so sending it by default can't evict sooner
             expire: if let Some(orphaned) = orphaned {
-                created + Duration::seconds(orphaned as i64) + Duration::hours(2)
+                created
+                    + max(
+                        Duration::seconds(orphaned as i64) + Duration::hours(2),
+                        Duration::hours(4),
+                    )
             } else {
                 created.clone() + Duration::hours(4)
             },
@@ -264,6 +264,32 @@ impl QueueItem {
         self.heartbeat = Some(Utc::now());
     }
 
+    /// A re-add leaves at least `orphaned` seconds before the item is orphaned, writing at most once
+    /// per half timeout (the deadline is set to 1.5× and only rewritten once less than 1×
+    /// is left). `None` when nothing is written, otherwise whether the expiry moved too.
+    pub fn touch_orphaned(&mut self, orphaned: u32) -> Option<bool> {
+        let now = Utc::now();
+        let timeout = Duration::seconds(orphaned as i64);
+        if let Some(current) = self.orphaned {
+            if current >= now + timeout {
+                return None;
+            }
+        }
+
+        let deadline = now + timeout + Duration::seconds((orphaned / 2) as i64);
+
+        self.orphaned = Some(deadline);
+
+        let min_expire = deadline + Duration::hours(2);
+        if self.expire < min_expire {
+            self.expire = min_expire;
+
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
     pub fn merge_extra(&self, payload: String) -> Result<Self, CubeError> {
         let mut new = self.clone();
 
@@ -309,6 +335,15 @@ pub enum QueueRetrieveResponse {
     },
 }
 
+/// Wire format of the `active` column, shared by all commands which report it
+pub fn active_keys_to_value(active: Vec<String>) -> TableValue {
+    if active.is_empty() {
+        TableValue::Null
+    } else {
+        TableValue::String(active.join(","))
+    }
+}
+
 impl QueueRetrieveResponse {
     pub fn into_queue_retrieve_rows(self, extended: bool) -> Vec<Row> {
         match self {
@@ -326,11 +361,7 @@ impl QueueRetrieveResponse {
                     TableValue::Null
                 },
                 TableValue::Int(pending as i64),
-                if active.len() > 0 {
-                    TableValue::String(active.join(","))
-                } else {
-                    TableValue::Null
-                },
+                active_keys_to_value(active),
                 TableValue::String(id.to_string()),
             ])],
             QueueRetrieveResponse::LockFailed { pending, active }
@@ -342,11 +373,7 @@ impl QueueRetrieveResponse {
                         TableValue::Null,
                         TableValue::Null,
                         TableValue::Int(pending as i64),
-                        if active.len() > 0 {
-                            TableValue::String(active.join(","))
-                        } else {
-                            TableValue::Null
-                        },
+                        active_keys_to_value(active),
                         TableValue::Null,
                     ])]
                 } else {

@@ -7,6 +7,7 @@ import {
   DEFAULT_CONFIG,
   JEST_AFTER_ALL_DEFAULT_TIMEOUT,
   JEST_BEFORE_ALL_DEFAULT_TIMEOUT,
+  stopIfStarted,
 } from './smoke-tests';
 
 const CubeStoreDriver = require('@cubejs-backend/cubestore-driver');
@@ -22,11 +23,13 @@ describe('snowflake', () => {
       'snowflake',
       {
         CUBEJS_DB_TYPE: 'snowflake',
+        CUBEJS_DB_SNOWFLAKE_AUTHENTICATOR: 'SNOWFLAKE_JWT',
 
         ...DEFAULT_CONFIG,
       },
       {
         schemaDir: 'snowflake/schema',
+        cubejsConfig: 'snowflake/cube.js',
       }
     );
     client = cubejs(async () => DEFAULT_API_TOKEN, {
@@ -42,7 +45,7 @@ describe('snowflake', () => {
   }, JEST_BEFORE_ALL_DEFAULT_TIMEOUT);
 
   afterAll(async () => {
-    await birdbox.stop();
+    await stopIfStarted('birdbox', birdbox);
   }, JEST_AFTER_ALL_DEFAULT_TIMEOUT);
 
   test('int column data type', async () => {

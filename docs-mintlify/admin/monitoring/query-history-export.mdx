@@ -11,10 +11,19 @@ analysis.
 In this recipe, we will show you how to export Query History data to Amazon S3, and then
 analyze it using Cube by reading the data from S3 using DuckDB.
 
+<Warning>
+
+Before you start, check that the **Monitoring Integrations Tier** of your deployment is
+set to **Medium (Up to 50 GB/mo)**. On a lower tier, [Query History
+export][ref-query-history-export] fails silently — no events reach any sink and no error
+is logged.
+
+</Warning>
+
 <iframe
   width="100%"
   height="400"
-  src="https://www.youtube.com/embed/6Xf2ayeQZC8"
+  src="https://www.youtube-nocookie.com/embed/6Xf2ayeQZC8"
   title="YouTube video"
   frameBorder="0"
   allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -70,6 +79,19 @@ CUBEJS_DB_DUCKDB_S3_ACCESS_KEY_ID=your-access-key-id
 CUBEJS_DB_DUCKDB_S3_SECRET_ACCESS_KEY=your-secret-access-key
 CUBEJS_DB_DUCKDB_S3_REGION=us-east-2
 ```
+
+<Note>
+
+The `aws_s3` sink can also authenticate with the deployment's OIDC identity
+instead of an access key pair — the credentials apply to the whole Vector agent.
+See [Keyless authentication][ref-keyless-auth].
+
+This replaces the `CUBE_CLOUD_MONITORING_AWS_*` pair above, which is Vector's
+**write** path only. The `CUBEJS_DB_DUCKDB_S3_*` variables are separate — they
+belong to the DuckDB data source that reads the exported files back in
+[Data modeling](#data-modeling), and are still required.
+
+</Note>
 
 ## Data modeling
 
@@ -159,7 +181,7 @@ cubes:
       - name: count_non_production
         description: |
           Counts all non-production environments.
-          See for details: https://cube.dev/docs/product/administration/deployment/environments
+          See for details: https://docs.cube.dev/admin/deployment/environments
         type: count
         filters:
           - sql: "{environment_name} IS NOT NULL"
@@ -203,13 +225,38 @@ cubes:
 
 ## Result
 
-Example query in Playground:
+Once the model is deployed, query the `requests` cube like any other cube, in
+[Explore][ref-explore] or via the [SQL API][ref-sql-api]. For example, this
+query shows the number of requests and their average duration by API type,
+cache type, and status:
 
-<Frame>
-  <img src="https://ucarecdn.com/327373f0-217b-4a91-8ac7-fd2d97c79513/" />
-</Frame>
+```sql
+SELECT
+  requests.api_type,
+  requests.cache_type,
+  requests.status,
+  MEASURE(requests.count) AS count,
+  MEASURE(requests.avg_duration) AS avg_duration
+FROM requests
+GROUP BY 1, 2, 3
+ORDER BY 5 DESC;
+```
+
+<Tip>
+
+Enable [query tracing][ref-query-tracing] to also attach `trace_id` to the
+queries Cube sends to your data source, so exported requests can be joined to
+your data source's own query history.
+
+</Tip>
+
+
 
 
 [ref-query-history-export]: /admin/monitoring/monitoring-integrations#query-history-export
+[ref-query-tracing]: /admin/connect-to-data/query-tracing
+[ref-explore]: /docs/explore-analyze/explore
+[ref-sql-api]: /reference/core-data-apis/sql-api
 [ref-query-history]: /admin/monitoring/query-history
 [ref-vector-configuration]: /admin/monitoring/monitoring-integrations#configuration
+[ref-keyless-auth]: /admin/monitoring/monitoring-integrations/cloudwatch#keyless-authentication

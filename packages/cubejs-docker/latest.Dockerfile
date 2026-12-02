@@ -1,27 +1,25 @@
-FROM node:24.18.0-trixie-slim AS builder
+FROM node:24.22.3-trixie-slim AS builder
 
 WORKDIR /cube
-COPY . .
-
-RUN yarn policies set-version v1.22.22
-# Yarn v1 uses aggressive timeouts with summing time spending on fs, https://github.com/yarnpkg/yarn/issues/4890
-RUN yarn config set network-timeout 120000 -g
 
 # Required for node-oracledb to buld on ARM64
 RUN apt-get update \
-    # python3 package is necessary to install `python3` executable for node-gyp
     # libpython3-dev is needed to trigger post-installer to download native with python
-    && apt-get install -y python3 python3.13 libpython3.13-dev gcc g++ make cmake ca-certificates \
+    && apt-get install -y python3.13 libpython3.13-dev gcc g++ make cmake ca-certificates \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.13 1 \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.13 1 \
     && rm -rf /var/lib/apt/lists/*
 
-# We are copying root yarn.lock file to the context folder during the Publish GH
-# action. So, a process will use the root lock file here.
-RUN yarn install --prod \
-    # Remove DuckDB sources to reduce image size
-    && rm -rf /cube/node_modules/duckdb/src \
-    && yarn cache clean
+COPY . .
 
-FROM node:24.18.0-trixie-slim
+# The Publish GH action copies the root yarn.lock, .yarnrc.yml and Yarn release
+# to the context folder, so the install is pinned by the root lock file.
+RUN yarn workspaces focus --production \
+    && yarn cache clean --all \
+    # Users run their own Yarn in /cube/conf, so the monorepo's Yarn must not leak into the image
+    && rm -rf .yarn .yarnrc.yml
+
+FROM node:24.22.3-trixie-slim
 
 ARG IMAGE_VERSION=unknown
 
@@ -31,6 +29,8 @@ ENV CUBEJS_DOCKER_IMAGE_TAG=latest
 RUN DEBIAN_FRONTEND=noninteractive \
     && apt-get update \
     && apt-get install -y --no-install-recommends libssl3t64 python3.13 libpython3.13-dev \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.13 1 \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.13 1 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN yarn policies set-version v1.22.22
@@ -46,11 +46,11 @@ COPY --from=builder /cube .
 # By default Node dont search in parent directory from /cube/conf, @todo Reaserch a little bit more
 ENV NODE_PATH=/cube/conf/node_modules:/cube/node_modules
 ENV PYTHONUNBUFFERED=1
-RUN ln -s /cube/node_modules/.bin/cubejs /usr/local/bin/cubejs
+RUN ln -s /cube/node_modules/.bin/cubejs-server /usr/local/bin/cubejs-server
 RUN ln -s /cube/node_modules/.bin/cubestore-dev /usr/local/bin/cubestore-dev
 
 WORKDIR /cube/conf
 
 EXPOSE 4000
 
-CMD ["cubejs", "server"]
+CMD ["cubejs-server"]

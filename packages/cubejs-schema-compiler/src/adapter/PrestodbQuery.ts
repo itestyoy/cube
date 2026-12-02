@@ -1,8 +1,10 @@
-import { parseSqlInterval } from '@cubejs-backend/shared';
+import { parseSqlInterval, splitSqlInterval } from '@cubejs-backend/shared';
 import { BaseQuery } from './BaseQuery';
 import { BaseFilter } from './BaseFilter';
+import type { QueryFilterTreeItem } from './QueryTypes';
+import type { BaseTimeDimension } from './BaseTimeDimension';
 
-const GRANULARITY_TO_INTERVAL = {
+const GRANULARITY_TO_INTERVAL: Record<string, string> = {
   day: 'day',
   week: 'week',
   hour: 'hour',
@@ -14,7 +16,7 @@ const GRANULARITY_TO_INTERVAL = {
 };
 
 class PrestodbFilter extends BaseFilter {
-  public likeIgnoreCase(column, not, param, type) {
+  public likeIgnoreCase(column: string, not: boolean, param: unknown, type: string) {
     const p = (!type || type === 'contains' || type === 'ends') ? '%' : '';
     const s = (!type || type === 'contains' || type === 'starts') ? '%' : '';
     return `LOWER(${column})${not ? ' NOT' : ''} LIKE CONCAT('${p}', LOWER(${this.allocateParam(param)}) , '${s}') ESCAPE '\\'`;
@@ -26,6 +28,9 @@ class PrestodbFilter extends BaseFilter {
     } else if (this.measure || this.definition().type === 'number') {
       // TODO here can be measure type of string actually
       return 'CAST(? AS DOUBLE)';
+    } else if (this.definition().type === 'time' && this.dateFieldType() !== 'string') {
+      // A varchar doesn't compare with a timestamp, so a time value is parsed the way date ranges are
+      return 'from_iso8601_timestamp(?)';
     }
 
     return '?';
@@ -33,7 +38,7 @@ class PrestodbFilter extends BaseFilter {
 }
 
 export class PrestodbQuery extends BaseQuery {
-  public newFilter(filter) {
+  public newFilter(filter: QueryFilterTreeItem) {
     return new PrestodbFilter(this, filter);
   }
 
@@ -41,19 +46,42 @@ export class PrestodbQuery extends BaseQuery {
     return 'from_iso8601_timestamp(?)';
   }
 
-  public timeStampCast(value) {
+  public timeStampCast(value: string) {
     return `from_iso8601_timestamp(${value})`;
   }
 
-  public dateTimeCast(value) {
+  public dateTimeCast(value: string) {
     return `from_iso8601_timestamp(${value})`;
   }
 
-  public override convertTz(field) {
-    const atTimezone = `${field} AT TIME ZONE '${this.timezone}'`;
-    return this.timezone ?
-      `CAST(date_add('minute', timezone_minute(${atTimezone}), date_add('hour', timezone_hour(${atTimezone}), ${field})) AS TIMESTAMP)` :
-      field;
+  /**
+   * Lifts a DATE expression to a timestamp so that timezone arithmetic accepts
+   * it. `COALESCE` with a NULL timestamp resolves to the common supertype,
+   * which triggers the implicit DATE -> TIMESTAMP coercion while leaving both
+   * timestamp types intact. Deliberately not `CAST(... AS TIMESTAMP)`: that
+   * strips the zone off a `timestamp with time zone` expression, so the
+   * subsequent `AT TIME ZONE` reinterprets its wall clock in the session
+   * timezone and shifts the result.
+   *
+   * A promoted DATE lands on midnight and is then converted like any other
+   * naive timestamp, which moves its calendar date under a negative offset:
+   * `DATE '2024-01-15'` day-truncates to `2024-01-14` for `America/Los_Angeles`.
+   * That is what every other dialect does with a date column — `PostgresQuery`
+   * reaches the same bucket via `::timestamptz AT TIME ZONE` — so treating DATE
+   * specially here would diverge instead.
+   */
+  protected promoteDateToTimestamp(field: string): string {
+    return `COALESCE(${field}, CAST(NULL AS TIMESTAMP))`;
+  }
+
+  public override convertTz(field: string) {
+    if (!this.timezone) {
+      return field;
+    }
+
+    const timestampField = this.promoteDateToTimestamp(field);
+    const atTimezone = `${timestampField} AT TIME ZONE '${this.timezone}'`;
+    return `CAST(date_add('minute', timezone_minute(${atTimezone}), date_add('hour', timezone_hour(${atTimezone}), ${timestampField})) AS TIMESTAMP)`;
   }
 
   /**
@@ -83,8 +111,27 @@ export class PrestodbQuery extends BaseQuery {
     )`;
   }
 
-  public timeGroupedColumn(granularity, dimension) {
+  public timeGroupedColumn(granularity: string, dimension: string) {
     return `date_trunc('${GRANULARITY_TO_INTERVAL[granularity]}', ${dimension})`;
+  }
+
+  public subtractInterval(date: string, interval: string): string {
+    return this.applyInterval('-', date, interval);
+  }
+
+  public addInterval(date: string, interval: string): string {
+    return this.applyInterval('+', date, interval);
+  }
+
+  /**
+   * A Presto INTERVAL literal carries a single unit, so a compound interval is applied one unit at
+   * a time, coarsest first.
+   */
+  private applyInterval(operator: '+' | '-', date: string, interval: string): string {
+    return splitSqlInterval(interval).reduce(
+      (acc, part) => `${acc} ${operator} interval ${this.intervalString(part)}`,
+      date
+    );
   }
 
   public intervalString(interval: string): string {
@@ -92,7 +139,7 @@ export class PrestodbQuery extends BaseQuery {
     return `'${intervalValue}' ${intervalUnit}`;
   }
 
-  public seriesSql(timeDimension) {
+  public seriesSql(timeDimension: BaseTimeDimension) {
     const values = timeDimension.timeSeries().map(
       ([from, to]) => `select '${from}' f, '${to}' t`
     ).join(' UNION ALL ');
@@ -113,15 +160,15 @@ export class PrestodbQuery extends BaseQuery {
     };
   }
 
-  public hllInit(sql) {
+  public hllInit(sql: string) {
     return `cast(approx_set(${sql}) as varbinary)`;
   }
 
-  public hllMerge(sql) {
+  public hllMerge(sql: string) {
     return `cardinality(merge(cast(${sql} as HyperLogLog)))`;
   }
 
-  public countDistinctApprox(sql) {
+  public countDistinctApprox(sql: string) {
     return `approx_distinct(${sql})`;
   }
 
@@ -129,7 +176,7 @@ export class PrestodbQuery extends BaseQuery {
     return true;
   }
 
-  protected limitOffsetClause(limit, offset) {
+  protected limitOffsetClause(limit: number | string | null | undefined, offset: number | string | null | undefined) {
     const limitClause = limit != null ? ` LIMIT ${limit}` : '';
     const offsetClause = offset != null ? ` OFFSET ${offset}` : '';
     return `${offsetClause}${limitClause}`;
@@ -139,12 +186,20 @@ export class PrestodbQuery extends BaseQuery {
     const templates = super.sqlTemplates();
     templates.functions.DATETRUNC = 'DATE_TRUNC({{ args_concat }})';
     templates.functions.DATEPART = 'DATE_PART({{ args_concat }})';
+    templates.functions.APPROXDISTINCT = 'APPROX_DISTINCT({{ args_concat }})';
     templates.functions.DATEDIFF = 'DATE_DIFF(\'{{ date_part }}\', {{ args[1] }}, {{ args[2] }})';
+    // DATEADD is being rewritten to DATE_ADD
+    templates.functions.DATE_ADD = 'DATE_ADD(\'{{ date_part }}\', {{ interval }}, {{ args[0] }})';
     templates.functions.CURRENTDATE = 'CURRENT_DATE';
     templates.functions.UTCTIMESTAMP = 'CAST(NOW() AT TIME ZONE \'UTC\' AS TIMESTAMP)';
     templates.functions.TRUNC = 'TRUNCATE({{ args_concat }})';
     templates.functions.STRING_AGG = 'ARRAY_JOIN(ARRAY_AGG({% if distinct %}DISTINCT {% endif %}{{ args[0] }}), COALESCE({{ args[1] }}, \'\'))';
+    // Presto has no exact percentile aggregate, so PERCENTILE_CONT cannot be pushed
+    // down. APPROX_PERCENTILE is the approximate one it does have, and it is the only
+    // way to evaluate a median here - including the one DataFusion rewrites
+    // APPROX_MEDIAN(expr) into, APPROXPERCENTILECONT(expr, 0.5).
     delete templates.functions.PERCENTILECONT;
+    templates.functions.APPROXPERCENTILECONT = 'APPROX_PERCENTILE({{ args_concat }})';
     templates.statements.select = '{% if ctes %} WITH \n' +
           '{{ ctes | join(\',\n\') }}\n' +
           '{% endif %}' +
@@ -176,7 +231,13 @@ export class PrestodbQuery extends BaseQuery {
     templates.tesseract.ilike = 'LOWER({{ expr }}) {% if negated %}NOT {% endif %} LIKE {{ pattern }}';
     templates.tesseract.bool_param_cast = 'CAST({{ expr }} AS BOOLEAN)';
     templates.tesseract.number_param_cast = 'CAST({{ expr }} AS DOUBLE)';
+    templates.tesseract.time_param_cast = 'from_iso8601_timestamp({{ expr }})';
     templates.filters.like_pattern = 'CONCAT({% if start_wild %}\'%\'{% else %}\'\'{% endif %}, LOWER({{ value }}), {% if end_wild %}\'%\'{% else %}\'\'{% endif %}) ESCAPE \'\\\'';
+    // Deliberately restated even though it currently matches the base value:
+    // the ESCAPE clause in the like_pattern above hardcodes this character, so
+    // the two have to move together. Inheriting it would let a change to the
+    // base silently desynchronise the escaping from the clause interpreting it.
+    templates.filters.like_escape_char = '\\';
     templates.statements.time_series_select = 'SELECT from_iso8601_timestamp(dates.f) date_from, from_iso8601_timestamp(dates.t) date_to \n' +
     'FROM (\n' +
     '{% for time_item in seria  %}' +

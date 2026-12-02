@@ -50,6 +50,51 @@ async fn test_ends_with() -> Result<(), CubeError> {
 }
 
 #[tokio::test]
+async fn test_date() -> Result<(), CubeError> {
+    assert_eq!(
+        execute_query(
+            "select \
+                    DATE('2019-01-15 10:30:35.5') as r1,
+                    DATE('2019-01-15') as r2,
+                    DATE(CAST('2019-01-15 10:30:35' AS TIMESTAMP)) as r3;
+                "
+            .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?,
+        "+------------+------------+------------+\n\
+            | r1         | r2         | r3         |\n\
+            +------------+------------+------------+\n\
+            | 2019-01-15 | 2019-01-15 | 2019-01-15 |\n\
+            +------------+------------+------------+"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_to_date() -> Result<(), CubeError> {
+    assert_eq!(
+        execute_query(
+            "select \
+                    TO_DATE('2020-02-20', 'YYYY-MM-DD') as r1,
+                    TO_DATE('2020-02-20', 'yyyy-MM-dd') as r2;
+                "
+            .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?,
+        "+------------+------------+\n\
+            | r1         | r2         |\n\
+            +------------+------------+\n\
+            | 2020-02-20 | 2020-02-20 |\n\
+            +------------+------------+"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_locate() -> Result<(), CubeError> {
     assert_eq!(
         execute_query(
@@ -323,6 +368,22 @@ async fn test_to_char_udf() -> Result<(), CubeError> {
                 SELECT TO_CHAR(CAST('2024-03-01 00:00:00' AS TIMESTAMP), 'Month')
                 UNION ALL
                 SELECT TO_CHAR(CAST('2024-12-01 00:00:00' AS TIMESTAMP), 'Month')
+                "
+            .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?
+    );
+
+    insta::assert_snapshot!(
+        "to_char_4",
+        execute_query(
+            "
+                SELECT TO_CHAR(CAST('2021-08-31 11:05:00' AS TIMESTAMP), 'YYYY-MM-DD HH24:MI:SS.US')
+                UNION ALL
+                SELECT TO_CHAR(CAST('2021-08-31 11:05:00.123' AS TIMESTAMP), 'YYYY-MM-DD HH24:MI:SS.US')
+                UNION ALL
+                SELECT TO_CHAR(CAST('2021-08-31 11:05:00.123456' AS TIMESTAMP), 'YYYY-MM-DD HH24:MI:SS.US')
                 "
             .to_string(),
             DatabaseProtocol::PostgreSQL
@@ -693,6 +754,117 @@ async fn test_generate_series_postgres() -> Result<(), CubeError> {
         )
         .await?
     );
+
+    for (sql, expected) in [
+        (
+            "SELECT generate_series('NaN'::double precision, 5.0);",
+            "start value cannot be NaN",
+        ),
+        (
+            "SELECT generate_series(1.0, 'Infinity'::double precision);",
+            "stop value cannot be infinity",
+        ),
+        (
+            "SELECT generate_series(1.0, 5.0, '-Infinity'::double precision);",
+            "step size cannot be infinity",
+        ),
+        (
+            "SELECT generate_series(10000000000000000.0, 10000000000000004.0, 1.0);",
+            "step size is below the float precision",
+        ),
+        (
+            "SELECT generate_series(1.0, 2.0, 1e-300);",
+            "step size is below the float precision",
+        ),
+        (
+            "SELECT generate_series('2024-01-01'::date, '2024-01-02'::date, '1 hour'::interval);",
+            "step size does not advance the series",
+        ),
+        (
+            "SELECT generate_series('1969-12-01'::date, '1969-12-31'::date, '1 hour'::interval);",
+            "step size does not advance the series",
+        ),
+        (
+            "SELECT generate_series('2024-01-31'::date, '2024-03-01'::date, '1 month -29 days'::interval);",
+            "step size does not advance the series",
+        ),
+        (
+            "SELECT generate_series('2024-01-31'::timestamp, '2024-03-01'::timestamp, '1 month -29 days'::interval);",
+            "step size does not advance the series",
+        ),
+    ] {
+        let err = execute_query(sql.to_string(), DatabaseProtocol::PostgreSQL)
+            .await
+            .expect_err("an invalid argument must fail");
+        assert!(
+            err.to_string().contains(expected),
+            "{} failed with an unexpected error: {}",
+            sql,
+            err
+        );
+    }
+
+    for (name, sql) in [
+        (
+            "generate_series_i64_overflow",
+            "SELECT generate_series(9223372036854775806, 9223372036854775807);",
+        ),
+        (
+            "generate_series_i64_overflow_step",
+            "SELECT generate_series(0, 9223372036854775807, 5000000000000000000);",
+        ),
+        (
+            "generate_series_f64_no_drift",
+            "SELECT generate_series(0, 1, 0.1);",
+        ),
+        (
+            "generate_series_i64_negative_start_large_step",
+            "SELECT generate_series(-9000000000000000000, 9000000000000000000, 5000000000000000000);",
+        ),
+        (
+            "generate_series_timestamp_before_1970_fraction",
+            "SELECT generate_series('1969-12-31 23:59:58.5'::timestamp, '1970-01-01 00:00:00.5'::timestamp, '1 second'::interval);",
+        ),
+        (
+            "generate_series_interval_negative_as_30_day_months",
+            "SELECT generate_series('2024-01-01'::date, '2024-02-01'::date, '1 month -40 days'::interval);",
+        ),
+        (
+            "generate_series_interval_positive_as_30_day_months",
+            "SELECT generate_series('2024-01-01'::timestamp, '2024-02-01'::timestamp, '-1 month 40 days'::interval);",
+        ),
+        (
+            "generate_series_null_start",
+            "SELECT generate_series(NULL::bigint, 5);",
+        ),
+        (
+            "generate_series_null_step",
+            "SELECT generate_series(1.0, 5.0, NULL::double precision);",
+        ),
+        (
+            "generate_series_null_date",
+            "SELECT generate_series('2024-07-23'::date, NULL::date);",
+        ),
+        // The `_rows` cases keep the input row with a NULL series value, while Postgres drops
+        // it: TableFunExec pads an empty series to one row whenever another column is selected.
+        (
+            "generate_series_null_rows",
+            "SELECT x, generate_series(x, 3) FROM (VALUES (1), (NULL), (2)) t(x);",
+        ),
+        (
+            "generate_series_null_date_rows",
+            "SELECT x, generate_series(x, '2024-07-25'::date) FROM ( \
+                SELECT '2024-07-23'::date AS x UNION ALL \
+                SELECT NULL::date AS x UNION ALL \
+                SELECT '2024-07-24'::date AS x \
+            ) t;",
+        ),
+    ] {
+        insta::assert_snapshot!(
+            name,
+            execute_query(sql.to_string(), DatabaseProtocol::PostgreSQL).await?
+        );
+    }
 
     insta::assert_snapshot!(
         "generate_series_date32_2_args",
@@ -1245,6 +1417,32 @@ async fn test_redshift_charindex() -> Result<(), CubeError> {
 }
 
 #[tokio::test]
+async fn test_redshift_datediff() -> Result<(), CubeError> {
+    init_testing_logger();
+
+    insta::assert_snapshot!(
+        "redshift_datediff",
+        execute_query(
+            r#"
+                SELECT
+                    datediff('second', CAST('2026-01-01 10:00:00.9' AS TIMESTAMP), CAST('2026-01-01 10:00:01' AS TIMESTAMP)) s,
+                    datediff('minute', CAST('2026-01-01 10:00:59' AS TIMESTAMP), CAST('2026-01-01 10:01:00' AS TIMESTAMP)) mi,
+                    datediff('hour', CAST('2026-01-01 10:59:59' AS TIMESTAMP), CAST('2026-01-01 11:00:00' AS TIMESTAMP)) h,
+                    datediff('day', CAST('1969-12-31 23:59:00' AS TIMESTAMP), CAST('1970-01-01 00:01:00' AS TIMESTAMP)) d,
+                    datediff('month', CAST('2025-12-31' AS DATE), CAST('2026-01-01' AS DATE)) mo,
+                    datediff('quarter', CAST('1969-12-31' AS DATE), CAST('1970-01-01' AS DATE)) q,
+                    datediff('year', CAST('2027-01-01' AS DATE), CAST('2025-12-31' AS DATE)) y
+                ;"#
+            .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_extension_udf_xirr() -> Result<(), CubeError> {
     init_testing_logger();
 
@@ -1351,6 +1549,154 @@ async fn test_pg_tablespace_location() -> Result<(), CubeError> {
             DatabaseProtocol::PostgreSQL
         )
         .await?
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_string_agg() -> Result<(), CubeError> {
+    init_testing_logger();
+
+    assert_eq!(
+        execute_query(
+            "SELECT
+                STRING_AGG(x, ', ') AS r1,
+                STRING_AGG(DISTINCT x, ', ') AS r2,
+                STRING_AGG(nothing, ', ') AS r3
+            FROM (
+                SELECT x, NULLIF(x, x) AS nothing
+                FROM (SELECT UNNEST(ARRAY['b', 'a', 'b', 'c']) AS x) t
+            ) t"
+            .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?,
+        "+------------+---------+------+\n\
+            | r1         | r2      | r3   |\n\
+            +------------+---------+------+\n\
+            | b, a, b, c | a, b, c | NULL |\n\
+            +------------+---------+------+"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_string_agg_group_by() -> Result<(), CubeError> {
+    init_testing_logger();
+
+    // GROUP BY goes through the partial/final aggregate path, exercising
+    // per-group state merges
+    assert_eq!(
+        execute_query(
+            "SELECT k, STRING_AGG(DISTINCT x, ', ') AS r
+            FROM (
+                SELECT UNNEST(ARRAY[1, 1, 1, 2, 2]) AS k,
+                       UNNEST(ARRAY['b', 'a', 'b', 'c', 'a']) AS x
+            ) t
+            GROUP BY k
+            ORDER BY k"
+                .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?,
+        "+---+------+\n\
+            | k | r    |\n\
+            +---+------+\n\
+            | 1 | a, b |\n\
+            | 2 | a, c |\n\
+            +---+------+"
+    );
+
+    Ok(())
+}
+
+/// `date_to_timestamp` has a `DATE` and a string overload. A date outside
+/// 1677-09-21..2262-04-11 has no nanosecond timestamp, and both must report that as an error
+/// naming the date instead of panicking or wrapping into a garbage instant.
+#[tokio::test]
+async fn test_date_to_timestamp_out_of_range() -> Result<(), CubeError> {
+    init_testing_logger();
+
+    assert_eq!(
+        execute_query(
+            "SELECT date_to_timestamp(DATE '2262-04-11') AS d, \
+                date_to_timestamp('2262-04-11') AS s"
+                .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?,
+        "+-------------------------+-------------------------+\n\
+        | d                       | s                       |\n\
+        +-------------------------+-------------------------+\n\
+        | 2262-04-11T00:00:00.000 | 2262-04-11T00:00:00.000 |\n\
+        +-------------------------+-------------------------+"
+    );
+
+    for date in ["9999-12-31", "1600-01-01"] {
+        for arg in [format!("DATE '{}'", date), format!("'{}'", date)] {
+            let err = execute_query(
+                format!("SELECT date_to_timestamp({}) AS t", arg),
+                DatabaseProtocol::PostgreSQL,
+            )
+            .await
+            .expect_err("an out-of-range date must fail");
+            assert!(
+                err.to_string()
+                    .contains(&format!("Date {} is out of range for a timestamp", date)),
+                "date_to_timestamp({}) failed with an unexpected error: {}",
+                arg,
+                err
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Date arithmetic and parsing whose result has no nanosecond timestamp report an error, and a
+/// timestamp series stops at the end of the range instead of stepping past it.
+#[tokio::test]
+async fn test_timestamp_udfs_beyond_nanosecond_range() -> Result<(), CubeError> {
+    init_testing_logger();
+
+    for (sql, expected) in [
+        (
+            "SELECT DATE_ADD(CAST('2262-04-01 00:00:00' AS TIMESTAMP), INTERVAL '1 month') AS d",
+            "Date 2262-05-01 00:00:00 is out of range for a timestamp",
+        ),
+        (
+            "SELECT str_to_date('9999-12-31', '%Y-%m-%d') AS d",
+            "Date 9999-12-31 00:00:00 is out of range for a timestamp",
+        ),
+    ] {
+        let err = execute_query(sql.to_string(), DatabaseProtocol::PostgreSQL)
+            .await
+            .expect_err("an out-of-range result must fail");
+        assert!(
+            err.to_string().contains(expected),
+            "{} failed with an unexpected error: {}",
+            sql,
+            err
+        );
+    }
+
+    assert_eq!(
+        execute_query(
+            "SELECT generate_series('2262-04-09 00:00:00'::timestamp, \
+                '2262-04-11 23:00:00'::timestamp, '1 day'::interval) AS t"
+                .to_string(),
+            DatabaseProtocol::PostgreSQL
+        )
+        .await?,
+        "+-------------------------+\n\
+        | t                       |\n\
+        +-------------------------+\n\
+        | 2262-04-09T00:00:00.000 |\n\
+        | 2262-04-10T00:00:00.000 |\n\
+        | 2262-04-11T00:00:00.000 |\n\
+        +-------------------------+"
     );
 
     Ok(())

@@ -10,6 +10,7 @@ import {
   timeSeriesFromCustomInterval,
   TimeSeriesOptions
 } from '@cubejs-backend/shared';
+import { UserError } from '../compiler/UserError';
 import { BaseQuery } from './BaseQuery';
 
 export class Granularity {
@@ -40,11 +41,18 @@ export class Granularity {
       const customGranularity = this.query.cacheValue(
         ['customGranularity', timeDimension.dimension, this.granularity],
         () => query.cubeEvaluator
-          .resolveGranularity([...query.cubeEvaluator.parsePath('dimensions', timeDimension.dimension), 'granularities', this.granularity])
+          .resolveGranularity([...query.cubeEvaluator.parsePath('dimensions', query.memberPathForModel(timeDimension.dimension).path), 'granularities', this.granularity])
       );
 
       if (!customGranularity) {
-        throw new Error(`Granularity "${timeDimension.granularity}" does not exist in dimension ${timeDimension.dimension}`);
+        throw new UserError(`Granularity "${timeDimension.granularity}" does not exist in dimension ${timeDimension.dimension}`);
+      }
+
+      if (!customGranularity.interval) {
+        const cause = customGranularity.sql
+          ? 'is defined with \'sql\', which is only supported for predefined granularities'
+          : 'has no interval';
+        throw new UserError(`Granularity "${this.granularity}" of dimension ${timeDimension.dimension} ${cause}`);
       }
 
       this.granularityInterval = customGranularity.interval;

@@ -1,10 +1,10 @@
 use super::common::CompiledMemberPath;
+use super::deps::{self, symbol_deps};
 use super::MemberSymbol;
 use crate::planner::query_tools::QueryTools;
 use crate::planner::state::State;
 use crate::planner::time_dimension::Granularity;
-use crate::planner::CubeRef;
-use crate::planner::{GranularityHelper, QueryDateTime, QueryDateTimeHelper};
+use crate::planner::{CubeId, GranularityHelper, MemberId, QueryDateTime, QueryDateTimeHelper};
 use chrono::Duration;
 use chrono_tz::Tz;
 use cubenativeutils::CubeError;
@@ -16,13 +16,31 @@ use std::rc::Rc;
 /// top of an existing time dimension.
 #[derive(Clone)]
 pub struct TimeDimensionSymbol {
-    base_symbol: Rc<MemberSymbol>,
-    compiled_path: CompiledMemberPath,
-    granularity: Option<String>,
-    granularity_obj: Option<Granularity>,
-    date_range: Option<(String, String)>,
-    alias_suffix: String,
-    alias_override: Option<String>,
+    pub(super) base_symbol: Rc<MemberSymbol>,
+    pub(super) compiled_path: CompiledMemberPath,
+    pub(super) granularity: Option<String>,
+    pub(super) granularity_obj: Option<Granularity>,
+    pub(super) date_range: Option<(String, String)>,
+    pub(super) alias_suffix: String,
+    pub(super) alias_override: Option<String>,
+    /// The value arrives already timezone-converted from the source
+    /// (a pre-aggregation rollup or an input CTE), so rendering must
+    /// not apply the conversion again. Composes with other forms: a
+    /// symbol may carry this together with future derived forms.
+    pub(super) tz_converted_at_source: bool,
+}
+
+symbol_deps! {
+    TimeDimensionSymbol {
+        granularity_obj: dep,
+        base_symbol: dep_transparent,
+        compiled_path: skip,
+        granularity: skip,
+        date_range: skip,
+        alias_suffix: skip,
+        alias_override: skip,
+        tz_converted_at_source: skip,
+    }
 }
 
 impl TimeDimensionSymbol {
@@ -58,13 +76,14 @@ impl TimeDimensionSymbol {
         let alias = alias_override
             .clone()
             .unwrap_or_else(|| format!("{}_{}", base_symbol.alias(), name_suffix));
-        let full_name = format!("{}_{}", base_symbol.full_name(), name_suffix);
+        let id = MemberId::time_dimension(base_symbol.id().clone(), granularity.as_deref());
 
-        let compiled_path = CompiledMemberPath::new(
+        let compiled_path = CompiledMemberPath::new_with_canonical_alias(
             base_symbol.compiled_path().cube().clone(),
-            full_name,
+            id,
             base_symbol.name().clone(),
             alias,
+            format!("{}_{}", base_symbol.canonical_alias(), name_suffix),
             base_symbol.path().clone(),
         );
         Rc::new(Self {
@@ -75,11 +94,25 @@ impl TimeDimensionSymbol {
             date_range,
             alias_suffix: name_suffix,
             alias_override,
+            tz_converted_at_source: false,
         })
     }
 
     pub fn base_symbol(&self) -> &Rc<MemberSymbol> {
         &self.base_symbol
+    }
+
+    /// Id of the cube member this time dimension walks, seen through views.
+    pub fn resolved_base_id(&self) -> MemberId {
+        self.base_symbol
+            .clone()
+            .resolve_reference_chain()
+            .id()
+            .clone()
+    }
+
+    pub fn tz_converted_at_source(&self) -> bool {
+        self.tz_converted_at_source
     }
 
     pub fn granularity(&self) -> &Option<String> {
@@ -120,34 +153,55 @@ impl TimeDimensionSymbol {
         let new_granularity_obj = GranularityHelper::make_granularity_obj(
             state.cube_evaluator().clone(),
             &mut evaluator_compiler,
-            &&self.base_symbol.cube_name(),
-            &self.base_symbol.name(),
+            &self.base_symbol,
             new_granularity.clone(),
         )?;
         let date_range_tuple = self.date_range.clone();
-        let result = TimeDimensionSymbol::new(
+        Ok(self.derive(
             self.base_symbol.clone(),
             new_granularity.clone(),
             new_granularity_obj.clone(),
             date_range_tuple,
-        );
-        Ok(result)
+            None,
+        ))
+    }
+
+    /// Another form of the same time dimension — a different
+    /// granularity of it, or the member it references. Render marks
+    /// describe where the value comes from, which such a re-wrap does
+    /// not change, so they are carried over.
+    fn derive(
+        &self,
+        base_symbol: Rc<MemberSymbol>,
+        granularity: Option<String>,
+        granularity_obj: Option<Granularity>,
+        date_range: Option<(String, String)>,
+        alias_override: Option<String>,
+    ) -> Rc<Self> {
+        let mut new = (*Self::new_with_alias(
+            base_symbol,
+            granularity,
+            granularity_obj,
+            date_range,
+            alias_override,
+        ))
+        .clone();
+        new.tz_converted_at_source = self.tz_converted_at_source;
+        Rc::new(new)
     }
 
     pub fn compiled_path(&self) -> &CompiledMemberPath {
         &self.compiled_path
     }
 
-    /// Trims the join-chain prefix from `compiled_path` in place so
-    /// the path points only at the owning cube.
-    pub fn strip_join_prefix(&mut self) {
-        self.compiled_path = self.compiled_path.strip_join_prefix();
-    }
-
     /// Full unique identifier of the symbol: cube path, base
     /// dimension name and the granularity suffix.
     pub fn full_name(&self) -> String {
         self.compiled_path.full_name().clone()
+    }
+
+    pub fn id(&self) -> &crate::planner::MemberId {
+        self.compiled_path.id()
     }
 
     /// Granularity name appended to the base symbol's alias and full
@@ -165,13 +219,29 @@ impl TimeDimensionSymbol {
         self.base_symbol.owned_by_cube()
     }
 
+    pub fn get_dependencies(&self) -> Vec<Rc<MemberSymbol>> {
+        deps::collect_deps(self)
+    }
+
+    /// The same time dimension over another date range.
+    pub fn with_date_range(&self, date_range: Option<(String, String)>) -> Rc<Self> {
+        self.derive(
+            self.base_symbol.clone(),
+            self.granularity.clone(),
+            self.granularity_obj.clone(),
+            date_range,
+            Some(self.alias()),
+        )
+    }
+
     pub fn date_range_vec(&self) -> Option<Vec<String>> {
         self.date_range.clone().map(|(from, to)| vec![from, to])
     }
 
-    /// Like `get_dependencies`, but wraps any time-dimension dep in
-    /// a `TimeDimensionSymbol` carrying this symbol's granularity and
-    /// date range. Non-time-dimension deps pass through unchanged.
+    /// Dependencies of this symbol, with any time-dimension dep
+    /// wrapped in a `TimeDimensionSymbol` carrying this symbol's
+    /// granularity and date range. Non-time-dimension deps pass
+    /// through unchanged.
     pub fn get_dependencies_as_time_dimensions(&self) -> Vec<Rc<MemberSymbol>> {
         self.get_dependencies()
             .into_iter()
@@ -190,51 +260,35 @@ impl TimeDimensionSymbol {
                         s.clone()
                     }
                 }
-                _ => s.clone(),
+                MemberSymbol::Ref(_) => {
+                    let is_time = s
+                        .peel_refs()
+                        .as_dimension()
+                        .is_ok_and(|dimension| dimension.is_time());
+                    if is_time {
+                        MemberSymbol::new_time_dimension(Self::new_with_alias(
+                            s.clone(),
+                            self.granularity.clone(),
+                            self.granularity_obj.clone(),
+                            self.date_range.clone(),
+                            self.alias_override.clone(),
+                        ))
+                    } else {
+                        s.clone()
+                    }
+                }
+                MemberSymbol::TimeDimension(_)
+                | MemberSymbol::Measure(_)
+                | MemberSymbol::MemberExpression(_) => s.clone(),
             })
             .collect()
     }
 
-    pub fn apply_to_deps<F: Fn(&Rc<MemberSymbol>) -> Result<Rc<MemberSymbol>, CubeError>>(
-        &self,
-        f: &F,
-    ) -> Result<Rc<MemberSymbol>, CubeError> {
-        let mut result = self.clone();
-        if let Some(granularity_obj) = &self.granularity_obj {
-            result.granularity_obj = Some(granularity_obj.apply_to_deps(f)?);
-        }
-        result.base_symbol = f(&self.base_symbol)?;
-        Ok(MemberSymbol::new_time_dimension(Rc::new(result)))
+    pub fn cube_id(&self) -> CubeId {
+        self.compiled_path.cube_id().clone()
     }
 
-    pub fn get_dependencies(&self) -> Vec<Rc<MemberSymbol>> {
-        let mut deps = vec![];
-        if let Some(granularity_obj) = &self.granularity_obj {
-            if let Some(calendar_sql) = granularity_obj.calendar_sql() {
-                calendar_sql.extract_symbol_deps(&mut deps);
-            }
-        }
-
-        deps.append(&mut self.base_symbol.get_dependencies());
-        deps
-    }
-
-    pub fn get_cube_refs(&self) -> Vec<CubeRef> {
-        let mut refs = vec![];
-        if let Some(granularity_obj) = &self.granularity_obj {
-            if let Some(calendar_sql) = granularity_obj.calendar_sql() {
-                calendar_sql.extract_cube_refs(&mut refs);
-            }
-        }
-        refs.append(&mut self.base_symbol.get_cube_refs());
-        refs
-    }
-
-    pub fn cube_name(&self) -> String {
-        self.compiled_path.cube_name().clone()
-    }
-
-    pub fn path(&self) -> &Vec<String> {
+    pub fn path(&self) -> &Vec<CubeId> {
         self.compiled_path.path()
     }
 
@@ -264,7 +318,7 @@ impl TimeDimensionSymbol {
     /// range. `None` if the base is not a reference.
     pub fn reference_member(&self) -> Option<Rc<MemberSymbol>> {
         if let Some(base_symbol) = self.base_symbol.clone().reference_member() {
-            let new_time_dim = Self::new_with_alias(
+            let new_time_dim = self.derive(
                 base_symbol,
                 self.granularity.clone(),
                 self.granularity_obj.clone(),
@@ -365,6 +419,14 @@ impl TimeDimensionSymbol {
             } else {
                 if let Some(granularity_obj) = &self.granularity_obj {
                     if !granularity_obj.is_predefined_granularity() {
+                        if date_range
+                            .iter()
+                            .any(|d| QueryDateTimeHelper::is_partition_range(d))
+                        {
+                            return Err(CubeError::user(
+                                "A partitioned pre-aggregation can't be built over a time series with a custom granularity".to_string(),
+                            ));
+                        }
                         let start = QueryDateTime::from_date_str(tz, &date_range[0])?;
                         let start = granularity_obj.align_date_to_origin(start)?;
                         let end = QueryDateTime::from_date_str(tz, &date_range[1])?;

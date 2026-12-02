@@ -34,7 +34,7 @@ cubes:
 
   it('should create synthetic link URL dimensions', async () => {
     const compilers = prepareYamlCompiler(schemaWithLinks);
-    await compilers.compiler.compile();
+    await compilers.compile();
 
     const googleDef = compilers.cubeEvaluator.dimensionByPath('users.full_name___link_google_search_url');
     expect(googleDef).toBeDefined();
@@ -49,7 +49,7 @@ cubes:
 
   it('synthetic link dimension exists and can be referenced', async () => {
     const compilers = prepareYamlCompiler(schemaWithLinks);
-    await compilers.compiler.compile();
+    await compilers.compile();
 
     const dimDef = compilers.cubeEvaluator.dimensionByPath('users.full_name___link_google_search_url');
     expect(dimDef).toBeDefined();
@@ -59,9 +59,9 @@ cubes:
 
   it('should NOT include link URL columns unless explicitly queried', async () => {
     const compilers = prepareYamlCompiler(schemaWithLinks);
-    await compilers.compiler.compile();
+    await compilers.compile();
 
-    const query = new PostgresQuery(compilers, {
+    const query = compilers.createQuery(PostgresQuery, {
       measures: [],
       dimensions: ['users.full_name'],
     });
@@ -74,10 +74,9 @@ cubes:
 
   it('should expose links metadata and synthetic flag in meta config', async () => {
     const compilers = prepareYamlCompiler(schemaWithLinks);
-    await compilers.compiler.compile();
+    await compilers.compile();
 
-    const { metaTransformer } = compilers;
-    const { cubes } = metaTransformer;
+    const { cubes } = compilers.metaTransformer;
     const usersCube = cubes.find((c: any) => c.config.name === 'users');
     expect(usersCube).toBeDefined();
 
@@ -91,6 +90,12 @@ cubes:
     expect(fullNameDim!.links![0].icon).toBe('brand-google');
     expect(fullNameDim!.links![0].target).toBe('blank');
 
+    // The send_email link does not set a target in the model, so target
+    // must not be stamped into the meta (no implicit 'blank' default).
+    expect(fullNameDim!.links![1].label).toBe('Write an email');
+    expect(fullNameDim!.links![1].target).toBeUndefined();
+    expect('target' in fullNameDim!.links![1]).toBe(false);
+
     const syntheticDim = usersCube!.config.dimensions.find(
       (d: any) => d.name === 'users.full_name___link_google_search_url'
     );
@@ -100,10 +105,9 @@ cubes:
 
   it('synthetic link dimensions should be public by default', async () => {
     const compilers = prepareYamlCompiler(schemaWithLinks);
-    await compilers.compiler.compile();
+    await compilers.compile();
 
-    const { metaTransformer } = compilers;
-    const { cubes } = metaTransformer;
+    const { cubes } = compilers.metaTransformer;
     const usersCube = cubes.find((c: any) => c.config.name === 'users');
     expect(usersCube).toBeDefined();
 
@@ -131,7 +135,7 @@ cubes:
     const compilers = prepareYamlCompiler(invalidSchema);
 
     try {
-      await compilers.compiler.compile();
+      await compilers.compile();
       fail('Should have thrown an error for missing label');
     } catch (e: any) {
       expect(e.message || e.toString()).toMatch(/label/i);
@@ -156,8 +160,9 @@ cubes:
             url: "{full_name}"
 `;
     const compilers = prepareYamlCompiler(schema);
+
     try {
-      await compilers.compiler.compile();
+      await compilers.compile();
       fail('Should have thrown for duplicate link name');
     } catch (e: any) {
       expect(e.message || e.toString()).toMatch(/[Dd]uplicate.*dup/);
@@ -182,8 +187,9 @@ cubes:
         type: string
 `;
     const compilers = prepareYamlCompiler(schema);
+
     try {
-      await compilers.compiler.compile();
+      await compilers.compile();
       fail('Should have thrown for collision');
     } catch (e: any) {
       expect(e.message || e.toString()).toMatch(/conflict|collision|already/i);
@@ -210,8 +216,9 @@ cubes:
             primary: true
 `;
     const compilers = prepareYamlCompiler(schema);
+
     try {
-      await compilers.compiler.compile();
+      await compilers.compile();
       fail('Should have thrown for multiple primary links');
     } catch (e: any) {
       expect(e.message || e.toString()).toMatch(/primary/i);
@@ -242,7 +249,7 @@ cubes:
 
     it('should create synthetic dimension for dashboard link', async () => {
       const compilers = prepareYamlCompiler(schemaWithDashboardLink);
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const dimDef = compilers.cubeEvaluator.dimensionByPath('users.full_name___link_overview_url');
       expect(dimDef).toBeDefined();
@@ -252,10 +259,9 @@ cubes:
 
     it('should expose dashboard in meta config', async () => {
       const compilers = prepareYamlCompiler(schemaWithDashboardLink);
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const { metaTransformer } = compilers;
-      const { cubes } = metaTransformer;
+      const { cubes } = compilers.metaTransformer;
       const usersCube = cubes.find((c: any) => c.config.name === 'users');
       expect(usersCube).toBeDefined();
 
@@ -264,6 +270,24 @@ cubes:
       );
       expect(fullNameDim).toBeDefined();
       expect(fullNameDim!.links![0].dashboard).toBe('abc123');
+    });
+
+    it('should not stamp a default target on dashboard links', async () => {
+      const compilers = prepareYamlCompiler(schemaWithDashboardLink);
+      await compilers.compile();
+
+      const { cubes } = compilers.metaTransformer;
+      const usersCube = cubes.find((c: any) => c.config.name === 'users');
+      expect(usersCube).toBeDefined();
+
+      const fullNameDim = usersCube!.config.dimensions.find(
+        (d: any) => d.name === 'users.full_name'
+      );
+      expect(fullNameDim).toBeDefined();
+      // The dashboard link does not specify a target, so meta must not
+      // force target: 'blank' onto it.
+      expect(fullNameDim!.links![0].target).toBeUndefined();
+      expect('target' in fullNameDim!.links![0]).toBe(false);
     });
 
     it('should not allow both url and dashboard on same link', async () => {
@@ -285,7 +309,7 @@ cubes:
       const compilers = prepareYamlCompiler(invalidSchema);
 
       try {
-        await compilers.compiler.compile();
+        await compilers.compile();
         fail('Should have thrown a validation error');
       } catch (e: any) {
         expect(e.message || e.toString()).toMatch(/url.*dashboard|dashboard.*url/i);
@@ -325,7 +349,7 @@ cubes:
 
     it('should create synthetic dimension with params', async () => {
       const compilers = prepareYamlCompiler(schemaWithParams);
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const dimDef = compilers.cubeEvaluator.dimensionByPath('users.full_name___link_profile_url');
       expect(dimDef).toBeDefined();
@@ -336,9 +360,9 @@ cubes:
 
     it('should generate SQL with urlEncode for params', async () => {
       const compilers = prepareYamlCompiler(schemaWithParams);
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [],
         dimensions: ['users.full_name___link_profile_url'],
       });
@@ -378,9 +402,9 @@ cubes:
         type: string
 `;
       const compilers = prepareYamlCompiler(schemaWithSpecialChars);
-      await compilers.compiler.compile();
+      await compilers.compile();
 
-      const query = new PostgresQuery(compilers, {
+      const query = compilers.createQuery(PostgresQuery, {
         measures: [],
         dimensions: ['items.name___link_search_url'],
       });
@@ -443,7 +467,7 @@ views:
 
     it('should include synthetic link dim when explicitly listed in access policy', async () => {
       const compilers = prepareYamlCompiler(schemaWithViewAndPolicy);
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const viewCube = compilers.cubeEvaluator.cubeFromPath('users_view');
       expect(viewCube).toBeDefined();
@@ -494,7 +518,7 @@ views:
 
     it('should exclude synthetic link dim when not listed in access policy includes', async () => {
       const compilers = prepareYamlCompiler(schemaWithViewPolicyExcludeLink);
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const viewCube = compilers.cubeEvaluator.cubeFromPath('users_view');
       expect(viewCube).toBeDefined();
@@ -542,7 +566,7 @@ views:
 
     it('should include synthetic link dim when access policy uses wildcard includes', async () => {
       const compilers = prepareYamlCompiler(schemaWithViewPolicyWildcard);
-      await compilers.compiler.compile();
+      await compilers.compile();
 
       const viewCube = compilers.cubeEvaluator.cubeFromPath('users_view');
       expect(viewCube).toBeDefined();

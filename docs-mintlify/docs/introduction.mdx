@@ -9,7 +9,7 @@ Cube is the agentic analytics platform built on a semantic layer. One product, t
 <iframe
   width="100%"
   height="400"
-  src="https://www.youtube.com/embed/7ZQGGepDjUQ"
+  src="https://www.youtube-nocookie.com/embed/7ZQGGepDjUQ"
   title="Cube: The Agentic Analytics Platform. Full Demo"
   frameBorder="0"
   allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -35,11 +35,30 @@ The semantic layer is what makes AI useful. Without one, agents writing SQL agai
 
 Cube AI agents don't query the warehouse directly. They query the semantic layer using Semantic SQL — a Postgres-compatible interface that extends SQL with the `MEASURE` function. Every query passes through the semantic layer runtime, where it's validated against the data model and has access policies applied deterministically before reaching the warehouse.
 
+<iframe
+  width="100%"
+  height="400"
+  src="https://www.youtube-nocookie.com/embed/-OGS-cFhvEg"
+  title="Semantic SQL"
+  frameBorder="0"
+  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+  allowFullScreen
+/>
+
 Semantic SQL gives agents the full expressiveness of SQL to build ad-hoc derived calculations on top of governed metrics — flexibility on a stable foundation, instead of one or the other.
 
-<Frame>
-  <img src="https://lgo0ecceic.ucarecd.net/97dd04e5-f534-424e-8d6b-e6e0c19fd95f/" />
-</Frame>
+```mermaid actions={false}
+flowchart TB
+  accTitle: How an agent queries the semantic layer
+  accDescr: The semantic layer gives the agent definitions to generate Semantic SQL. The agent sends Semantic SQL to the semantic layer runtime, which sends warehouse SQL to the data warehouse.
+  L["<b>Semantic layer</b>"]:::tile
+  A["<b>Agent</b>"]:::tile
+  R["<b>Semantic layer runtime</b>"]:::tile
+  W[("<b>Data warehouse</b>")]:::tile
+  L -->|Definitions to generate Semantic SQL| A
+  A -->|Semantic SQL| R
+  R -->|Warehouse SQL| W
+```
 
 ### Semantic layer architecture
 

@@ -78,14 +78,16 @@ CUBEJS_DB_REDSHIFT_ASSUME_ROLE_EXTERNAL_ID=unique-external-id
 In some cases you'll need to allow connections from your Cube Cloud deployment
 IP address to your database. You can copy the IP address from either the
 Database Setup step in deployment creation, or from **Settings →
-Configuration** in your deployment.
+Configuration** in your deployment. See
+[Egress IP addresses](/admin/deployment/infrastructure#egress-ip-addresses)
+for which addresses apply to your infrastructure.
 
 </Info>
 
 The following fields are required when creating an AWS Redshift connection:
 
 <Frame>
-  <img src="https://ucarecdn.com/4ccd3485-36fe-4740-9a11-0e8fb23fe8c3/" alt="Cube Cloud AWS Redshift Configuration Screen" />
+  <img src="https://static.cube.dev/docs/shared/deployment-wizard/redshift-connection-v2.png" alt="Set up a database connection step of the deployment wizard with the AWS Redshift form: hostname, port, database, username/password or OIDC authentication, and SSL" />
 </Frame>
 
 #### OIDC workload identity

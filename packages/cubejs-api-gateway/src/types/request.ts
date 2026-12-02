@@ -8,6 +8,7 @@
 import type { Request as ExpressRequest } from 'express';
 import type { DataResult } from '@cubejs-backend/native';
 import { CacheMode } from '@cubejs-backend/shared';
+import type { PreAggregationVersionStatus } from '@cubejs-backend/query-orchestrator';
 import { RequestType, ApiType, ResultType } from './strings';
 import { Query } from './query';
 
@@ -154,6 +155,15 @@ type QueryConvertRequest = BaseRequest & {
 type SqlApiRequest = BaseRequest & {
   query: Record<string, any>;
   sqlQuery?: [string, string[]];
+  /**
+   * `sqlQuery` reads Cube Store pre-aggregations, so it has to run on Cube Store.
+   */
+  external?: boolean;
+  /**
+   * Descriptions of the pre-aggregations `sqlQuery` reads, as the `sql` calls it was
+   * built on reported them.
+   */
+  preAggregations?: any[];
   apiType?: ApiType;
   queryKey: any;
   streaming?: boolean;
@@ -165,12 +175,23 @@ type SqlApiRequest = BaseRequest & {
  * Pre-aggregations selector object.
  */
 type PreAggsSelector = {
-  contexts: {securityContext: any}[],
+  contexts: { securityContext: any }[],
   timezones: string[],
   dataSources?: string[],
   cubes?: string[],
   preAggregations?: string[],
   dateRange?: [string, string], // We expect only single date Range for rebuilding
+  /**
+   * `true` (the default) rebuilds every selected partition. `false` builds only
+   * the partitions whose current version is not the one their refresh keys call
+   * for; a job for an up-to-date partition reports `done` without a build.
+   */
+  force?: boolean,
+  /**
+   * Builds nothing: the post answers with each partition's version status,
+   * `done`, `outdated` or `missing_partition`, instead of job tokens.
+   */
+  dryRun?: boolean,
 };
 
 /**
@@ -178,7 +199,7 @@ type PreAggsSelector = {
  */
 type PreAggJob = {
   request: string;
-  context: {securityContext: any};
+  context: { securityContext: any };
   preagg: string;
   table: string;
   target: string;
@@ -215,6 +236,15 @@ type PreAggJobStatusItemFound = {
 
 type PreAggJobStatusItem = PreAggJobStatusItemNotFound | PreAggJobStatusItemFound;
 
+/**
+ * A dry-run post's answer for one partition: no job is queued, so no token.
+ * `table` is the built table only for `done`; otherwise it is a placeholder
+ * that a later build won't use.
+ */
+type PreAggJobDryRunItem = Omit<PreAggJobStatusItemFound, 'token'> & {
+  status: PreAggregationVersionStatus;
+};
+
 type PreAggJobStatusObject = {
   [token: string]: Omit<PreAggJobStatusItem, 'token'>
 };
@@ -223,7 +253,7 @@ type PreAggJobStatusResponse =
   | PreAggJobStatusItem[]
   | PreAggJobStatusObject;
 
-export {
+export type {
   ConvertQuery,
   RequestContext,
   RequestExtension,
@@ -243,6 +273,7 @@ export {
   PreAggsSelector,
   PreAggJob,
   PreAggJobStatusItem,
+  PreAggJobDryRunItem,
   PreAggJobStatusObject,
   PreAggJobStatusResponse,
 };

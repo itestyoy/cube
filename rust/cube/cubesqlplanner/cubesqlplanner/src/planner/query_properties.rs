@@ -1,5 +1,6 @@
-//! `QueryProperties` describes what a query asks for: members, filters,
-//! ordering and the planner flags that govern compilation.
+//! `QueryProperties` describes what one (sub)query asks for: members, filters,
+//! ordering and the flags that govern its compilation. Options fixed for the
+//! whole planner run live in [`RequestOptions`](super::RequestOptions) on `State`.
 //!
 //! Construction goes through `QueryProperties::builder()`. Most fields default
 //! to empty/false; callers spell out only what differs from a vanilla query.
@@ -8,22 +9,22 @@
 
 use super::state::State;
 use super::MemberSymbol;
+use super::RowLimit;
 use crate::cube_bridge::base_query_options::FilterValue;
 use crate::logical_plan::LogicalSubqueryJoinItem;
-use crate::planner::collectors::{collect_multiplied_measures, has_multi_stage_members};
+use crate::planner::collectors::has_multi_stage_members;
 use crate::planner::filter::tree_ops;
-use crate::planner::filter::{Filter, FilterGroup, FilterItem, FilterOperator};
-use crate::planner::join_hints::JoinHints;
-use crate::planner::multi_fact_join_groups::{MeasuresJoinHints, MultiFactJoinGroups};
-use crate::planner::planners::multi_stage::TimeShiftState;
-use crate::planner::{
-    apply_static_filter_to_filter_item, apply_static_filter_to_symbol, DimensionTimeShift,
-    JoinTree, MeasureTimeShifts,
+use crate::planner::filter::{
+    map_filter_items, BaseFilter, Filter, FilterGroup, FilterGroupOperator, FilterItem,
+    FilterOperator,
 };
+use crate::planner::join_hints::JoinHints;
+use crate::planner::planners::multi_stage::TimeShiftState;
+use crate::planner::time_dimension::SeriesSpan;
+use crate::planner::{DimensionTimeShift, MeasureTimeShifts, MemberId};
 use cubenativeutils::CubeError;
 use itertools::Itertools;
-use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use typed_builder::TypedBuilder;
 
@@ -63,76 +64,18 @@ impl PartialEq for OrderByItem {
     }
 }
 
-// Compare two member symbols by their reference-chain-resolved full name.
-fn member_chain_eq(a: &Rc<MemberSymbol>, b: &Rc<MemberSymbol>) -> bool {
-    a.clone().resolve_reference_chain().full_name()
-        == b.clone().resolve_reference_chain().full_name()
+/// Compare two member symbols by their reference-chain-resolved id.
+pub fn member_chain_eq(a: &Rc<MemberSymbol>, b: &Rc<MemberSymbol>) -> bool {
+    a.clone().resolve_reference_chain().id() == b.clone().resolve_reference_chain().id()
 }
 
-/// A measure paired with the cube it should be aggregated under. The bound
-/// cube can differ from the measure's own cube for member expressions
-/// referencing a dimension.
-#[derive(Debug, Clone)]
-pub struct MultipliedMeasure {
-    measure: Rc<MemberSymbol>,
-    cube_name: String,
-}
-
-impl MultipliedMeasure {
-    pub fn new(measure: Rc<MemberSymbol>, cube_name: String) -> Rc<Self> {
-        Rc::new(Self { measure, cube_name })
-    }
-
-    pub fn measure(&self) -> &Rc<MemberSymbol> {
-        &self.measure
-    }
-
-    pub fn cube_name(&self) -> &String {
-        &self.cube_name
-    }
-}
-
-/// Measures classified by how the planner must compute them: directly
-/// aggregated alongside the rest of the query, wrapped in a multiplied
-/// subquery, or planned as a multi-stage CTE.
-///
-/// `render_forms` maps a leaf measure's full name to its distinct
-/// render form (a `count` rewritten to `MultipliedCount`), recorded
-/// during the single classification pass. Applied via [`Self::render`].
-#[derive(Default, Clone, Debug)]
-pub struct FullKeyAggregateMeasures {
-    pub multiplied_measures: Vec<Rc<MultipliedMeasure>>,
-    pub regular_measures: Vec<Rc<MemberSymbol>>,
-    pub multi_stage_measures: Vec<Rc<MemberSymbol>>,
-    render_forms: HashMap<String, Rc<MemberSymbol>>,
-}
-
-impl FullKeyAggregateMeasures {
-    /// Rewrite a selected measure into its render form: every multiplied
-    /// `count` in its dependency tree — the measure itself or one nested
-    /// in a calculated expression — is substituted with the distinct
-    /// form recorded during classification. Measures with no multiplied
-    /// count pass through unchanged.
-    pub fn render(&self, measure: &Rc<MemberSymbol>) -> Result<Rc<MemberSymbol>, CubeError> {
-        measure.apply_recursive(&|node| {
-            Ok(self
-                .render_forms
-                .get(&node.full_name())
-                .cloned()
-                .unwrap_or_else(|| node.clone()))
-        })
-    }
-}
-
-/// The full description of a query: selected members, filters, ordering,
-/// planner flags, plus a lazy cache of the join groups derived from those
-/// members. Constructed via the typed builder; `build()` substitutes
-/// `default_order` if `order_by` was not set, applies static filters, and
-/// wraps the result in `Rc`.
+/// The full description of a query: selected members, filters, ordering
+/// and planner flags. Constructed via the typed builder; `build()` wraps the
+/// result in `Rc`.
 ///
 /// Two equality flavours: [`PartialEq`] compares all semantic fields;
 /// [`eq_as_state`](Self::eq_as_state) compares only members, filters,
-/// segments and time-shifts.
+/// segments, time-shifts and the ungrouped flag.
 #[derive(Clone, TypedBuilder)]
 #[builder(build_method(into = Result<Rc<QueryProperties>, CubeError>))]
 pub struct QueryProperties {
@@ -153,12 +96,10 @@ pub struct QueryProperties {
     measures_filters: Vec<FilterItem>,
     #[builder(default)]
     segments: Vec<FilterItem>,
-    /// `None` lets `From` substitute [`Self::default_order`]; `Some(vec)` is
-    /// used verbatim, including `Some(empty)`.
     #[builder(default)]
-    order_by: Option<Vec<OrderByItem>>,
+    order_by: Vec<OrderByItem>,
     #[builder(default)]
-    row_limit: Option<usize>,
+    row_limit: Option<RowLimit>,
     #[builder(default)]
     offset: Option<usize>,
     #[builder(default)]
@@ -167,58 +108,33 @@ pub struct QueryProperties {
     ungrouped: bool,
     #[builder(default)]
     pre_aggregation_query: bool,
-    /// Pre-aggregation matching only: run the pre-aggregation optimizer to determine
-    /// which pre-aggregation a query would use, but skip building the outer query's
-    /// physical SQL. Used by the refresh/metadata path, which needs the match (and the
-    /// pre-agg's own load SQL) but not the outer query — that outer query may include a
-    /// rolling-window time series which requires a date range the refresh path doesn't have.
-    #[builder(default)]
-    pre_aggregations_match_only: bool,
-    /// When building a rollup pre-aggregation, source it from the cube's
-    /// `originalSql` pre-aggregation table instead of the raw cube SQL.
-    #[builder(default)]
-    use_original_sql_pre_aggregations_in_pre_aggregation: bool,
-    #[builder(default)]
-    total_query: bool,
     #[builder(default = Rc::new(JoinHints::new()))]
     query_join_hints: Rc<JoinHints>,
     #[builder(default = true)]
     allow_multi_stage: bool,
-    #[builder(default)]
-    disable_external_pre_aggregations: bool,
-    #[builder(default)]
-    pre_aggregation_id: Option<String>,
     /// Query-level joins against opaque sub-queries, from the SQL API
-    /// `subqueryJoins`. Folded into the query's `LogicalJoin` source.
+    /// `subqueryJoins`. Folded into the query's inputs.
     #[builder(default)]
     subquery_joins: Vec<LogicalSubqueryJoinItem>,
-    #[builder(setter(skip), default)]
-    multi_fact_join_groups: OnceCell<MultiFactJoinGroups>,
 }
 
 /// Finalize the builder output. Wired into
-/// `QueryProperties::builder().…build()` via `build_method(into = …)` —
-/// not intended for direct `.into()` conversions, which would re-apply
-/// the finalization steps.
+/// `QueryProperties::builder().…build()` via `build_method(into = …)`.
 impl From<QueryProperties> for Result<Rc<QueryProperties>, CubeError> {
-    fn from(mut qp: QueryProperties) -> Self {
-        if qp.order_by.is_none() {
-            // Pre-aggregation build and total queries get no default order:
-            // it is pointless for materialization and breaks streaming
-            // pre-aggregations, whose target only accepts an unsorted
-            // projection/filter over the source.
-            qp.order_by = Some(if qp.pre_aggregation_query || qp.total_query {
-                vec![]
-            } else {
-                QueryProperties::default_order(&qp.dimensions, &qp.time_dimensions, &qp.measures)
-            });
-        }
-        qp.apply_static_filters()?;
+    fn from(qp: QueryProperties) -> Self {
         Ok(Rc::new(qp))
     }
 }
 
 impl QueryProperties {
+    pub(crate) fn query_tools(&self) -> &Rc<State> {
+        &self.query_tools
+    }
+
+    pub(crate) fn ignore_cumulative(&self) -> bool {
+        self.ignore_cumulative
+    }
+
     pub fn allow_multi_stage(&self) -> bool {
         self.allow_multi_stage
     }
@@ -227,90 +143,39 @@ impl QueryProperties {
         &self.subquery_joins
     }
 
-    // Push every entry of `dimensions_filters` into matching `case`
-    // expressions on each member, filter and order item. Run once at
-    // construction; mutators do not re-apply it.
-    fn apply_static_filters(&mut self) -> Result<(), CubeError> {
-        let dimensions_filters = self.dimensions_filters.clone();
-        for dim in self.dimensions.iter_mut() {
-            *dim = apply_static_filter_to_symbol(dim, &dimensions_filters)?;
+    /// This query with every member, filter and order symbol replaced by `f`.
+    pub(crate) fn map_symbols<F>(&self, f: &F) -> Result<Rc<QueryProperties>, CubeError>
+    where
+        F: Fn(&Rc<MemberSymbol>) -> Result<Rc<MemberSymbol>, CubeError>,
+    {
+        let map_symbols = |symbols: &Vec<Rc<MemberSymbol>>| -> Result<Vec<_>, CubeError> {
+            symbols.iter().map(f).collect()
+        };
+        let mut result = self.clone();
+        result.measures = map_symbols(&self.measures)?;
+        result.dimensions = map_symbols(&self.dimensions)?;
+        result.time_dimensions = map_symbols(&self.time_dimensions)?;
+        result.dimensions_filters = map_filter_items(&self.dimensions_filters, f)?;
+        result.time_dimensions_filters = map_filter_items(&self.time_dimensions_filters, f)?;
+        result.measures_filters = map_filter_items(&self.measures_filters, f)?;
+        result.segments = map_filter_items(&self.segments, f)?;
+        for order_item in result.order_by.iter_mut() {
+            order_item.member_evaluator = f(&order_item.member_evaluator)?;
         }
-        for dim in self.time_dimensions.iter_mut() {
-            *dim = apply_static_filter_to_symbol(dim, &dimensions_filters)?;
-        }
-        for meas in self.measures.iter_mut() {
-            *meas = apply_static_filter_to_symbol(meas, &dimensions_filters)?;
-        }
-        for filter_item in self.dimensions_filters.iter_mut() {
-            *filter_item = apply_static_filter_to_filter_item(filter_item, &dimensions_filters)?;
-        }
-        for filter_item in self.measures_filters.iter_mut() {
-            *filter_item = apply_static_filter_to_filter_item(filter_item, &dimensions_filters)?;
-        }
-        for filter_item in self.time_dimensions_filters.iter_mut() {
-            *filter_item = apply_static_filter_to_filter_item(filter_item, &dimensions_filters)?;
-        }
-        for filter_item in self.segments.iter_mut() {
-            *filter_item = apply_static_filter_to_filter_item(filter_item, &dimensions_filters)?;
-        }
-        for order_item in self.order_by.iter_mut().flatten() {
-            order_item.member_evaluator =
-                apply_static_filter_to_symbol(&order_item.member_evaluator, &dimensions_filters)?;
-        }
-        Ok(())
+        Ok(Rc::new(result))
     }
 
-    fn compute_multi_fact_join_groups(&self) -> Result<MultiFactJoinGroups, CubeError> {
-        let measures_join_hints = MeasuresJoinHints::builder(&self.query_join_hints)
-            .add_dimensions(&self.dimensions)
-            .add_dimensions(&self.extract_dimensions_from_order())
-            .add_dimensions(&self.time_dimensions)
-            .add_filters(&self.time_dimensions_filters)
-            .add_filters(&self.dimensions_filters)
-            .add_filters(&self.segments)
-            .build(&self.all_used_measures()?)?;
-        MultiFactJoinGroups::try_new(self.query_tools.clone(), measures_join_hints)
-    }
-
-    fn multi_fact_join_groups(&self) -> Result<&MultiFactJoinGroups, CubeError> {
-        if let Some(g) = self.multi_fact_join_groups.get() {
-            return Ok(g);
-        }
-        let computed = self.compute_multi_fact_join_groups()?;
-        Ok(self.multi_fact_join_groups.get_or_init(move || computed))
-    }
-
-    pub fn compute_join_multi_fact_groups_with_measures(
-        &self,
-        measures: &[Rc<MemberSymbol>],
-    ) -> Result<MultiFactJoinGroups, CubeError> {
-        self.multi_fact_join_groups()?.for_measures(measures)
-    }
-
-    pub fn is_total_query(&self) -> bool {
-        self.total_query
-    }
-
-    fn extract_dimensions_from_order(&self) -> Vec<Rc<MemberSymbol>> {
+    pub(crate) fn extract_dimensions_from_order(&self) -> Vec<Rc<MemberSymbol>> {
         self.order_by
             .iter()
-            .flatten()
             .filter_map(|order| {
-                if order.member_evaluator.as_dimension().is_ok() {
+                if order.member_evaluator.peel_refs().as_dimension().is_ok() {
                     Some(order.member_evaluator.clone())
                 } else {
                     None
                 }
             })
             .collect()
-    }
-
-    fn is_multi_fact_join(&self) -> Result<bool, CubeError> {
-        Ok(self.multi_fact_join_groups()?.is_multi_fact())
-    }
-
-    pub fn simple_query_join(&self) -> Result<Option<Rc<JoinTree>>, CubeError> {
-        self.multi_fact_join_groups()?.single_join()
     }
 
     pub fn measures(&self) -> &Vec<Rc<MemberSymbol>> {
@@ -341,7 +206,7 @@ impl QueryProperties {
         &self.measures_filters
     }
 
-    pub fn row_limit(&self) -> Option<usize> {
+    pub fn row_limit(&self) -> Option<RowLimit> {
         self.row_limit
     }
 
@@ -354,7 +219,7 @@ impl QueryProperties {
     }
 
     pub fn order_by(&self) -> &[OrderByItem] {
-        self.order_by.as_deref().unwrap_or(&[])
+        &self.order_by
     }
 
     pub fn ungrouped(&self) -> bool {
@@ -365,32 +230,22 @@ impl QueryProperties {
         self.pre_aggregation_query
     }
 
-    pub fn is_pre_aggregations_match_only(&self) -> bool {
-        self.pre_aggregations_match_only
-    }
-
-    pub fn use_original_sql_pre_aggregations_in_pre_aggregation(&self) -> bool {
-        self.use_original_sql_pre_aggregations_in_pre_aggregation
-    }
-
-    pub fn disable_external_pre_aggregations(&self) -> bool {
-        self.disable_external_pre_aggregations
-    }
-
-    pub fn pre_aggregation_id(&self) -> Option<&str> {
-        self.pre_aggregation_id.as_deref()
-    }
-
     /// Concatenation of `time_dimensions_filters`, `dimensions_filters`, and
     /// `segments` into a single `Filter`. `measures_filters` are not included.
-    pub fn all_filters(&self) -> Option<Filter> {
-        let items = self
-            .time_dimensions_filters
+    /// `time_dimensions_filters`, `dimensions_filters` and `segments` as a flat
+    /// list. `measures_filters` are HAVING-style and stay out.
+    pub fn all_filter_items(&self) -> Vec<FilterItem> {
+        self.time_dimensions_filters
             .iter()
             .chain(self.dimensions_filters.iter())
             .chain(self.segments.iter())
             .cloned()
-            .collect_vec();
+            .collect_vec()
+    }
+
+    /// The same set as `all_filter_items`, as a single `Filter`.
+    pub fn all_filters(&self) -> Option<Filter> {
+        let items = self.all_filter_items();
         if items.is_empty() {
             None
         } else {
@@ -428,7 +283,7 @@ impl QueryProperties {
 
         let res = members
             .into_iter()
-            .unique_by(|m| m.full_name())
+            .unique_by(|m| m.id().clone())
             .collect_vec();
         Ok(res)
     }
@@ -456,7 +311,7 @@ impl QueryProperties {
         }
         members
             .into_iter()
-            .unique_by(|m| m.full_name())
+            .unique_by(|m| m.id().clone())
             .collect_vec()
     }
 
@@ -493,114 +348,15 @@ impl QueryProperties {
         result
     }
 
-    pub fn is_simple_query(&self) -> Result<bool, CubeError> {
-        let full_aggregate_measure = self.full_key_aggregate_measures()?;
-        if full_aggregate_measure.multiplied_measures.is_empty()
-            && (full_aggregate_measure.multi_stage_measures.is_empty() || !self.allow_multi_stage)
-            && !self.is_multi_fact_join()?
-            && (!self.has_multi_stage_dimensions()? || !self.allow_multi_stage)
-        {
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn has_multi_stage_dimensions(&self) -> Result<bool, CubeError> {
-        for dim in self.dimensions.iter() {
-            if has_multi_stage_members(dim, true)? {
-                return Ok(true);
-            }
-        }
-        for dim in self.time_dimensions.iter() {
-            if has_multi_stage_members(dim, true)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    pub fn full_key_aggregate_measures(&self) -> Result<FullKeyAggregateMeasures, CubeError> {
-        let mut result = FullKeyAggregateMeasures::default();
-        let measures = self.all_used_measures()?;
-        for m in measures.iter() {
-            if has_multi_stage_members(m, self.ignore_cumulative || self.pre_aggregation_query)? {
-                result.multi_stage_measures.push(m.clone())
-            } else {
-                let join = self
-                    .compute_join_multi_fact_groups_with_measures(std::slice::from_ref(m))?
-                    .single_join()?
-                    .expect("No join groups returned for single measure multi-fact join group");
-                for item in collect_multiplied_measures(m, &join)? {
-                    if !item.multiplied {
-                        result.regular_measures.push(item.measure.clone());
-                        continue;
-                    }
-                    let measure = item.measure.as_measure().ok();
-                    // The leaf's render form (a distinct `MultipliedCount`
-                    // for a count) — the same symbol whether it stays in the
-                    // main query or moves to a multiplied subquery.
-                    let rendered = match measure
-                        .as_ref()
-                        .and_then(|m| m.convert_multiplied_to_regular())
-                    {
-                        Some(regular) => {
-                            result.regular_measures.push(regular.clone());
-                            regular
-                        }
-                        None => {
-                            let rendered = measure
-                                .map(|m| m.into_multiplied())
-                                .unwrap_or_else(|| item.measure.clone());
-                            result
-                                .multiplied_measures
-                                .push(MultipliedMeasure::new(rendered.clone(), item.cube_name));
-                            rendered
-                        }
-                    };
-                    result
-                        .render_forms
-                        .insert(item.measure.full_name(), rendered);
-                }
-            }
-        }
-        result.multi_stage_measures = result
-            .multi_stage_measures
-            .into_iter()
-            .unique_by(|itm| itm.full_name())
-            .collect();
-        result.regular_measures = result
-            .regular_measures
-            .into_iter()
-            .unique_by(|itm| itm.full_name())
-            .collect();
-        result.multiplied_measures = result
-            .multiplied_measures
-            .into_iter()
-            .unique_by(|itm| itm.measure.full_name())
-            .collect();
-
-        Ok(result)
-    }
-
-    /// The query's selected measures in render form — see
-    /// [`FullKeyAggregateMeasures::render`].
-    pub fn select_measures(&self) -> Result<Vec<Rc<MemberSymbol>>, CubeError> {
-        let classified = self.full_key_aggregate_measures()?;
-        self.measures.iter().map(|m| classified.render(m)).collect()
-    }
-
-    fn all_used_measures(&self) -> Result<Vec<Rc<MemberSymbol>>, CubeError> {
+    pub(crate) fn all_used_measures(&self) -> Result<Vec<Rc<MemberSymbol>>, CubeError> {
         let mut measures = self.measures.clone();
         for item in self.measures_filters.iter() {
             self.fill_missed_measures_from_filter(item, &mut measures)?;
         }
-        for item in self.order_by.iter().flatten() {
-            if let Ok(measure) = item.member_evaluator.as_measure() {
-                if !measures
-                    .iter()
-                    .any(|m| m.full_name() == measure.full_name())
-                {
+        for item in self.order_by.iter() {
+            if item.member_evaluator.peel_refs().as_measure().is_ok() {
+                let id = item.member_evaluator.id();
+                if !measures.iter().any(|m| m.id() == id) {
                     measures.push(item.member_evaluator.clone());
                 }
             }
@@ -620,8 +376,8 @@ impl QueryProperties {
                 }
             }
             FilterItem::Item(item) => {
-                let item_member_name = item.member_name();
-                if !measures.iter().any(|m| m.full_name() == item_member_name) {
+                let item_member_id = item.member_id();
+                if !measures.iter().any(|m| m.id() == &item_member_id) {
                     measures.push(item.member_evaluator().clone());
                 }
             }
@@ -636,48 +392,54 @@ impl QueryProperties {
         a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| member_chain_eq(x, y))
     }
 
-    // --- members / filters / time-shifts mutators ---
-    //
-    // Each mutator below changes a field that feeds into the join-groups
-    // computation and invalidates the lazy cache.
-
     pub fn set_dimensions(&mut self, dimensions: Vec<Rc<MemberSymbol>>) {
         self.dimensions = dimensions;
-        self.invalidate_join_groups_cache();
     }
 
     pub fn set_time_dimensions(&mut self, time_dimensions: Vec<Rc<MemberSymbol>>) {
         self.time_dimensions = time_dimensions;
-        self.invalidate_join_groups_cache();
+    }
+
+    pub fn set_ungrouped(&mut self, ungrouped: bool) {
+        self.ungrouped = ungrouped;
     }
 
     /// Append `dimensions` to the existing list, deduplicating by
-    /// reference-chain-resolved full name.
+    /// reference-chain-resolved full name. A dimension the grain already
+    /// carries as a time dimension is dropped rather than appended: a time
+    /// dimension's full name pins its granularity, so an entry that matches
+    /// one would render the very same column under the very same alias.
     pub fn add_dimensions(&mut self, dimensions: Vec<Rc<MemberSymbol>>) {
+        let time_dimension_names = self
+            .time_dimensions
+            .iter()
+            .map(|d| d.clone().resolve_reference_chain().full_name())
+            .collect::<HashSet<_>>();
+        let added = dimensions.into_iter().filter(|d| {
+            !time_dimension_names.contains(&d.clone().resolve_reference_chain().full_name())
+        });
         self.dimensions = self
             .dimensions
             .iter()
             .cloned()
-            .chain(dimensions.into_iter())
+            .chain(added)
             .unique_by(|d| d.clone().resolve_reference_chain().full_name())
             .collect_vec();
-        self.invalidate_join_groups_cache();
     }
 
     pub fn add_dimension_filter(&mut self, filter: FilterItem) {
         self.dimensions_filters.push(filter);
-        self.invalidate_join_groups_cache();
     }
 
     /// Keep only dimensions and time-dimensions whose chain-resolved name is
     /// in `resolved_dimensions` or that have no multi-stage members.
     pub fn remove_multistage_dimensions(
         &mut self,
-        resolved_dimensions: &HashSet<String>,
+        resolved_dimensions: &HashSet<MemberId>,
     ) -> Result<(), CubeError> {
         let mut filtered = Vec::new();
         for d in &self.dimensions {
-            if resolved_dimensions.contains(&d.clone().resolve_reference_chain().full_name())
+            if resolved_dimensions.contains(d.clone().resolve_reference_chain().id())
                 || !has_multi_stage_members(d, true)?
             {
                 filtered.push(d.clone());
@@ -686,14 +448,13 @@ impl QueryProperties {
         self.dimensions = filtered;
         let mut filtered = Vec::new();
         for d in &self.time_dimensions {
-            if resolved_dimensions.contains(&d.clone().resolve_reference_chain().full_name())
+            if resolved_dimensions.contains(d.clone().resolve_reference_chain().id())
                 || !has_multi_stage_members(d, true)?
             {
                 filtered.push(d.clone());
             }
         }
         self.time_dimensions = filtered;
-        self.invalidate_join_groups_cache();
         Ok(())
     }
 
@@ -726,13 +487,13 @@ impl QueryProperties {
             if let Some(exists) = self
                 .time_shifts
                 .dimensions_shifts
-                .get_mut(&ts.dimension.full_name())
+                .get_mut(ts.dimension.id())
             {
                 if let Some(interval) = exists.interval.clone() {
                     if let Some(new_interval) = ts.interval {
                         exists.interval = Some(interval + new_interval);
                     } else {
-                        return Err(CubeError::internal(format!(
+                        return Err(CubeError::user(format!(
                             "Cannot use both named ({}) and interval ({}) shifts for the same dimension: {}.",
                             ts.name.clone().unwrap_or("-".to_string()),
                             interval.to_sql(),
@@ -741,14 +502,14 @@ impl QueryProperties {
                     }
                 } else if let Some(named_shift) = exists.name.clone() {
                     return if let Some(new_interval) = ts.interval {
-                        Err(CubeError::internal(format!(
+                        Err(CubeError::user(format!(
                             "Cannot use both named ({}) and interval ({}) shifts for the same dimension: {}.",
                             named_shift,
                             new_interval.to_sql(),
                             ts.dimension.full_name(),
                         )))
                     } else {
-                        Err(CubeError::internal(format!(
+                        Err(CubeError::user(format!(
                             "Cannot use more than one named shifts ({}, {}) for the same dimension: {}.",
                             ts.name.clone().unwrap_or("-".to_string()),
                             named_shift,
@@ -759,7 +520,7 @@ impl QueryProperties {
             } else {
                 self.time_shifts
                     .dimensions_shifts
-                    .insert(ts.dimension.full_name(), ts);
+                    .insert(ts.dimension.id().clone(), ts);
             }
         }
         Ok(())
@@ -798,86 +559,98 @@ impl QueryProperties {
                     None
                 }
             })
-            .unique_by(|s| s.full_name())
+            .unique_by(|s| s.id().clone())
             .collect_vec()
     }
 
-    pub fn remove_filter_for_member(&mut self, member_name: &str) {
+    pub fn remove_filter_for_member(&mut self, member_name: &MemberId) {
         self.time_dimensions_filters =
             Self::extract_filters_exclude_member(member_name, &self.time_dimensions_filters);
         self.dimensions_filters =
             Self::extract_filters_exclude_member(member_name, &self.dimensions_filters);
         self.measures_filters =
             Self::extract_filters_exclude_member(member_name, &self.measures_filters);
-        self.invalidate_join_groups_cache();
     }
 
-    pub fn remove_filters_for_members(&mut self, member_names: &[String]) {
+    pub fn remove_filters_for_members(&mut self, member_names: &[MemberId]) {
         self.time_dimensions_filters =
             tree_ops::exclude_members(member_names, &self.time_dimensions_filters);
         self.dimensions_filters = tree_ops::exclude_members(member_names, &self.dimensions_filters);
         self.measures_filters = tree_ops::exclude_members(member_names, &self.measures_filters);
         self.segments = tree_ops::exclude_members(member_names, &self.segments);
-        self.invalidate_join_groups_cache();
     }
 
-    pub fn keep_only_filters_for_members(&mut self, member_names: &[String]) {
+    pub fn keep_only_filters_for_members(&mut self, member_names: &[MemberId]) {
         self.time_dimensions_filters =
             tree_ops::keep_only_members(member_names, &self.time_dimensions_filters);
         self.dimensions_filters =
             tree_ops::keep_only_members(member_names, &self.dimensions_filters);
         self.measures_filters = tree_ops::keep_only_members(member_names, &self.measures_filters);
         self.segments = tree_ops::keep_only_members(member_names, &self.segments);
-        self.invalidate_join_groups_cache();
     }
 
     pub fn add_dimension_filters(&mut self, items: Vec<FilterItem>) {
         self.dimensions_filters.extend(items);
-        self.invalidate_join_groups_cache();
     }
 
     pub fn add_time_dimension_filters(&mut self, items: Vec<FilterItem>) {
         self.time_dimensions_filters.extend(items);
-        self.invalidate_join_groups_cache();
     }
 
     pub fn add_measure_filters(&mut self, items: Vec<FilterItem>) {
         self.measures_filters.extend(items);
-        self.invalidate_join_groups_cache();
     }
 
+    // The member's own conditions are taken as true, which only widens the rows.
     fn extract_filters_exclude_member(
-        member_name: &str,
+        member_name: &MemberId,
         filters: &[FilterItem],
     ) -> Vec<FilterItem> {
-        let mut result = Vec::new();
-        for item in filters.iter() {
-            match item {
-                FilterItem::Group(group) => {
-                    let new_group = FilterItem::Group(Rc::new(FilterGroup::new(
-                        group.operator.clone(),
-                        Self::extract_filters_exclude_member(member_name, &group.items),
-                    )));
-                    result.push(new_group);
-                }
-                FilterItem::Item(itm) => {
-                    if itm.member_name() != member_name {
-                        result.push(FilterItem::Item(itm.clone()));
-                    }
-                }
-                FilterItem::Segment(_) => {}
-            }
-        }
-        result
+        filters
+            .iter()
+            .filter_map(|item| Self::exclude_member_from_filter(member_name, item))
+            .collect()
     }
 
-    pub fn has_filters_for_member(&self, member_name: &str) -> bool {
+    // None when `item` is always true once the member's conditions are.
+    fn exclude_member_from_filter(member_name: &MemberId, item: &FilterItem) -> Option<FilterItem> {
+        match item {
+            FilterItem::Group(group) => {
+                let mut items = Vec::new();
+                for child in group.items.iter() {
+                    match Self::exclude_member_from_filter(member_name, child) {
+                        Some(child) => items.push(child),
+                        None if group.operator == FilterGroupOperator::Or => return None,
+                        None => {}
+                    }
+                }
+                if items.is_empty() {
+                    None
+                } else {
+                    Some(FilterItem::Group(Rc::new(FilterGroup::new(
+                        group.operator.clone(),
+                        items,
+                    ))))
+                }
+            }
+            FilterItem::Item(itm) => {
+                if &itm.member_id() == member_name {
+                    None
+                } else {
+                    Some(item.clone())
+                }
+            }
+            FilterItem::Segment(_) => None,
+        }
+    }
+
+    pub fn has_filters_for_member(&self, member_name: &MemberId) -> bool {
         Self::has_filters_for_member_impl(member_name, &self.time_dimensions_filters)
             || Self::has_filters_for_member_impl(member_name, &self.dimensions_filters)
             || Self::has_filters_for_member_impl(member_name, &self.measures_filters)
     }
 
-    fn has_filters_for_member_impl(member_name: &str, filters: &[FilterItem]) -> bool {
+    fn has_filters_for_member_impl(member_name: &MemberId, filters: &[FilterItem]) -> bool {
         for item in filters.iter() {
             match item {
                 FilterItem::Group(group) => {
@@ -886,7 +659,7 @@ impl QueryProperties {
                     }
                 }
                 FilterItem::Item(itm) => {
-                    if itm.member_name() == member_name {
+                    if &itm.member_id() == member_name {
                         return true;
                     }
                 }
@@ -904,7 +677,7 @@ impl QueryProperties {
     /// sides `unbounded` drops it entirely.
     pub fn replace_date_range_for_rolling_window_without_granularity(
         &mut self,
-        member_name: &str,
+        member_name: &MemberId,
         trailing: &Option<String>,
         leading: &Option<String>,
         offset: &str,
@@ -917,12 +690,11 @@ impl QueryProperties {
         if trailing.as_deref() == Some("unbounded") && leading.as_deref() == Some("unbounded") {
             self.time_dimensions_filters.retain(|item| match item {
                 FilterItem::Item(itm) => {
-                    !(itm.member_name() == member_name
+                    !(&itm.member_id() == member_name
                         && matches!(itm.filter_operator(), FilterOperator::InDateRange))
                 }
                 _ => true,
             });
-            self.invalidate_join_groups_cache();
             return Ok(());
         }
 
@@ -941,21 +713,26 @@ impl QueryProperties {
             &additional_values,
             &None,
         )?;
-        self.invalidate_join_groups_cache();
         Ok(())
     }
 
+    /// Rewrite the `InDateRange` filter on `member_name` into a regular
+    /// rolling-window filter. The filter carries
+    /// `[from, to, trailing, leading]`, followed by the span the base scan
+    /// reads when that is known at plan time.
     pub fn replace_regular_date_range_filter(
         &mut self,
-        member_name: &str,
+        member_name: &MemberId,
         left_interval: Option<String>,
         right_interval: Option<String>,
+        scan_range: Option<SeriesSpan>,
     ) -> Result<(), CubeError> {
         let operator = FilterOperator::RegularRollingWindowDateRange;
-        let values = vec![
+        let mut values = vec![
             FilterValue::from(left_interval),
             FilterValue::from(right_interval),
         ];
+        values.extend(series_span_values(scan_range));
         self.time_dimensions_filters = self.change_date_range_filter_impl(
             member_name,
             &self.time_dimensions_filters,
@@ -964,17 +741,21 @@ impl QueryProperties {
             &values,
             &None,
         )?;
-        self.invalidate_join_groups_cache();
         Ok(())
     }
 
+    /// Rewrite the `InDateRange` filter on `member_name` into a `to_date`
+    /// rolling-window filter. The filter carries `[from, to, granularity]`,
+    /// followed by the span the window reads when that is known at plan time.
     pub fn replace_to_date_date_range_filter(
         &mut self,
-        member_name: &str,
+        member_name: &MemberId,
         granularity: &String,
+        window_range: Option<SeriesSpan>,
     ) -> Result<(), CubeError> {
         let operator = FilterOperator::ToDateRollingWindowDateRange;
-        let values = vec![FilterValue::Str(granularity.clone())];
+        let mut values = vec![FilterValue::Str(granularity.clone())];
+        values.extend(series_span_values(window_range));
         self.time_dimensions_filters = self.change_date_range_filter_impl(
             member_name,
             &self.time_dimensions_filters,
@@ -983,13 +764,12 @@ impl QueryProperties {
             &values,
             &None,
         )?;
-        self.invalidate_join_groups_cache();
         Ok(())
     }
 
     pub fn replace_range_in_date_filter(
         &mut self,
-        member_name: &str,
+        member_name: &MemberId,
         new_from: String,
         new_to: String,
     ) -> Result<(), CubeError> {
@@ -1003,7 +783,31 @@ impl QueryProperties {
             &vec![],
             &Some(replacement_values),
         )?;
-        self.invalidate_join_groups_cache();
+        Ok(())
+    }
+
+    /// Rewrites the bounds of one top-level `InDateRange` filter, leaving any
+    /// other date range on the same member as it is.
+    pub fn replace_bounds_of_date_filter(
+        &mut self,
+        filter: &Rc<BaseFilter>,
+        new_from: String,
+        new_to: String,
+    ) -> Result<(), CubeError> {
+        for item in self.time_dimensions_filters.iter_mut() {
+            if let FilterItem::Item(itm) = item {
+                if Rc::ptr_eq(itm, filter) {
+                    *itm = itm.change_operator(
+                        FilterOperator::InDateRange,
+                        vec![FilterValue::Str(new_from), FilterValue::Str(new_to)],
+                        itm.use_raw_values(),
+                        self.query_tools.query_tools().clone(),
+                        None,
+                    )?;
+                    break;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1011,7 +815,7 @@ impl QueryProperties {
     /// but forces the rewritten filter to use raw (unparametrized) values.
     pub fn replace_range_to_subquery_in_date_filter(
         &mut self,
-        member_name: &str,
+        member_name: &MemberId,
         new_from: String,
         new_to: String,
     ) -> Result<(), CubeError> {
@@ -1025,13 +829,12 @@ impl QueryProperties {
             &vec![],
             &Some(replacement_values),
         )?;
-        self.invalidate_join_groups_cache();
         Ok(())
     }
 
     fn change_date_range_filter_impl(
         &self,
-        member_name: &str,
+        member_name: &MemberId,
         filters: &[FilterItem],
         operator: &FilterOperator,
         use_raw_values: Option<bool>,
@@ -1056,7 +859,7 @@ impl QueryProperties {
                     result.push(new_group);
                 }
                 FilterItem::Item(itm) => {
-                    let itm = if itm.member_name() == member_name
+                    let itm = if &itm.member_id() == member_name
                         && matches!(itm.filter_operator(), FilterOperator::InDateRange)
                     {
                         let mut values = if let Some(values) = replacement_values {
@@ -1086,27 +889,39 @@ impl QueryProperties {
         Ok(result)
     }
 
-    fn invalidate_join_groups_cache(&mut self) {
-        self.multi_fact_join_groups = OnceCell::new();
-    }
-
     /// Equality over members (chain-resolved), the three filter slots,
-    /// segments and time-shifts. Excludes ordering, limits, planner flags
-    /// and join hints; for those fields use the full [`PartialEq`].
+    /// segments, time-shifts and the ungrouped flag. Excludes ordering, limits,
+    /// other planner flags and join hints; for those fields use the full [`PartialEq`].
+    ///
+    /// Filters are compared with [`tree_ops::eq_with_member`] rather than with
+    /// `FilterItem`'s own equality, which looks at a filter's operator and
+    /// values but not at the member it restricts. Two states filtering
+    /// different dimensions to the same value are different states, and
+    /// conflating them makes a CTE serve a filter it was never built for.
     pub fn eq_as_state(&self, other: &Self) -> bool {
         Self::members_equivalent(&self.dimensions, &other.dimensions)
+            && Self::filters_equivalent(&self.dimensions_filters, &other.dimensions_filters)
             && Self::members_equivalent(&self.time_dimensions, &other.time_dimensions)
-            && self.dimensions_filters == other.dimensions_filters
-            && self.time_dimensions_filters == other.time_dimensions_filters
-            && self.measures_filters == other.measures_filters
-            && self.segments == other.segments
+            && Self::filters_equivalent(
+                &self.time_dimensions_filters,
+                &other.time_dimensions_filters,
+            )
+            && Self::filters_equivalent(&self.measures_filters, &other.measures_filters)
+            && Self::filters_equivalent(&self.segments, &other.segments)
             && self.time_shifts == other.time_shifts
+            && self.ungrouped == other.ungrouped
+    }
+
+    fn filters_equivalent(a: &[FilterItem], b: &[FilterItem]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(a, b)| tree_ops::eq_with_member(a, b))
     }
 }
 
 /// Equality over every semantic field. Members are compared by reference-
-/// chain-resolved name; `query_tools` and the `multi_fact_join_groups` cache
-/// are excluded. See also [`eq_as_state`](QueryProperties::eq_as_state).
+/// chain-resolved name; `query_tools` is excluded. See also [`eq_as_state`](QueryProperties::eq_as_state).
 impl PartialEq for QueryProperties {
     fn eq(&self, other: &Self) -> bool {
         // Destructure to fail compilation if a new field is added without an
@@ -1126,17 +941,11 @@ impl PartialEq for QueryProperties {
             ungrouped,
             ignore_cumulative,
             pre_aggregation_query,
-            pre_aggregations_match_only,
-            use_original_sql_pre_aggregations_in_pre_aggregation,
-            total_query,
             allow_multi_stage,
-            disable_external_pre_aggregations,
-            pre_aggregation_id,
             query_join_hints,
             subquery_joins,
             // Not part of semantic equality:
             query_tools: _,
-            multi_fact_join_groups: _,
         } = self;
 
         Self::members_equivalent(measures, &other.measures)
@@ -1153,13 +962,7 @@ impl PartialEq for QueryProperties {
             && *ungrouped == other.ungrouped
             && *ignore_cumulative == other.ignore_cumulative
             && *pre_aggregation_query == other.pre_aggregation_query
-            && *pre_aggregations_match_only == other.pre_aggregations_match_only
-            && *use_original_sql_pre_aggregations_in_pre_aggregation
-                == other.use_original_sql_pre_aggregations_in_pre_aggregation
-            && *total_query == other.total_query
             && *allow_multi_stage == other.allow_multi_stage
-            && *disable_external_pre_aggregations == other.disable_external_pre_aggregations
-            && *pre_aggregation_id == other.pre_aggregation_id
             && *query_join_hints == other.query_join_hints
             // Sub-query joins compared semantically: the request triple
             // (`sql`, `alias`, `join_type`) plus the compiled ON condition
@@ -1175,5 +978,20 @@ impl PartialEq for QueryProperties {
                         && a.join_type == b.join_type
                         && a.on_sql.struct_eq(&b.on_sql)
                 })
+    }
+}
+
+/// Tail a rolling-window filter carries its scan span in: the lower bound, the
+/// two upper bounds one per series shape, and whether the granularity is a
+/// predefined one. Empty where the span is not derivable while planning.
+fn series_span_values(span: Option<SeriesSpan>) -> Vec<FilterValue> {
+    match span {
+        Some(span) => vec![
+            FilterValue::Str(span.from),
+            FilterValue::Str(span.to_aligned),
+            FilterValue::Str(span.to_stepped),
+            FilterValue::Bool(span.predefined_granularity),
+        ],
+        None => vec![],
     }
 }

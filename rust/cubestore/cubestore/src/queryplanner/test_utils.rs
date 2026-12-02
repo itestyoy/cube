@@ -1,7 +1,7 @@
 use crate::cachestore::{
-    CacheItem, CacheStore, QueueAddPayload, QueueAllItem, QueueCancelResponse, QueueGetResponse,
-    QueueItem, QueueItemStatus, QueueKey, QueueListItem, QueueResult, QueueResultResponse,
-    QueueRetrieveResponse,
+    CacheItem, CacheRemoveKey, CacheStore, QueueAddPayload, QueueAllItem, QueueCancelResponse,
+    QueueGetResponse, QueueItem, QueueItemStatus, QueueKey, QueueListItem, QueueResult,
+    QueueResultResponse, QueueRetrieveResponse,
 };
 use crate::metastore::job::{Job, JobRunnerPool, JobStatus, JobType};
 use crate::metastore::multi_index::{MultiIndex, MultiPartition};
@@ -754,6 +754,9 @@ impl MetaStore for MetaStoreMock {
     async fn compaction(&self) -> Result<(), CubeError> {
         panic!("MetaStore mock!")
     }
+    async fn truncate(&self) -> Result<(), CubeError> {
+        panic!("MetaStore mock!")
+    }
     async fn healthcheck(&self) -> Result<(), CubeError> {
         panic!("MetaStore mock!")
     }
@@ -789,11 +792,15 @@ impl CacheStore for CacheStoreMock {
         panic!("CacheStore mock!")
     }
 
-    async fn cache_truncate(&self) -> Result<(), CubeError> {
+    async fn cache_clear(&self) -> Result<(), CubeError> {
         panic!("CacheStore mock!")
     }
 
-    async fn cache_delete(&self, _key: String) -> Result<(), CubeError> {
+    async fn truncate(&self) -> Result<(), CubeError> {
+        panic!("CacheStore mock!")
+    }
+
+    async fn cache_delete(&self, _identifier: CacheRemoveKey) -> Result<u64, CubeError> {
         panic!("CacheStore mock!")
     }
 
@@ -831,7 +838,17 @@ impl CacheStore for CacheStoreMock {
         panic!("CacheStore mock queue_add, payload: {:?}!", payload)
     }
 
-    async fn queue_truncate(&self) -> Result<(), CubeError> {
+    async fn queue_add_and_retrieve(
+        &self,
+        payload: crate::cachestore::QueueAddAndRetrievePayload,
+    ) -> Result<crate::cachestore::QueueAddAndRetrieveResponse, CubeError> {
+        panic!(
+            "CacheStore mock queue_add_and_retrieve, payload: {:?}!",
+            payload
+        )
+    }
+
+    async fn queue_clear(&self) -> Result<(), CubeError> {
         panic!("CacheStore mock!")
     }
 
@@ -921,6 +938,10 @@ impl CacheStore for CacheStoreMock {
     }
 
     async fn rocksdb_properties(&self) -> Result<Vec<RocksPropertyRow>, CubeError> {
+        panic!("CacheStore mock!")
+    }
+
+    async fn wipe(&self) -> Result<(), CubeError> {
         panic!("CacheStore mock!")
     }
 }

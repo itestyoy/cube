@@ -1,10 +1,12 @@
 import { parseSqlInterval } from '@cubejs-backend/shared';
 import { BaseQuery } from './BaseQuery';
 import { BaseFilter } from './BaseFilter';
+import type { QueryFilterTreeItem } from './QueryTypes';
 import { UserError } from '../compiler/UserError';
 import type { BaseDimension } from './BaseDimension';
+import type { BaseTimeDimension } from './BaseTimeDimension';
 
-const GRANULARITY_VALUE = {
+const GRANULARITY_VALUE: Record<string, string> = {
   day: 'DD',
   week: 'IW',
   hour: 'HH24',
@@ -16,14 +18,19 @@ const GRANULARITY_VALUE = {
 };
 
 class OracleFilter extends BaseFilter {
+  // A time value would be read with the session date format, which stops at the day, so it is
+  // parsed the way date ranges are
   public castParameter() {
+    if (!this.measure && this.definition().type === 'time' && this.dateFieldType() !== 'string') {
+      return this.query.timeStampCast('?');
+    }
     return ':"?"';
   }
 
   /**
    * "ILIKE" is not supported
    */
-  public likeIgnoreCase(column, not, param, type) {
+  public likeIgnoreCase(column: string, not: boolean, param: unknown, type: string) {
     const p = (!type || type === 'contains' || type === 'ends') ? '\'%\' || ' : '';
     const s = (!type || type === 'contains' || type === 'starts') ? ' || \'%\'' : '';
     return `${column}${not ? ' NOT' : ''} LIKE ${p}${this.allocateParam(param)}${s} ESCAPE '\\'`;
@@ -36,7 +43,11 @@ export class OracleQuery extends BaseQuery {
    * TODO replace with limitOffsetClause override
    */
   public groupByDimensionLimit() {
-    const limitClause = this.rowLimit === null ? '' : ` FETCH NEXT ${this.rowLimit && parseInt(this.rowLimit, 10) || 10000} ROWS ONLY`;
+    // `rowLimit: 0` is a valid limit that returns no rows, so it must not fall back to the
+    // default below the way a truthy check would. Same null policy as MssqlQuery#topLimit:
+    // an explicit `rowLimit: null` means "no limit", an absent one keeps the 10000 default
+    const rowLimit = this.parsedRowLimit() ?? 10000;
+    const limitClause = this.rowLimit === null ? '' : ` FETCH NEXT ${rowLimit} ROWS ONLY`;
     const offsetClause = this.offset ? ` OFFSET ${parseInt(this.offset, 10)} ROWS` : '';
     return `${offsetClause}${limitClause}`;
   }
@@ -69,29 +80,29 @@ export class OracleQuery extends BaseQuery {
     return ` GROUP BY ${dimensions.map(item => item.dimensionSql()).join(', ')}`;
   }
 
-  public convertTz(field) {
+  public convertTz(field: string) {
     /**
      * TODO: add offset timezone
      */
     return field;
   }
 
-  public dateTimeCast(value) {
+  public dateTimeCast(value: string) {
     // Use timezone-aware parsing for ISO 8601 with milliseconds and trailing 'Z', then cast to DATE
     // to preserve index-friendly comparisons against DATE columns.
     return `CAST(TO_TIMESTAMP_TZ(:"${value}", 'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"') AS DATE)`;
   }
 
-  public timeStampCast(value) {
+  public timeStampCast(value: string) {
     // Return timezone-aware timestamp for TIMESTAMP comparisons
     return `TO_TIMESTAMP_TZ(:"${value}", 'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"')`;
   }
 
-  public timeStampParam(timeDimension) {
+  public timeStampParam(timeDimension: BaseTimeDimension) {
     return timeDimension.dateFieldType() === 'string' ? ':"?"' : this.timeStampCast('?');
   }
 
-  public timeGroupedColumn(granularity, dimension) {
+  public timeGroupedColumn(granularity: string | null | undefined, dimension: string) {
     if (!granularity) {
       return dimension;
     }
@@ -101,7 +112,7 @@ export class OracleQuery extends BaseQuery {
 
   /**
    * Oracle uses ADD_MONTHS for year/month/quarter intervals
-   * and NUMTODSINTERVAL for day/hour/minute/second intervals
+   * and NUMTODSINTERVAL for week/day/hour/minute/second intervals
    */
   public addInterval(date: string, interval: string): string {
     const intervalParsed = parseSqlInterval(interval);
@@ -123,9 +134,10 @@ export class OracleQuery extends BaseQuery {
       res = `ADD_MONTHS(${res}, ${totalMonths})`;
     }
 
-    // Handle day/hour/minute/second using NUMTODSINTERVAL
-    if (intervalParsed.day) {
-      res = `${res} + NUMTODSINTERVAL(${intervalParsed.day}, 'DAY')`;
+    // Handle week/day/hour/minute/second using NUMTODSINTERVAL
+    const totalDays = this.intervalDays(intervalParsed);
+    if (totalDays) {
+      res = `${res} + NUMTODSINTERVAL(${totalDays}, 'DAY')`;
     }
     if (intervalParsed.hour) {
       res = `${res} + NUMTODSINTERVAL(${intervalParsed.hour}, 'HOUR')`;
@@ -161,12 +173,13 @@ export class OracleQuery extends BaseQuery {
     }
 
     if (totalMonths !== 0) {
-      res = `ADD_MONTHS(${res}, -${totalMonths})`;
+      res = `ADD_MONTHS(${res}, ${-totalMonths})`;
     }
 
-    // Handle day/hour/minute/second using NUMTODSINTERVAL with subtraction
-    if (intervalParsed.day) {
-      res = `${res} - NUMTODSINTERVAL(${intervalParsed.day}, 'DAY')`;
+    // Handle week/day/hour/minute/second using NUMTODSINTERVAL with subtraction
+    const totalDays = this.intervalDays(intervalParsed);
+    if (totalDays) {
+      res = `${res} - NUMTODSINTERVAL(${totalDays}, 'DAY')`;
     }
     if (intervalParsed.hour) {
       res = `${res} - NUMTODSINTERVAL(${intervalParsed.hour}, 'HOUR')`;
@@ -179,6 +192,11 @@ export class OracleQuery extends BaseQuery {
     }
 
     return res;
+  }
+
+  // NUMTODSINTERVAL has no week unit
+  protected intervalDays(interval: ReturnType<typeof parseSqlInterval>): number {
+    return (interval.week || 0) * 7 + (interval.day || 0);
   }
 
   public dateBin(interval: string, source: string, origin: string): string {
@@ -204,7 +222,7 @@ export class OracleQuery extends BaseQuery {
     throw new UserError(`Mixed month/second intervals are not supported for Oracle custom granularities: ${interval}`);
   }
 
-  public seriesSql(timeDimension) {
+  public seriesSql(timeDimension: BaseTimeDimension) {
     const values = timeDimension.timeSeries().map(
       ([from, to]) => `SELECT '${from}' f, '${to}' t FROM DUAL`
     ).join(' UNION ALL ');
@@ -216,8 +234,16 @@ export class OracleQuery extends BaseQuery {
   public sqlTemplates() {
     const templates = super.sqlTemplates();
     templates.functions.UTCTIMESTAMP = 'SYS_EXTRACT_UTC(SYSTIMESTAMP)';
+    templates.functions.APPROXDISTINCT = 'APPROX_COUNT_DISTINCT({{ args_concat }})';
     // Oracle forbids `AS` before a table/subquery alias.
     templates.expressions.query_aliased = '{{ query }} {{ quoted_alias }}';
+    // Oracle `/` on NUMBER keeps the fractional part; TRUNC drops decimal digits
+    // (truncation toward zero), matching PostgreSQL integer division
+    templates.expressions.int_division = 'TRUNC({{ left }} / {{ right }})';
+    // Timestamp constants arrive as ISO-8601 UTC strings ('2021-01-01T00:00:00.000Z');
+    // the 'T'/'Z' markers are consumed as literal chunks in the format mask. The base
+    // template renders the value bare, which is invalid Oracle syntax
+    templates.expressions.timestamp_literal = 'TO_TIMESTAMP(\'{{ value }}\', \'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"\')';
     // Oracle does not support positional GROUP BY — group by expressions.
     templates.statements.group_by_exprs = '{{ group_by | map(attribute=\'expr\') | join(\', \') }}';
     // No `AS` before the FROM subquery alias, and Oracle row-limiting syntax.
@@ -238,6 +264,13 @@ export class OracleQuery extends BaseQuery {
       '{% if order_by %}\nORDER BY {{ order_by | map(attribute=\'expr\') | join(\', \') }}{% endif %}' +
       '{% if offset is not none %}\nOFFSET {{ offset }} ROWS{% endif %}' +
       '{% if limit is not none %}\nFETCH NEXT {{ limit }} ROWS ONLY{% endif %}';
+    // Oracle row-limiting syntax again: the base template ends a set operation with LIMIT.
+    templates.statements.union = '{% for query in queries %}(\n' +
+      '{{ query | indent(2, true) }}\n' +
+      ')' +
+      '{% if not loop.last %}\nUNION {% if not distinct %}ALL {% endif %}{% endif %}' +
+      '{% endfor %}' +
+      '{% if limit is not none %}\nFETCH NEXT {{ limit }} ROWS ONLY{% endif %}';
     // Oracle has no `::` cast and no `VALUES` row-constructor table source. Build the
     // series with TO_TIMESTAMP + UNION ALL SELECT ... FROM DUAL, and no `AS` before
     // the derived-table alias (Oracle forbids it). `seria` items are [from, to] pairs.
@@ -252,7 +285,12 @@ export class OracleQuery extends BaseQuery {
 
     templates.expressions.like = '{{ expr }} {% if negated %}NOT {% endif %}LIKE {{ pattern }}{% if default_escape %} ESCAPE \'\\\'{% endif %}';
     delete templates.expressions.ilike;
-    templates.tesseract.ilike = 'LOWER({{ expr }}) {% if negated %}NOT {% endif %}LIKE LOWER({{ pattern }}){% if default_escape %} ESCAPE \'\\\'{% endif %}';
+    // Unconditional, unlike the `expressions.like` variant above: the native
+    // planner's filter path never sets `default_escape`, so gating on it left
+    // Oracle - which has no default LIKE escape character - applying the
+    // planner's escaping with nothing to interpret it.
+    templates.tesseract.ilike = 'LOWER({{ expr }}) {% if negated %}NOT {% endif %}LIKE LOWER({{ pattern }}) ESCAPE \'\\\'';
+    templates.tesseract.time_param_cast = 'TO_TIMESTAMP_TZ({{ expr }}, \'YYYY-MM-DD"T"HH24:MI:SS.FF"Z"\')';
 
     // Oracle has no `STRING` type (used by the default in CAST(... AS STRING),
     // e.g. the multi-column count() concatenation). CAST to VARCHAR2 requires a
@@ -262,7 +300,7 @@ export class OracleQuery extends BaseQuery {
     return templates;
   }
 
-  public newFilter(filter) {
+  public newFilter(filter: QueryFilterTreeItem) {
     return new OracleFilter(this, filter);
   }
 
@@ -271,7 +309,7 @@ export class OracleQuery extends BaseQuery {
     return `((cast (systimestamp at time zone 'UTC' as date) - date '1970-01-01') * 86400)`;
   }
 
-  public preAggregationTableName(cube, preAggregationName, skipSchema) {
+  public preAggregationTableName(cube: string, preAggregationName: string, skipSchema: boolean) {
     const name = super.preAggregationTableName(cube, preAggregationName, skipSchema);
     if (name.length > 128) {
       throw new UserError(`Oracle can not work with table names that longer than 64 symbols. Consider using the 'sqlAlias' attribute in your cube and in your pre-aggregation definition for ${name}.`);

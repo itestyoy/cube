@@ -13,6 +13,15 @@ Webinar recording: [Instant Insights Unlocked with Cube & Metabase](https://cube
 
 </Info>
 
+<Warning>
+
+[Semantic Layer Sync][ref-sls] with Metabase is deprecated. Consider moving to
+Cube's built-in [workbooks][ref-workbooks], [dashboards][ref-dashboards], and
+[Analytics Chat][ref-analytics-chat] instead. Connecting Metabase to Cube via
+the SQL API, as described below, is still supported.
+
+</Warning>
+
 ## Connect from Cube Cloud
 
 You can connect Cube Cloud to Metabase using the [SQL API][ref-sql-api].
@@ -37,7 +46,7 @@ Metabase connects to Cube as to a Postgres database.
 
 <div style={{ textAlign: "center" }}>
   <img
-    src="https://ucarecdn.com/15722cdb-901e-4f21-aab2-b8c468997e4d/"
+    src="https://static.cube.dev/docs/admin/connect-to-data/visualization-tools/metabase/15722cdb.png"
     style={{ border: "none" }}
     width="80%"
   />
@@ -50,7 +59,7 @@ are columns.
 
 <div style={{ textAlign: "center" }}>
   <img
-    src="https://ucarecdn.com/e25bff7f-c3d2-4b33-a8a4-72681e71f60c/"
+    src="https://static.cube.dev/docs/admin/connect-to-data/visualization-tools/metabase/e25bff7f.png"
     style={{ border: "none" }}
     width="100%"
   />
@@ -62,7 +71,7 @@ visualization of the executed SQL query.
 
 <div style={{ textAlign: "center" }}>
   <img
-    src="https://ucarecdn.com/c2740434-69ae-4e0b-ab3c-755205963892/"
+    src="https://static.cube.dev/docs/admin/connect-to-data/visualization-tools/metabase/c2740434.png"
     style={{ border: "none" }}
     width="100%"
   />
@@ -73,12 +82,16 @@ well.
 
 <div style={{ textAlign: "center" }}>
   <img
-    src="https://ucarecdn.com/aac8591f-47ae-47a3-b4f0-51a7164d6305/"
+    src="https://static.cube.dev/docs/admin/connect-to-data/visualization-tools/metabase/aac8591f.png"
     style={{ border: "none" }}
     width="100%"
   />
 </div>
 
 [ref-sql-api]: /reference/core-data-apis/sql-api
+[ref-sls]: /docs/integrations/semantic-layer-sync
+[ref-workbooks]: /docs/explore-analyze/workbooks
+[ref-dashboards]: /docs/explore-analyze/dashboards
+[ref-analytics-chat]: /docs/explore-analyze/analytics-chat
 [metabase-oss]: https://github.com/metabase/metabase
 [metabase]: https://www.metabase.com

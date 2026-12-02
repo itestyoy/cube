@@ -1,6 +1,6 @@
 ---
 title: Create your first data model
-description: Build and navigate cubes and views in Cube Cloud when Databricks is your warehouse, using the visual modeler and development mode.
+description: Build and navigate cubes and views in Cube when Databricks is your warehouse, using Visual Model and development mode.
 ---
 
 Cube follows a dataset-oriented data modeling approach, which is inspired by and
@@ -22,24 +22,24 @@ different connected cubes and present them as a single dataset to BI or data
 apps.
 
 <Frame caption="Architecture diagram of queries being sent to cubes and views">
-  <img src="https://ucarecdn.com/bfc3e04a-b690-40bc-a6f8-14a9175fb4fd/" alt="Architecture diagram of queries being sent to cubes and views" />
+  <img src="https://static.cube.dev/docs/shared/bfc3e04a.png" alt="Architecture diagram of queries being sent to cubes and views" />
 </Frame>
 
 ## Working with cubes
 
-To begin building your data model, click on **Enter Development Mode** in
+To begin building your data model, click on **Dev mode** in
 Cube Cloud. This will take you to your personal developer space, where you can
 safely make changes to your data model without affecting the production
 environment.
 
 In the previous section, we generated four cubes. To see the data graph of these
 four cubes and how they are connected to each other, navigate to the
-**[Visual Modeler][ref-visual-model]** page.
+**[Visual Model][ref-visual-model]** page.
 
 Let's review the `orders` cube first and update it with additional dimensions
 and measures.
 
-Once you are in developer mode, navigate to the **Data Model** and click
+Once you are in developer mode, navigate to the **Data model** and click
 on the `orders.yml` file in the left sidebar inside the `model/cubes` directory
 to open it.
 
@@ -160,7 +160,7 @@ cubes:
         format: percent
 ```
 
-Click **Save All** in the upper corner to save changes to the data model.
+Click **Save all** in the upper corner to save changes to the data model.
 Now, you can navigate to Cube’s Playground. The Playground is a web-based tool
 that allows you to query your data without connecting any tools or writing any
 code. It's the fastest way to explore and test your data model.
@@ -212,5 +212,5 @@ After saving, you can experiment with your newly created view in the Playground.
 In the next section, we will learn how to query our `orders_view` using a BI
 tool.
 
-[ref-member-references]: /docs/data-modeling/syntax#references
+[ref-member-references]: /docs/data-modeling/concepts/syntax#references
 [ref-visual-model]: /docs/data-modeling/visual-modeler

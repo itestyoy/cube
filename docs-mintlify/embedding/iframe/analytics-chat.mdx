@@ -24,6 +24,7 @@ The embed URL for Analytics Chat is always the same:
   src="https://your-account.cubecloud.dev/embed/chat"
   width="100%"
   height="800"
+  allow="microphone; fullscreen"
 ></iframe>
 ```
 
@@ -39,11 +40,56 @@ To embed Analytics Chat for external/customer-facing applications, generate a se
   src="https://your-tenant.cubecloud.dev/embed/chat?sessionId=YOUR_SESSION_ID"
   width="100%"
   height="800"
+  allow="microphone; fullscreen"
 ></iframe>
 ```
 
 See [Signed embedding](/embedding/iframe/auth/signed) for the full session generation flow, API key setup, and a complete working example.
 
+## Voice input
+
+Users can [dictate messages](/docs/explore-analyze/analytics-chat#voice-input)
+in the embedded chat when the iframe's `allow` attribute includes `microphone`,
+as in the examples above. Without it, the chat shows no dictation control. The
+host page's own `Permissions-Policy` header, and any parent iframe, must allow
+`microphone` too. The browser still asks the user for microphone access the
+first time.
+
 ## Personalize chat with user attributes
 
 When using signed embedding, you can pass [user attributes](/embedding/iframe/auth/signed#user-attributes) during session generation to personalize chat responses for each user — for example, scoping answers to a specific region, department, or tenant.
+
+## Customize the chat
+
+Add these query parameters to the embed URL to hide parts of the chat UI:
+
+| Parameter               | Effect                                               |
+| ----------------------- | ---------------------------------------------------- |
+| `showNewChat=false`     | Hides the **New chat** button.                       |
+| `showChatInput=false`   | Hides the message input, for a read-only transcript.  |
+| `showChatHistory=false` | Hides the **Chat history** button.                   |
+
+Only the exact literal string `false` hides a control, the same rule every other
+embed parameter follows — see [Show and hide
+features](/embedding/iframe/feature-visibility#parsing).
+
+<Note>
+These were originally `hideNewChat=1`, `hideChatInput=1`, and `hideHistory=1`.
+Those spellings still work, with both `1` and `true`, so existing embed URLs keep
+working — but they are no longer the documented form, and the `show…` parameter
+wins if you send both.
+</Note>
+
+These hide chrome only. Whether the session may use AI at all is decided when you
+generate it (`settings.allowAi`).
+
+By default, the chat header shows a **Chat history** button that lists the
+user's past conversations (matched by `externalId` under signed embedding) so
+they can resume one instead of always starting fresh.
+
+To deep-link directly into a specific past conversation, pass its ID as
+`chatId` alongside `sessionId` on the short embed URL:
+
+```text
+https://your-tenant.cubecloud.dev/embed/chat?sessionId=YOUR_SESSION_ID&chatId=YOUR_CHAT_ID
+```

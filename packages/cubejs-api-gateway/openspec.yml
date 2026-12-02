@@ -1,8 +1,8 @@
 openapi: "3.0.0"
 info:
-  description: "Cube.js Swagger Schema"
+  description: "Cube Swagger Schema"
   version: "1.0.0"
-  title: "Cube.js"
+  title: "Cube"
 paths:
   "/v1/meta":
     get:
@@ -24,6 +24,9 @@ paths:
       #     description: When set to "true", only views (entries with type="view") and their viewGroups are returned, excluding cubes
       description: ""
       operationId: "metaV1"
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Traceparent"
       responses:
         "200":
           description: "successful operation"
@@ -47,6 +50,9 @@ paths:
     post:
       summary: "Load data via Cube JSON Query"
       operationId: "loadV1"
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Traceparent"
       requestBody:
         content:
           'application/json':
@@ -74,6 +80,27 @@ paths:
 security:
   - bearerAuth: []
 components:
+  parameters:
+    RequestId:
+      in: header
+      name: x-request-id
+      required: false
+      description: Request id for tracing; for security, it must be unique and unpredictable, e.g., a random UUID. A request with an invalid id is rejected with 400. Generated when neither this header nor traceparent is sent.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: "^[A-Za-z0-9+/=._:@~-]+$"
+    Traceparent:
+      in: header
+      name: traceparent
+      required: false
+      description: W3C trace context header, used as the request id when x-request-id is absent. Same rules as x-request-id.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: "^[A-Za-z0-9+/=._:@~-]+$"
   securitySchemes:
     bearerAuth:
       type: http
@@ -162,6 +189,11 @@ components:
         key:
           type: "string"
           description: "Key reference for the dimension"
+        values:
+          type: array
+          description: "Declared values of a `switch` dimension, in declaration order. Present only on `switch` dimensions, whose `type` is reported as `string`"
+          items:
+            type: "string"
     V1CubeMetaDimensionOrder:
       type: "string"
       enum:
@@ -197,6 +229,12 @@ components:
         aliasMember:
           description: "When measure is defined in View, it keeps the original path: Cube.measure"
           type: "string"
+        cumulative:
+          description: "True for rolling window (cumulative) measures, including view members that re-export them"
+          type: "boolean"
+        synthetic:
+          description: "True for members generated from other members, such as the `<measure>___format` measure of a dynamic format"
+          type: "boolean"
     V1CubeMetaFolder:
       type: "object"
       required:
@@ -349,13 +387,24 @@ components:
       required:
         - type
         - value
+    V1CubeMetaSqlFormat:
+      type: "object"
+      description: Dynamic format of a measure, evaluated per row by its synthetic `<measure>___format` measure
+      properties:
+        type:
+          type: "string"
+          enum: ["sql"]
+          description: Type of the format (must be 'sql')
+      required:
+        - type
     V1CubeMetaFormat:
       oneOf:
         - $ref: "#/components/schemas/V1CubeMetaSimpleFormat"
         - $ref: "#/components/schemas/V1CubeMetaLinkFormat"
         - $ref: "#/components/schemas/V1CubeMetaCustomTimeFormat"
         - $ref: "#/components/schemas/V1CubeMetaCustomNumericFormat"
-      description: Format of measure or dimension - can be a simple string format, a link configuration, a custom time format, or a custom numeric format
+        - $ref: "#/components/schemas/V1CubeMetaSqlFormat"
+      description: Format of measure or dimension - can be a simple string format, a link configuration, a custom time format, a custom numeric format, or a dynamic SQL format
     V1CubeMetaFormatDescription:
       type: "object"
       description: Resolved format description with the predefined name and d3-format specifier
@@ -462,6 +511,21 @@ components:
             type: "object"
         lastRefreshTime:
           type: "string"
+        external:
+          type: "boolean"
+          description: "`true` when the result was served from an external (CubeStore) pre-aggregation."
+        usedPreAggregations:
+          type: "object"
+          description: "Pre-aggregations this result was served from, keyed by pre-aggregation table name. Each entry carries `preAggregationId`, `lastUpdatedAt` and `type`. Absent when the query hit no pre-aggregation. In dev mode and for the Playground the entries also carry `targetTableName` and `refreshKeyValues`."
+          additionalProperties:
+            type: "object"
+            properties:
+              preAggregationId:
+                type: "string"
+              lastUpdatedAt:
+                type: "integer"
+              type:
+                type: "string"
     V1Error:
       type: "object"
       required:

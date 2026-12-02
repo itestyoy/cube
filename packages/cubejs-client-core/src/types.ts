@@ -49,7 +49,9 @@ type NamedNumericFormatName =
 export type DimensionFormat = 'percent' | 'currency' | 'number' | 'imageUrl' | 'id' | 'link'
   | NamedNumericFormatName
   | DimensionLinkFormat | DimensionCustomTimeFormat | CustomNumericFormat;
-export type MeasureFormat = 'percent' | 'currency' | 'number' | NamedNumericFormatName | CustomNumericFormat;
+/** Format evaluated per row by the measure's synthetic `<measure>___format` measure. */
+export type MeasureSqlFormat = { type: 'sql' };
+export type MeasureFormat = 'percent' | 'currency' | 'number' | NamedNumericFormatName | CustomNumericFormat | MeasureSqlFormat;
 
 export type FormatDescription = {
   /** Predefined format name (e.g., 'percent_2', 'currency_1') or a base name like 'number' */
@@ -197,7 +199,17 @@ export type TransformedQuery = {
 export type PreAggregationType = 'rollup' | 'rollupJoin' | 'rollupLambda' | 'originalSql';
 
 export type UsedPreAggregation = {
-  targetTableName: string;
+  /**
+   * Identity of the pre-aggregation in the data model, e.g. `Orders.main`.
+   * Stable across rebuilds, unlike `targetTableName`.
+   */
+  preAggregationId?: string;
+  /**
+   * Physical table of one specific build, content and structure versions
+   * included. Returned in dev mode and to the Playground only.
+   */
+  targetTableName?: string;
+  lastUpdatedAt?: number;
   type: PreAggregationType;
 };
 
@@ -210,6 +222,11 @@ export type LoadResponseResult<T> = {
   dbType: string;
   extDbType: string;
   requestId?: string;
+  /**
+   * Pre-aggregations this result was served from, keyed by pre-aggregation
+   * table name. Absent when the query hit none. Only carries identity fields;
+   * `refreshKeyValues` is added in dev mode and for the Playground.
+   */
   usedPreAggregations?: Record<string, UsedPreAggregation>;
   transformedQuery?: TransformedQuery;
   total?: number;
@@ -445,6 +462,8 @@ export type BaseCubeDimension = BaseCubeMember & {
   /** ISO 4217 currency code in uppercase (e.g. USD, EUR) */
   currency?: string;
   key?: string;
+  /** Declared values of a `switch` dimension, in declaration order */
+  values?: string[];
 };
 
 export type CubeTimeDimension = BaseCubeDimension &
