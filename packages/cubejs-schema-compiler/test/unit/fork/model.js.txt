@@ -1,0 +1,256 @@
+// Data model for the fork feature tests (see ../fork-golden.test.ts).
+// Shaped after the production models: sql_alias `query`, correlated measures written as
+// `any_value((select ... from {{subQuery}} as {{subQueryAlias}} where {{correlatedWhereClause}}))`,
+// the `is()` helper built on usedFilters()/isUsed(), usedGranularity() in a segment-like dimension,
+// the `technical_metric` reference that lets rollups serve queries with correlated measures.
+
+const is = (member, value = undefined) => {
+  try {
+    if (value) {
+      const [item, rest] = member.usedFilters()?.find((e) => e.operator == 'equals')?.values;
+      return rest == undefined && value == item;
+    } else {
+      return member.isUsed();
+    }
+  } catch (e) {
+    return false;
+  }
+};
+
+const sub = () => ({ rowLimit: null, offset: null, order: {} });
+
+const GRANULARITIES = { day: 'DAY', week: 'WEEK(MONDAY)', month: 'MONTH' };
+
+cube(`ga`, {
+  sql_alias: `query`,
+  sql: `SELECT * FROM proj.ds.ga`,
+
+  joins: {
+    predicts: {
+      relationship: `many_to_one`,
+      sql: `${CUBE}.app_name = ${predicts}.app_name`
+    }
+  },
+
+  segments: {
+    us_only: {
+      sql: `${CUBE}.country = 'US'`
+    }
+  },
+
+  dimensions: {
+    event_id: { sql: `event_id`, type: `string`, primary_key: true },
+    app_name: { sql: `app_name`, type: `string` },
+    country: { sql: `country`, type: `string` },
+    media_source: { sql: `media_source`, type: `string` },
+    retention_by_day: { sql: `retention_by_day`, type: `number` },
+    bucket_label: { sql: `bucket_label`, type: `string` },
+    bucket_start: { sql: `bucket_start`, type: `number` },
+    calendar: { sql: `'true'`, type: `string` },
+    cohort_date: { sql: `cohort_date`, type: `time` },
+    activity_date: { sql: `activity_date`, type: `time` },
+
+    // usedGranularity(): the granularity the query asks this time dimension in
+    mature_cohort: {
+      type: `boolean`,
+      sql: (CUBE, cohort_date) => {
+        const granularity = CUBE['cohort_date'].usedGranularity();
+        return granularity
+          ? `(date_diff(current_date, date(${cohort_date}), ${GRANULARITIES[granularity] || granularity}) > 1)`
+          : `(true)`;
+      }
+    },
+
+    // usedFilters() / isUsed() through the production `is()` helper
+    retention_mode: {
+      type: `string`,
+      sql: (CUBE, calendar, country) => `${is(calendar, 'true') ? `'calendar'` : (is(country) ? `'by_country'` : `'rolling'`)}`
+    },
+
+    // CONTEXT: members of the running query
+    selected_members: {
+      type: `string`,
+      sql: (CONTEXT) => `'${CONTEXT.measures.length}m_${CONTEXT.dimensions.length}d_${CONTEXT.timeDimensions.length}t_${CONTEXT.filters.length}f'`
+    },
+
+    // dynamicSql: {{dynamicSql}} is replaced with the SQL the function returns
+    dyn_label: {
+      type: `string`,
+      sql: `concat(${CUBE}.app_name, {{dynamicSql}})`,
+      dynamicSql: (measures, dimensions, timeDimensions, filters) => () => `'_${dimensions.length}d_${measures.length}m'`
+    }
+  },
+
+  measures: {
+    count: { type: `count` },
+    revenue: { sql: `revenue`, type: `sum` },
+    spend: { sql: `spend`, type: `sum` },
+
+    // Production trick: referencing this measure makes a correlated measure a leaf-measure
+    // dependant, so a rollup that has it serves the outer query; its SQL is cut out again
+    technical_metric: { sql: `1`, type: `max` },
+
+    // plain correlated sub-query, `=` on every allowed dimension the query selects
+    cohort_spend: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            any_value((
+              select sum(query__spend)
+                from {{subQuery}} as {{subQueryAlias}}
+              where {{correlatedWhereClause}}
+            ))`,
+      correlatedQuery: {
+        allowedDimensions: [`ga.app_name`, `ga.country`, `ga.cohort_date`],
+        calculateMeasures: [`ga.spend`],
+        optionOverrides: sub(),
+        subQueryAlias: `base`
+      }
+    },
+
+    // `<=` operator, the filter on the dimension is not pushed down but requires the dimension
+    cumulative_revenue: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            any_value((
+              select sum(query__revenue)
+                from {{subQuery}} as {{subQueryAlias}}
+              where {{correlatedWhereClause}}
+            ))`,
+      correlatedQuery: {
+        allowedDimensions: [
+          `ga.app_name`,
+          `ga.cohort_date`,
+          [`ga.retention_by_day`, `<=`]
+        ],
+        calculateMeasures: [`ga.revenue`],
+        optionOverrides: sub(),
+        filtersRequiresDimension: [`ga.retention_by_day`],
+        excludeFilters: [`ga.retention_by_day`],
+        subQueryAlias: `base`
+      }
+    },
+
+    // dimensions remapped to another cube, an extra filter inside the sub-query
+    predicted_revenue_d7: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            ANY_VALUE((
+              SELECT sum(p__predicted_revenue)
+                FROM {{subQuery}} as {{subQueryAlias}}
+              WHERE {{correlatedWhereClause}}
+            ))`,
+      correlatedQuery: {
+        allowedDimensions: [
+          [[`ga.app_name`, `predicts.app_name`]],
+          [[`ga.cohort_date`, `predicts.cohort_date`]]
+        ],
+        calculateMeasures: [`predicts.predicted_revenue`],
+        optionOverrides: { ...sub(), joinHints: [] },
+        includeFilters: [{
+          member: `predicts.retention_by_day`,
+          operator: `equals`,
+          values: [7]
+        }],
+        subQueryAlias: `base`
+      }
+    },
+
+    // compareWith: grouped by the label, compared on the numeric companion column
+    bucket_revenue: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            any_value((
+              select sum(query__revenue)
+                from {{subQuery}} as {{subQueryAlias}}
+              where {{correlatedWhereClause}}
+            ))`,
+      correlatedQuery: {
+        allowedDimensions: [
+          `ga.app_name`,
+          [`ga.bucket_label`, `<=`, `ga.bucket_start`]
+        ],
+        calculateMeasures: [`ga.revenue`],
+        optionOverrides: sub(),
+        subQueryAlias: `base`
+      }
+    },
+
+    // asJoin: the sub-query is joined instead of being embedded
+    joined_count: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            sum({{subQueryAlias}}.value)`,
+      correlatedQuery: {
+        asJoin: true,
+        joinType: `LEFT`,
+        joinSubQuery: `
+          SELECT {{usedDimensions}}, sum(query__count) value
+            FROM {{subQuery}} as {{subQueryAlias}}
+          GROUP BY ALL`,
+        allowedDimensions: [`ga.app_name`, `ga.cohort_date`],
+        calculateMeasures: [`ga.count`],
+        optionOverrides: sub(),
+        subQueryAlias: `j`
+      }
+    },
+
+    // asJoin without a template, every placeholder of the measure SQL
+    joined_spend: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            sum({{subQueryAlias}}.query__spend) /* {{mainAlias}} | {{usedDimensions}} | {{correlatedJoinClause}} | {{correlatedWhereClause}} */`,
+      correlatedQuery: {
+        asJoin: true,
+        joinType: `INNER`,
+        allowedDimensions: [`ga.app_name`, [`ga.retention_by_day`, `<=`]],
+        calculateMeasures: [`ga.spend`],
+        optionOverrides: sub(),
+        subQueryAlias: `js`
+      }
+    },
+
+    // nested correlation is refused
+    nested_spend: {
+      type: `number`,
+      sql: `${`${technical_metric}`.replace(technical_metric, '')}
+            any_value((select sum(query__cohort_spend) from {{subQuery}} as {{subQueryAlias}} where {{correlatedWhereClause}}))`,
+      correlatedQuery: {
+        allowedDimensions: [`ga.app_name`],
+        calculateMeasures: [`ga.cohort_spend`],
+        optionOverrides: sub(),
+        subQueryAlias: `nested`
+      }
+    },
+
+    dyn_revenue: {
+      type: `number`,
+      sql: `sum(${CUBE}.revenue) {{dynamicSql}}`,
+      dynamicSql: (measures, dimensions, timeDimensions, filters) => () => `* ${dimensions.length + 1}`
+    }
+  },
+
+  /*PRE_AGGREGATIONS*/
+});
+
+cube(`predicts`, {
+  sql_alias: `p`,
+  sql: `SELECT * FROM proj.ds.predicts`,
+
+  dimensions: {
+    id: { sql: `id`, type: `string`, primary_key: true },
+    app_name: { sql: `app_name`, type: `string` },
+    retention_by_day: { sql: `retention_by_day`, type: `number` },
+    cohort_date: { sql: `cohort_date`, type: `time` }
+  },
+
+  measures: {
+    predicted_revenue: { sql: `predicted_revenue`, type: `sum` }
+  }
+});
+
+view(`ga_view`, {
+  cubes: [{
+    join_path: ga,
+    includes: `*`
+  }]
+});

@@ -1585,6 +1585,9 @@ const instanceMethods = {
 
     const subQueryOptions = {
       ...this.options,
+      // Upstream: `plan` holds the join tree planned for the parent's members; the
+      // sub-query has other members and plans its own (as newQueryWithoutNative() does).
+      plan: undefined,
       skipCorrelatedMeasures: true,
       ...(correlatedQuery?.optionOverrides || {})
     };
@@ -1967,10 +1970,13 @@ const instanceMethods = {
 
     const preAggregationForQuery = this.preAggregations?.preAggregationForQuery;
     if (preAggregationForQuery) {
+      // Upstream: `rollupJoin` is resolved on demand by resolveRollupJoin()
+      const rollupJoin = preAggregationForQuery.preAggregation?.type === 'rollupJoin'
+        ? preAggregationForQuery.resolveRollupJoin?.()
+        : undefined;
       const effectivePreAggregation = 
-        preAggregationForQuery.preAggregation?.type === 'rollupJoin' && 
-        preAggregationForQuery.rollupJoin?.length
-          ? preAggregationForQuery.rollupJoin[0].fromPreAggObj || preAggregationForQuery
+        rollupJoin?.length
+          ? rollupJoin[0].fromPreAggObj || preAggregationForQuery
           : preAggregationForQuery;
 
       const preAggregationReferences = effectivePreAggregation.references || 

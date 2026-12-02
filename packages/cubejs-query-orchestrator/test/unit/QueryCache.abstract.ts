@@ -456,6 +456,47 @@ export const QueryCacheTest = (name: string, options: QueryCacheTestOptions) => 
       });
     });
 
+    describe('cache write failure', () => {
+      const run = (cacheKey: CacheKey) => cache.cacheQueryResult(
+        'SELECT 1',
+        [],
+        cacheKey,
+        3600,
+        { renewalThreshold: 600, waitForRenew: true, dataSource: 'default' }
+      );
+
+      it('serves the computed result and removes the key when the write fails', async () => {
+        const cacheKey = QueryCache.queryCacheKey({ query: 'set-fails', values: [] });
+        const driver = cache.getCacheDriver();
+        const query = jest.spyOn(cache, 'queryWithRetryAndRelease').mockResolvedValue('computed');
+        const set = jest.spyOn(driver, 'set').mockRejectedValue(new Error('read ECONNRESET'));
+        const remove = jest.spyOn(driver, 'remove');
+
+        try {
+          await expect(run(cacheKey)).resolves.toBe('computed');
+          expect(cache.logger.mock.calls.map(c => c[0])).toContain('Cache set failed, serving uncached result');
+          expect(cache.logger.mock.calls.map(c => c[0])).not.toContain('Dropping Cache');
+          expect(remove).toHaveBeenCalledWith(cache.queryCacheKey(cacheKey));
+        } finally {
+          query.mockRestore();
+          set.mockRestore();
+          remove.mockRestore();
+        }
+      });
+
+      it('still drops the cache and rethrows when the query fails', async () => {
+        const cacheKey = QueryCache.queryCacheKey({ query: 'query-fails', values: [] });
+        const query = jest.spyOn(cache, 'queryWithRetryAndRelease').mockRejectedValue(new Error('boom'));
+
+        try {
+          await expect(run(cacheKey)).rejects.toThrow('boom');
+          expect(cache.logger.mock.calls.map(c => c[0])).toContain('Dropping Cache');
+        } finally {
+          query.mockRestore();
+        }
+      });
+    });
+
     describe('cachedQueryResult cold cache (backgroundRenew: false)', () => {
       beforeAll(() => {
         expect(cache.options.backgroundRenew).toBe(false);

@@ -1135,6 +1135,16 @@ export class PreAggregations {
   }
 
   /**
+   * Fork: the pre-aggregation already matched for this query; `undefined` when none matched
+   * or matching has not run yet. The correlated sub-query code reads it to refer to rollup
+   * columns and must not start matching itself. Upstream keeps the match in
+   * `preAggregationMatch`; this is the public property the fork code has always read.
+   */
+  public get preAggregationForQuery(): PreAggregationForQuery | undefined {
+    return this.preAggregationMatch ?? undefined;
+  }
+
+  /**
    * Records the pre-aggregations the native planner matched while planning this query, so
    * `findPreAggregationForQuery` doesn't run the planner a second time just to match.
    */
